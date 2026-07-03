@@ -774,15 +774,16 @@ def _is_executable_page(page: dict) -> bool:
 def _resolve_memory_operands(instr_text: str, bridge: BridgeCall) -> str | None:
     """Extract [addr] from instruction and resolve memory value."""
     import re
-    matches = re.findall(r'\[([^\]]+)\]', instr_text)
+    matches = re.findall(r'(\w+:)?\[([^\]]+)\]', instr_text)
     if not matches:
         return None
-    expr = matches[0].strip()
-    # Remove segment prefix if present (ds:, ss:, gs:)
-    if ':' in expr and not expr.startswith('0x'):
-        expr = expr.split(':', 1)[-1].strip()
+    seg = matches[0][0] or ""
+    expr = matches[0][1].strip()
+    # For LEA, skip — it doesn't dereference memory
+    if instr_text.strip().lower().startswith("lea "):
+        return None
     try:
-        r = evaluate(bridge, f"[{expr}]")
+        r = evaluate(bridge, f"{seg}[{expr}]")
         d = _raw_data(r)
         if isinstance(d, dict) and d.get("success"):
             return str(d.get("value"))
@@ -815,6 +816,35 @@ def _diff_memory(before: dict[str, str | None], after: dict[str, str | None]) ->
         else:
             result[addr] = None
     return result
+
+
+# ── Stop reason ─────────────────────────────────────────────────────
+
+def _check_breakpoint_hit(bridge: BridgeCall, ip: str | None) -> dict | None:
+    """Check if IP matches an enabled breakpoint. Returns bp dict if hit."""
+    if not ip:
+        return None
+    bp_r = get_breakpoints(bridge)
+    bp_data = _raw_data(bp_r)
+    if not isinstance(bp_data, list):
+        return None
+    for b in bp_data:
+        if isinstance(b, dict) and str(b.get("address")) == ip and b.get("enabled"):
+            return {"addr": b.get("address"), "type": b.get("type"),
+                    "condition": b.get("break_condition"), "name": b.get("name")}
+    return None
+
+
+def _get_stop_context(bridge: BridgeCall, args: dict) -> dict:
+    """If a breakpoint was hit, return full state. Otherwise None."""
+    # Check if we're at a breakpoint
+    regs_r = get_registers(bridge)
+    regs_d = _raw_data(regs_r)
+    ip = regs_d.get("rip") or regs_d.get("eip") if isinstance(regs_d, dict) else None
+    bp = _check_breakpoint_hit(bridge, ip)
+    if bp:
+        return {"stop_reason": "breakpoint", "breakpoint": bp, "context": _state(args, bridge)["data"]}
+    return {}
 
 
 # ── Undo stack ──────────────────────────────────────────────────────
@@ -981,46 +1011,7 @@ def _step_and_report(args: dict[str, Any], bridge: BridgeCall,
     if not isinstance(before_d, dict):
         before_d = {}
 
-    # Step
-    step_fn(bridge)
-
-    # Wait for stop
-    _wait_while_running(bridge, timeout_ms=10000)
-    state_r = get_debug_state(bridge)
-    st = _state_text(state_r)
-
-    # Get regs after
-    after_r = get_registers(bridge)
-    after_d = _raw_data(after_r)
-    if not isinstance(after_d, dict):
-        after_d = {}
-
-    # Diff
-    changes = _changed_regs(before_d, after_d)
-    ip = after_d.get("rip") or after_d.get("eip")
-    old_ip = before_d.get("rip") or before_d.get("eip")
-
-    # Get current instruction
-    instr = None
-    module_display = None
-    disasm_list = None
-    if ip:
-        disasm_r = disassemble(bridge, ip, count=3 if _bool_arg(args, "include_disasm", True) else 1)
-        disasm_d = _raw_data(disasm_r)
-        if isinstance(disasm_d, dict):
-            instrs = disasm_d.get("instructions", [])
-            if isinstance(instrs, list) and instrs:
-                instr = {"addr": instrs[0].get("address"), "instr": instrs[0].get("instruction"),
-                         "bytes": instrs[0].get("bytes_text")}
-                if len(instrs) > 1:
-                    disasm_list = [{"addr": i.get("address"), "instr": i.get("instruction"),
-                                   "bytes": i.get("bytes_text")}
-                                  for i in instrs if isinstance(i, dict)]
-
-        module = _resolve_module_for(bridge, ip)
-        module_display = _build_module_display(module)
-
-    # Watch memory
+    # Watch: snapshot memory before step
     has_watch = False
     watch_addrs_str: list[str] = []
     before_mem: dict[str, str | None] = {}
@@ -1035,16 +1026,16 @@ def _step_and_report(args: dict[str, Any], bridge: BridgeCall,
 
     # Wait for stop
     _wait_while_running(bridge, timeout_ms=10000)
+    state_r = get_debug_state(bridge)
+    st = _state_text(state_r)
 
+    # Watch: snapshot memory after step
     watched = None
     if has_watch:
         after_mem = _snapshot_memory(bridge, watch_addrs_str)
         watched = _diff_memory(before_mem, after_mem)
 
-    state_r = get_debug_state(bridge)
-    st = _state_text(state_r)
-
-    # Get after regs
+    # Get regs after
     after_r = get_registers(bridge)
     after_d = _raw_data(after_r)
     if not isinstance(after_d, dict):
@@ -1081,6 +1072,11 @@ def _step_and_report(args: dict[str, Any], bridge: BridgeCall,
     if changes:
         changed_names = ", ".join(changes.keys())
         summary += f" [changed: {changed_names}]"
+
+    # Check if we hit a breakpoint — if so, return full state
+    bp = _check_breakpoint_hit(bridge, ip)
+    if bp:
+        return _state({}, bridge)
 
     return _ok(summary,
                state=st,
@@ -1161,6 +1157,10 @@ def _step_out(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         changed_names = ", ".join(changes.keys())
         summary += f" [changed: {changed_names}]"
 
+    bp = _check_breakpoint_hit(bridge, ip)
+    if bp:
+        return _state({}, bridge)
+
     return _ok(summary,
                state="paused",
                ip=ip,
@@ -1230,6 +1230,11 @@ def _go_to(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         module_display = _build_module_display(module)
 
     timed_out = st == "running"
+    if not hit and ip:
+        bp = _check_breakpoint_hit(bridge, ip)
+        if bp:
+            return _state({}, bridge)
+
     summary = f"Go to {addr}: {'hit' if hit else 'missed'}"
     summary += f" | {old_ip} → {ip or '?'}"
     if isinstance(instr, dict) and instr.get("instr"):

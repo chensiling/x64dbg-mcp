@@ -916,9 +916,14 @@ void handle_step_in(json_t* req, json_t* params, json_t** out_resp)
 {
     (void)params;
     const char* id = json_string_value(json_object_get(req, "id"));
-    DbgCmdExecDirect("StepInto");
+    bool commandOk = DbgCmdExec("StepInto");
+    bool paused = wait_for_debug_state("paused", 3000);
     json_t* data = json_object();
-    json_object_set_new(data, "ok", json_true());
+    json_object_set_new(data, "ok", json_boolean(paused));
+    json_object_set_new(data, "requested", json_boolean(commandOk));
+    json_object_set_new(data, "state", json_string(get_debug_state_string()));
+    if(!paused)
+        json_object_set_new(data, "error", json_string(commandOk ? "Timed out waiting for step to complete" : "Step command failed"));
     *out_resp = build_value_response(id, data);
 }
 
@@ -926,9 +931,14 @@ void handle_step_over(json_t* req, json_t* params, json_t** out_resp)
 {
     (void)params;
     const char* id = json_string_value(json_object_get(req, "id"));
-    DbgCmdExecDirect("StepOver");
+    bool commandOk = DbgCmdExec("StepOver");
+    bool paused = wait_for_debug_state("paused", 3000);
     json_t* data = json_object();
-    json_object_set_new(data, "ok", json_true());
+    json_object_set_new(data, "ok", json_boolean(paused));
+    json_object_set_new(data, "requested", json_boolean(commandOk));
+    json_object_set_new(data, "state", json_string(get_debug_state_string()));
+    if(!paused)
+        json_object_set_new(data, "error", json_string(commandOk ? "Timed out waiting for step to complete" : "Step command failed"));
     *out_resp = build_value_response(id, data);
 }
 
@@ -936,9 +946,14 @@ void handle_step_out(json_t* req, json_t* params, json_t** out_resp)
 {
     (void)params;
     const char* id = json_string_value(json_object_get(req, "id"));
-    DbgCmdExecDirect("StepOut");
+    bool commandOk = DbgCmdExec("StepOut");
+    bool paused = wait_for_debug_state("paused", 5000);
     json_t* data = json_object();
-    json_object_set_new(data, "ok", json_true());
+    json_object_set_new(data, "ok", json_boolean(paused));
+    json_object_set_new(data, "requested", json_boolean(commandOk));
+    json_object_set_new(data, "state", json_string(get_debug_state_string()));
+    if(!paused)
+        json_object_set_new(data, "error", json_string(commandOk ? "Timed out waiting for step to complete" : "Step command failed"));
     *out_resp = build_value_response(id, data);
 }
 
