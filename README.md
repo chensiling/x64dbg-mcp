@@ -8,7 +8,7 @@ x64dbg 的 MCP Server——通过 MCP 协议让任意 AI Agent 远程控制 x64d
 AI Agent (MCP 客户端)
     │  stdio (JSON-RPC, 十六进制字符串)
     ▼
-Python Agent 工具层 (agent_tools.py)  ← 18 个意图级工具
+Python Agent 工具层 (agent_tools.py)  ← 21 个意图级工具
     │  组合调用
     ▼
 Python 桥命令 SDK (bridge_commands.py)  ← 42 个内部原子操作
@@ -21,7 +21,7 @@ x64dbg 调试引擎
 ```
 
 **两层设计**：
-- **Agent 工具层**（暴露给 LLM）：18 个意图驱动的工具（`state`、`step_into`、`examine` 等），每个回答 LLM 的一个具体调试问题
+- **Agent 工具层**（暴露给 LLM）：21 个意图驱动的工具（`state`、`step_into`、`examine` 等），每个回答 LLM 的一个具体调试问题
 - **桥命令 SDK**（内部，不暴露）：42 个原子操作函数（`read_memory`、`get_registers`、`disassemble` 等），仅供 Agent 工具层组合编织
 
 全链路十六进制字符串传递，任意 MCP 客户端零精度丢失。插件默认只监听 `127.0.0.1`，从 `21464` 开始自动选择可用端口。Broker 默认监听 `127.0.0.1:21463`，`/health` 提供可视化状态页，`/api/health` 提供 watchdog JSON 状态。
@@ -123,7 +123,7 @@ mcp-server\                        ← 复制到 build\x64dbg-mcp\
   server.py                       MCP服务端——broker模式（HTTP）或stdio模式（MCP客户端）
   bridge_client.py                HTTP客户端——连接broker或直连插件实例
   bridge_commands.py              桥命令SDK——42个内部原子操作（不暴露给MCP）
-  agent_tools.py                  Agent工具层——18个意图级MCP工具
+  agent_tools.py                  Agent工具层——21个意图级MCP工具
   tool_registry.py                旧版工具映射（保留参考，不再注册到MCP）
   requirements.txt                唯一依赖：mcp>=1.0.0
   web\health.html                 Broker健康状态可视化页面
@@ -208,7 +208,7 @@ http://127.0.0.1:21463/api/sessions
 }
 ```
 
-## Agent 工具列表 (18)
+## Agent 工具列表 (21)
 
 ### 定位
 
@@ -256,7 +256,15 @@ http://127.0.0.1:21463/api/sessions
 
 | 工具 | 说明 |
 |------|------|
-| `cmd_exec` | 直接执行 x64dbg 控制台命令（仅用于以上 17 个工具无法覆盖的场景） |
+| `cmd_exec` | 直接执行 x64dbg 控制台命令（仅用于以上工具无法覆盖的场景） |
+
+### 查询
+
+| 工具 | 说明 |
+|------|------|
+| `evaluate` | 求值 x64dbg 表达式——寄存器、内存引用、算术、符号 |
+| `labels` | 列出所有用户自定义标签 |
+| `comments` | 列出所有用户自定义注释 |
 
 ## 条件断点
 
@@ -295,6 +303,7 @@ breakpoint action="set" addr="0x7FFC91037160" type="hardware" hw_type="write" hw
 - **意图驱动工具**——Agent 工具回答 LLM 的调试意图(如 "看看这个地址是什么")，而非暴露底层 API("read_memory + disassemble + get_string + get_label")
 - **全链路十六进制字符串**——无 JSON 整数传递，任意 MCP 客户端（JavaScript / Python / C++）零精度丢失
 - **自动类型检测**——`examine` 工具自动判断地址内容是代码/字符串/数据，LLM 无需猜测该用哪个工具
+- **自动求值内存操作数**——`state` 反汇编行的内存引用（如 `ds:[0x...]`、`[rsp+0x18]`）自动标注解析值，LLM 无需手动计算
 - **操作返回变化摘要**——`step_into`/`step_over` 自动 diff 寄存器，标注哪些寄存器变了、从哪变到哪
 - **内置撤销**——`patch` 自动保存旧值，`undo` 一键恢复
 - **状态前置检查**——需要暂停状态的工具自动检测，运行中调用返回 `DEBUGGER_RUNNING`(可操作：先暂停)、已停止返回 `DEBUGGER_STOPPED`

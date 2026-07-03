@@ -446,13 +446,13 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
     },
 
-    # ── Escape hatch ────────────────────────────────────────────────
+    # ── Direct ───────────────────────────────────────────────────────
 
     {
         "name": "cmd_exec",
         "description": (
             "Execute a raw x64dbg console command directly. "
-            "ONLY use when the other 18 tools cannot accomplish your goal. "
+            "ONLY use when the other tools cannot accomplish your goal. "
             "Common commands: 'alloc 0x1000' (allocate memory), 'msg Hello' (show message in x64dbg log). "
             "Works regardless of debugger state."
         ),
@@ -463,6 +463,46 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             },
             "required": ["command"],
         },
+    },
+
+    # ── Query ────────────────────────────────────────────────────────
+
+    {
+        "name": "evaluate",
+        "description": (
+            "Evaluate an x64dbg expression and return its value. "
+            "Supports registers ('rip'), memory dereferences ('[rsp+8]'), "
+            "arithmetic ('rcx+0x18'), and module!symbol references. "
+            "Use to resolve addresses and compute offsets without manual calculation. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "expression": {"type": "string", "description": "x64dbg expression to evaluate (e.g. 'rip+0x100', '[rsp]', 'kernel32.GetProcAddress')."},
+            },
+            "required": ["expression"],
+        },
+    },
+    {
+        "name": "labels",
+        "description": (
+            "List all user-defined labels in the debugged process. "
+            "Returns module, RVA, text, and whether each label is manually created. "
+            "Use to discover what addresses have been named. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "comments",
+        "description": (
+            "List all user-defined comments in the debugged process. "
+            "Returns module, RVA, text, and whether each comment is manually created. "
+            "Use to discover annotated addresses. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
     },
 )
 
@@ -507,6 +547,9 @@ def execute_agent_tool(name: str, arguments: dict[str, Any] | None,
         "search":      _search,
         "symbols":     _symbols,
         "strings":     _strings,
+        "evaluate":    _evaluate,
+        "labels":      _labels,
+        "comments":    _comments,
         "cmd_exec":    _cmd_exec,
     }
     handler = handlers.get(name)
@@ -728,6 +771,26 @@ def _is_executable_page(page: dict) -> bool:
     return bool(protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
 
 
+def _resolve_memory_operands(instr_text: str, bridge: BridgeCall) -> str | None:
+    """Extract [addr] from instruction and resolve memory value."""
+    import re
+    matches = re.findall(r'\[([^\]]+)\]', instr_text)
+    if not matches:
+        return None
+    expr = matches[0].strip()
+    # Remove segment prefix if present (ds:, ss:, gs:)
+    if ':' in expr and not expr.startswith('0x'):
+        expr = expr.split(':', 1)[-1].strip()
+    try:
+        r = evaluate(bridge, f"[{expr}]")
+        d = _raw_data(r)
+        if isinstance(d, dict) and d.get("success"):
+            return str(d.get("value"))
+    except Exception:
+        pass
+    return None
+
+
 # ── Watch helpers ───────────────────────────────────────────────────
 
 def _snapshot_memory(bridge: BridgeCall, addrs: list[str]) -> dict[str, str | None]:
@@ -819,7 +882,8 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             instrs = disasm_data.get("instructions", [])
             disasm = [{"addr": i.get("address"), "instr": i.get("instruction"),
                        "bytes": i.get("bytes_text"), "branch": i.get("branch"),
-                       "branch_dest": i.get("branch_dest")}
+                       "branch_dest": i.get("branch_dest"),
+                       "resolved": _resolve_memory_operands(str(i.get("instruction") or ""), bridge)}
                       for i in instrs if isinstance(i, dict)]
 
     # Call stack (slim)
@@ -1799,3 +1863,38 @@ def _cmd_exec(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         return _error("MISSING_PARAM", "cmd_exec requires command")
     r = cmd_exec(bridge, command)
     return r
+
+
+def _evaluate(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
+    if (err := _require_paused(bridge)):
+        return err
+    expression = _str_arg(args, "expression")
+    if not expression:
+        return _error("MISSING_PARAM", "evaluate requires expression")
+    r = evaluate(bridge, expression)
+    d = _raw_data(r)
+    if isinstance(d, dict) and d.get("success"):
+        return _ok(f"{expression} = {d.get('value')}", expression=expression, value=str(d.get("value")))
+    return _remap_bridge_error(r, f"evaluate '{expression}'")
+
+
+def _labels(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
+    if (err := _require_paused(bridge)):
+        return err
+    r = enum_labels(bridge)
+    d = _raw_data(r)
+    if isinstance(d, dict):
+        labels_list = d.get("labels", [])
+        return _ok(f"{d.get('count', len(labels_list))} label(s)", labels=labels_list)
+    return _remap_bridge_error(r, "labels")
+
+
+def _comments(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
+    if (err := _require_paused(bridge)):
+        return err
+    r = enum_comments(bridge)
+    d = _raw_data(r)
+    if isinstance(d, dict):
+        comments_list = d.get("comments", [])
+        return _ok(f"{d.get('count', len(comments_list))} comment(s)", comments=comments_list)
+    return _remap_bridge_error(r, "comments")
