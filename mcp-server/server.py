@@ -120,7 +120,7 @@ def _forward_rpc_bytes(alias: str, body: bytes) -> bytes:
 
 
 def _call_bridge_tool(command: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    from bridge_client import _convert_addrs, _error_response, _normalize_response
+    from bridge_client import _convert_addrs, _normalize_response
 
     request = {
         "id": str(int(time.time() * 1000000)),
@@ -132,7 +132,7 @@ def _call_bridge_tool(command: str, params: dict[str, Any] | None = None) -> dic
         response = json.loads(raw.decode("utf-8")) if raw else {}
         return _normalize_response(response)
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        return _error_response("TRANSPORT_ERROR", str(exc))
+        return {"ok": False, "data": None, "error": {"code": "TRANSPORT_ERROR", "message": str(exc)}}
 
 
 def _default_health_html() -> str:
@@ -449,7 +449,7 @@ def _create_broker_mcp_server():
     from mcp.server import Server
     from mcp.types import TextContent, Tool
 
-    from tool_registry import get_tools, mcp_to_bridge_command
+    from agent_tools import get_tools, execute_agent_tool
 
     server = Server("x64dbg-mcp")
 
@@ -459,12 +459,7 @@ def _create_broker_mcp_server():
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
-        cmd = mcp_to_bridge_command(name)
-        result = _call_bridge_tool(cmd, arguments)
-
-        if name == "string_read":
-            _decode_string_read(result)
-
+        result = execute_agent_tool(name, arguments, _call_bridge_tool)
         return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
     return server
@@ -586,7 +581,7 @@ async def run_mcp() -> None:
     from mcp.types import TextContent, Tool
 
     from bridge_client import BridgeClient
-    from tool_registry import get_tools, mcp_to_bridge_command
+    from agent_tools import get_tools, execute_agent_tool
 
     bridge = BridgeClient()
     server = Server("x64dbg-mcp")
@@ -610,12 +605,7 @@ async def run_mcp() -> None:
                         },
                     }, indent=2))]
 
-        cmd = mcp_to_bridge_command(name)
-        result = bridge.call(cmd, arguments)
-
-        if name == "string_read":
-            _decode_string_read(result)
-
+        result = execute_agent_tool(name, arguments, bridge.call)
         return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
     async with stdio_server() as (read_stream, write_stream):

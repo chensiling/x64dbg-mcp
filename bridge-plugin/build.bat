@@ -47,7 +47,8 @@ if not exist "%PACKAGE_DIR%\web" mkdir "%PACKAGE_DIR%\web"
 
 copy /Y "%MCP_SERVER_DIR%\server.py" "%PACKAGE_DIR%\server.py" >nul
 copy /Y "%MCP_SERVER_DIR%\bridge_client.py" "%PACKAGE_DIR%\bridge_client.py" >nul
-copy /Y "%MCP_SERVER_DIR%\tool_registry.py" "%PACKAGE_DIR%\tool_registry.py" >nul
+copy /Y "%MCP_SERVER_DIR%\bridge_commands.py" "%PACKAGE_DIR%\bridge_commands.py" >nul
+copy /Y "%MCP_SERVER_DIR%\agent_tools.py" "%PACKAGE_DIR%\agent_tools.py" >nul
 copy /Y "%MCP_SERVER_DIR%\requirements.txt" "%PACKAGE_DIR%\requirements.txt" >nul
 copy /Y "%MCP_SERVER_DIR%\config.json" "%PACKAGE_DIR%\config.json" >nul
 copy /Y "%MCP_SERVER_DIR%\web\health.html" "%PACKAGE_DIR%\web\health.html" >nul
