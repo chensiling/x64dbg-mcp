@@ -41,14 +41,14 @@ bool get_addr_param(json_t* params, const char* key, duint* out)
     if(!val) return false;
     if(json_is_string(val))
     {
-        *out = DbgValFromString(json_string_value(val));
-        return true;
-    }
-    if(json_is_integer(val))
-    {
-        char hexBuf[32];
-        snprintf(hexBuf, sizeof(hexBuf), "0x%llX", (unsigned long long)json_integer_value(val));
-        *out = DbgValFromString(hexBuf);
+        const char* text = json_string_value(val);
+        if(!text || !(text[0] == '0' && (text[1] == 'x' || text[1] == 'X')))
+            return false;
+        char* end = NULL;
+        unsigned long long parsed = strtoull(text + 2, &end, 16);
+        if(end == text + 2 || (end && *end != '\0'))
+            return false;
+        *out = (duint)parsed;
         return true;
     }
     return false;
@@ -64,12 +64,14 @@ bool get_int_param(json_t* params, const char* key, duint defaultVal, duint* out
     }
     if(json_is_string(val))
     {
-        *out = (duint)strtoull(json_string_value(val), NULL, 10);
-        return true;
-    }
-    if(json_is_integer(val))
-    {
-        *out = (duint)json_integer_value(val);
+        const char* text = json_string_value(val);
+        if(!text || !text[0])
+            return false;
+        char* end = NULL;
+        unsigned long long parsed = strtoull(text, &end, 0);
+        if(end == text || (end && *end != '\0'))
+            return false;
+        *out = (duint)parsed;
         return true;
     }
     return false;
@@ -109,10 +111,37 @@ json_t* build_value_response(const char* id, json_t* data)
     return resp;
 }
 
-json_t* build_error_response(const char* id, const char* msg)
+static const char* classify_error_code(const char* msg)
+{
+    if(!msg)
+        return "COMMAND_FAILED";
+    if(strstr(msg, "requires") || strstr(msg, "must") || strstr(msg, "Invalid") || strstr(msg, "invalid"))
+        return "INVALID_PARAM";
+    if(strstr(msg, "read") || strstr(msg, "Read"))
+        return "READ_FAILED";
+    if(strstr(msg, "write") || strstr(msg, "Write"))
+        return "WRITE_FAILED";
+    if(strstr(msg, "not found"))
+        return "NOT_FOUND";
+    if(strstr(msg, "unavailable"))
+        return "UNAVAILABLE";
+    if(strstr(msg, "too large") || strstr(msg, "exceeds"))
+        return "RESPONSE_TOO_LARGE";
+    return "COMMAND_FAILED";
+}
+
+json_t* build_error_response_code(const char* id, const char* code, const char* msg)
 {
     json_t* resp = json_object();
     json_object_set_new(resp, "id", json_string_safe(id));
-    json_object_set_new(resp, "error", json_string_safe(msg));
+    json_t* error = json_object();
+    json_object_set_new(error, "code", json_string_safe(code ? code : "COMMAND_FAILED"));
+    json_object_set_new(error, "message", json_string_safe(msg));
+    json_object_set_new(resp, "error", error);
     return resp;
+}
+
+json_t* build_error_response(const char* id, const char* msg)
+{
+    return build_error_response_code(id, classify_error_code(msg), msg);
 }

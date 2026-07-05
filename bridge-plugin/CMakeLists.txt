@@ -9,12 +9,22 @@ set(MCP_SERVER_DIR "${REPO_ROOT}/mcp-server")
 set(INTERMEDIATE_DIR "${CMAKE_BINARY_DIR}/intermediate")
 
 add_library(mcp_bridge SHARED
-    bridge_plugin.cpp
-    util.cpp
-    commands.cpp
-    http_server.cpp
-    broker.cpp
-    instance_file.cpp
+    src/plugin.cpp
+    src/dispatch.cpp
+    src/common/util.cpp
+    src/transport/http_server.cpp
+    src/transport/broker.cpp
+    src/transport/instance_file.cpp
+    src/commands/memory.cpp
+    src/commands/registers.cpp
+    src/commands/debug.cpp
+    src/commands/disasm.cpp
+    src/commands/breakpoints.cpp
+    src/commands/modules.cpp
+    src/commands/symbols.cpp
+    src/commands/metadata.cpp
+    src/commands/threads.cpp
+    src/commands/raw.cpp
 )
 
 set_target_properties(mcp_bridge PROPERTIES
@@ -37,6 +47,7 @@ foreach(CONFIG DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
 endforeach()
 
 target_include_directories(mcp_bridge PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/include
     ${PLUGINSDK_DIR}
     ${PLUGINSDK_DIR}/jansson
     ${PLUGINSDK_DIR}/lz4
@@ -48,6 +59,10 @@ target_compile_definitions(mcp_bridge PRIVATE
     _CRT_SECURE_NO_WARNINGS
 )
 
+if(MSVC)
+    target_compile_options(mcp_bridge PRIVATE /utf-8)
+endif()
+
 target_link_libraries(mcp_bridge
     ${PLUGINSDK_DIR}/x64dbg.lib
     ${PLUGINSDK_DIR}/x64bridge.lib
@@ -58,9 +73,11 @@ target_link_libraries(mcp_bridge
 
 add_custom_command(TARGET mcp_bridge POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${PACKAGE_DIR}/web"
+    COMMAND ${CMAKE_COMMAND} -E remove -f "${PACKAGE_DIR}/tool_registry.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/server.py" "${PACKAGE_DIR}/server.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/bridge_client.py" "${PACKAGE_DIR}/bridge_client.py"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/tool_registry.py" "${PACKAGE_DIR}/tool_registry.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/bridge_commands.py" "${PACKAGE_DIR}/bridge_commands.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/agent_tools.py" "${PACKAGE_DIR}/agent_tools.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/requirements.txt" "${PACKAGE_DIR}/requirements.txt"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/config.json" "${PACKAGE_DIR}/config.json"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/web/health.html" "${PACKAGE_DIR}/web/health.html"

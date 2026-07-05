@@ -19,15 +19,25 @@ if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
 echo Building x64 plugin...
 
 cl.exe /nologo /O2 /MD /LD /EHsc ^
-    /I"%PLUGINSDK%" /I"%PLUGINSDK%\jansson" /I"%PLUGINSDK%\lz4" /I"%PLUGINSDK%\XEDParse" ^
+    /I"%SCRIPT_DIR%include" /I"%PLUGINSDK%" /I"%PLUGINSDK%\jansson" /I"%PLUGINSDK%\lz4" /I"%PLUGINSDK%\XEDParse" ^
     /utf-8 /DBUILD_BRIDGE /D_CRT_SECURE_NO_WARNINGS /D_WIN64 ^
     /Fe:"%OUT_DIR%\%PLUGIN_NAME%.dp64" ^
-    "%SCRIPT_DIR%bridge_plugin.cpp" ^
-    "%SCRIPT_DIR%util.cpp" ^
-    "%SCRIPT_DIR%commands.cpp" ^
-    "%SCRIPT_DIR%http_server.cpp" ^
-    "%SCRIPT_DIR%broker.cpp" ^
-    "%SCRIPT_DIR%instance_file.cpp" ^
+    "%SCRIPT_DIR%src\plugin.cpp" ^
+    "%SCRIPT_DIR%src\dispatch.cpp" ^
+    "%SCRIPT_DIR%src\common\util.cpp" ^
+    "%SCRIPT_DIR%src\transport\http_server.cpp" ^
+    "%SCRIPT_DIR%src\transport\broker.cpp" ^
+    "%SCRIPT_DIR%src\transport\instance_file.cpp" ^
+    "%SCRIPT_DIR%src\commands\memory.cpp" ^
+    "%SCRIPT_DIR%src\commands\registers.cpp" ^
+    "%SCRIPT_DIR%src\commands\debug.cpp" ^
+    "%SCRIPT_DIR%src\commands\disasm.cpp" ^
+    "%SCRIPT_DIR%src\commands\breakpoints.cpp" ^
+    "%SCRIPT_DIR%src\commands\modules.cpp" ^
+    "%SCRIPT_DIR%src\commands\symbols.cpp" ^
+    "%SCRIPT_DIR%src\commands\metadata.cpp" ^
+    "%SCRIPT_DIR%src\commands\threads.cpp" ^
+    "%SCRIPT_DIR%src\commands\raw.cpp" ^
     "%PLUGINSDK%\x64dbg.lib" ^
     "%PLUGINSDK%\x64bridge.lib" ^
     "%PLUGINSDK%\jansson\jansson_x64.lib" ^
@@ -44,6 +54,8 @@ echo Assembling x64dbg-mcp package...
 
 if not exist "%PACKAGE_DIR%" mkdir "%PACKAGE_DIR%"
 if not exist "%PACKAGE_DIR%\web" mkdir "%PACKAGE_DIR%\web"
+
+del /Q "%PACKAGE_DIR%\tool_registry.py" 2>nul
 
 copy /Y "%MCP_SERVER_DIR%\server.py" "%PACKAGE_DIR%\server.py" >nul
 copy /Y "%MCP_SERVER_DIR%\bridge_client.py" "%PACKAGE_DIR%\bridge_client.py" >nul

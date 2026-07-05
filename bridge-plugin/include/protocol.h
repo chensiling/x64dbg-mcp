@@ -10,6 +10,7 @@
 #define HTTP_INSTANCE_ROOT "x64dbg-mcp"
 #define HTTP_INSTANCE_DIR "instances"
 #define MAX_COMMAND_SIZE (64 * 1024)
+#define MAX_MEMORY_READ_SIZE (64 * 1024)
 
 #define CMD_READ_MEMORY       "read_memory"
 #define CMD_WRITE_MEMORY      "write_memory"
@@ -22,7 +23,6 @@
 #define CMD_TOGGLE_BREAKPOINT "toggle_breakpoint"
 #define CMD_GET_BREAKPOINT_CONDITION    "get_breakpoint_condition"
 #define CMD_SET_BREAKPOINT_CONDITION    "set_breakpoint_condition"
-#define CMD_APPEND_BREAKPOINT_CONDITION "append_breakpoint_condition"
 #define CMD_CLEAR_BREAKPOINT_CONDITION  "clear_breakpoint_condition"
 #define CMD_GET_DEBUG_STATE   "get_debug_state"
 #define CMD_RUN               "run"
@@ -42,15 +42,9 @@
 #define CMD_GET_COMMENT       "get_comment"
 #define CMD_SET_COMMENT       "set_comment"
 #define CMD_ASSEMBLE          "assemble"
-#define CMD_GET_STRING        "get_string"
-#define CMD_FIND_STRING       "find_string"
-#define CMD_RUN_TO             "run_to"
-#define CMD_SET_EIP             "set_eip"
 #define CMD_GET_THREADS         "get_threads"
-#define CMD_FIND_BYTES          "find_bytes"
 #define CMD_GET_FUNCTION_INFO   "get_function_info"
 #define CMD_GET_XREFS           "get_xrefs"
-#define CMD_SET_BP_FILTER       "set_bp_filter"
 #define CMD_CMD_EXEC          "cmd_exec"
 #define CMD_ENUM_LABELS        "enum_labels"
 #define CMD_ENUM_COMMENTS      "enum_comments"

@@ -108,28 +108,10 @@ def get_breakpoint_condition(bridge: BridgeCall, addr: str, bp_type: str = "auto
     return bridge("get_breakpoint_condition", {"addr": addr, "type": bp_type})
 
 
-def set_breakpoint_condition(bridge: BridgeCall, addr: str, condition: str | None = None,
-                             conditions: list[str] | None = None, op: str = "and",
+def set_breakpoint_condition(bridge: BridgeCall, addr: str, condition: str,
                              bp_type: str = "auto") -> dict:
-    params: dict[str, Any] = {"addr": addr, "type": bp_type}
-    if condition:
-        params["condition"] = condition
-    if conditions:
-        params["conditions"] = conditions
-        params["op"] = op
+    params: dict[str, Any] = {"addr": addr, "type": bp_type, "condition": condition}
     return bridge("set_breakpoint_condition", params)
-
-
-def append_breakpoint_condition(bridge: BridgeCall, addr: str, condition: str | None = None,
-                                conditions: list[str] | None = None, op: str = "and",
-                                bp_type: str = "auto") -> dict:
-    params: dict[str, Any] = {"addr": addr, "type": bp_type}
-    if condition:
-        params["condition"] = condition
-    if conditions:
-        params["conditions"] = conditions
-        params["op"] = op
-    return bridge("append_breakpoint_condition", params)
 
 
 def clear_breakpoint_condition(bridge: BridgeCall, addr: str, bp_type: str = "auto") -> dict:
@@ -185,34 +167,12 @@ def set_comment(bridge: BridgeCall, addr: str, comment: str) -> dict:
 
 # ── Assemble ────────────────────────────────────────────────────────
 
-def assemble(bridge: BridgeCall, addr: str, instruction: str) -> dict:
-    return bridge("assemble", {"addr": addr, "instruction": instruction})
-
-
-# ── Strings ─────────────────────────────────────────────────────────
-
-def get_string(bridge: BridgeCall, addr: str) -> dict:
-    return bridge("get_string", {"addr": addr})
-
-
-def find_string(bridge: BridgeCall, pattern: str) -> dict:
-    return bridge("find_string", {"pattern": pattern})
-
-
-# ── Search ──────────────────────────────────────────────────────────
-
-def find_bytes(bridge: BridgeCall, pattern: str) -> dict:
-    return bridge("find_bytes", {"pattern": pattern})
-
-
-# ── Execution flow ──────────────────────────────────────────────────
-
-def run_to(bridge: BridgeCall, addr: str) -> dict:
-    return bridge("run_to", {"addr": addr})
-
-
-def set_eip(bridge: BridgeCall, addr: str) -> dict:
-    return bridge("set_eip", {"addr": addr})
+def assemble(bridge: BridgeCall, addr: str, instruction: str, write: bool = True) -> dict:
+    return bridge("assemble", {
+        "addr": addr,
+        "instruction": instruction,
+        "write": "true" if write else "false",
+    })
 
 
 def get_function_info(bridge: BridgeCall, addr: str) -> dict:

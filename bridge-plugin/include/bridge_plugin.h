@@ -10,14 +10,14 @@
 #include <stdio.h>
 #include <stdarg.h>
 
-#include "../pluginsdk/bridgemain.h"
-#include "../pluginsdk/_plugins.h"
-#include "../pluginsdk/_dbgfunctions.h"
-#include "../pluginsdk/_scriptapi_label.h"
-#include "../pluginsdk/_scriptapi_comment.h"
-#include "../pluginsdk/_scriptapi_module.h"
-#include "../pluginsdk/_scriptapi_symbol.h"
-#include "../pluginsdk/jansson/jansson.h"
+#include "bridgemain.h"
+#include "_plugins.h"
+#include "_dbgfunctions.h"
+#include "_scriptapi_label.h"
+#include "_scriptapi_comment.h"
+#include "_scriptapi_module.h"
+#include "_scriptapi_symbol.h"
+#include "jansson.h"
 #include "protocol.h"
 
 // ---------------------------------------------------------------------------
@@ -63,7 +63,7 @@ cmd_handler get_handler(const char* method);
 void process_request(json_t* req, char* out_buf, size_t out_buf_size);
 
 // ---------------------------------------------------------------------------
-// Utility functions (util.cpp)
+// Utility functions (src/common/util.cpp)
 // ---------------------------------------------------------------------------
 void hex_encode(const unsigned char* data, size_t len, char* out);
 size_t hex_decode(const char* hex, unsigned char* out);
@@ -74,20 +74,17 @@ json_t* addr_json(duint value);
 json_t* json_string_safe(const char* value);
 char* json_escape(const char* src);
 json_t* build_value_response(const char* id, json_t* data);
+json_t* build_error_response_code(const char* id, const char* code, const char* msg);
 json_t* build_error_response(const char* id, const char* msg);
 
 // ---------------------------------------------------------------------------
-// Debug state helpers (commands.cpp)
+// Debug state helpers (src/commands/debug.cpp)
 // ---------------------------------------------------------------------------
 const char* get_debug_state_string();
-bool wait_for_debug_state(const char* expected, DWORD timeoutMs);
 
 // ---------------------------------------------------------------------------
-// Breakpoint helpers (commands.cpp)
+// Breakpoint helpers (src/commands/breakpoints.cpp)
 // ---------------------------------------------------------------------------
-bool append_condition_expr(char* out, size_t outSize, const char* text, char* err, size_t errSize);
-bool get_condition_joiner(json_t* params, const char** outJoiner, const char** outOp, char* err, size_t errSize);
-bool build_break_condition(json_t* params, char* out, size_t outSize, char* err, size_t errSize);
 const char* bp_type_to_string(BPXTYPE type);
 bool get_bp_type_param(json_t* params, BPXTYPE* out, char* err, size_t errSize);
 bool resolve_bp_ref(duint addr, BPXTYPE requestedType, BP_REF* ref, BPXTYPE* actualType);
@@ -101,10 +98,9 @@ struct text_capture
 void capture_text_callback(const char* text, void* userdata);
 bool read_break_condition(duint addr, BPXTYPE requestedType, char* out, size_t outSize, BPXTYPE* actualType);
 bool write_break_condition(duint addr, BPXTYPE requestedType, const char* condition, BPXTYPE* actualType, char* err, size_t errSize);
-bool combine_break_conditions(const char* left, const char* right, json_t* params, char* out, size_t outSize, const char** outOp, char* err, size_t errSize);
 
 // ---------------------------------------------------------------------------
-// Command handlers (commands.cpp)
+// Command handlers (src/commands/*.cpp)
 // ---------------------------------------------------------------------------
 void handle_read_memory(json_t* req, json_t* params, json_t** out_resp);
 void handle_write_memory(json_t* req, json_t* params, json_t** out_resp);
@@ -135,20 +131,12 @@ void handle_set_label(json_t* req, json_t* params, json_t** out_resp);
 void handle_get_comment(json_t* req, json_t* params, json_t** out_resp);
 void handle_set_comment(json_t* req, json_t* params, json_t** out_resp);
 void handle_assemble(json_t* req, json_t* params, json_t** out_resp);
-void handle_run_to(json_t* req, json_t* params, json_t** out_resp);
-void handle_set_eip(json_t* req, json_t* params, json_t** out_resp);
 void handle_get_threads(json_t* req, json_t* params, json_t** out_resp);
 void handle_get_breakpoint_condition(json_t* req, json_t* params, json_t** out_resp);
 void handle_set_breakpoint_condition(json_t* req, json_t* params, json_t** out_resp);
-void handle_append_breakpoint_condition(json_t* req, json_t* params, json_t** out_resp);
 void handle_clear_breakpoint_condition(json_t* req, json_t* params, json_t** out_resp);
-void handle_set_bp_filter(json_t* req, json_t* params, json_t** out_resp);
-void handle_find_bytes(json_t* req, json_t* params, json_t** out_resp);
 void handle_get_function_info(json_t* req, json_t* params, json_t** out_resp);
 void handle_get_xrefs(json_t* req, json_t* params, json_t** out_resp);
-void handle_get_string(json_t* req, json_t* params, json_t** out_resp);
-char* normalize_string(const char* s);
-void handle_find_string(json_t* req, json_t* params, json_t** out_resp);
 void handle_enum_labels(json_t* req, json_t* params, json_t** out_resp);
 void handle_enum_comments(json_t* req, json_t* params, json_t** out_resp);
 void handle_enum_imports(json_t* req, json_t* params, json_t** out_resp);
@@ -156,7 +144,7 @@ void handle_enum_exports(json_t* req, json_t* params, json_t** out_resp);
 void handle_cmd_exec(json_t* req, json_t* params, json_t** out_resp);
 
 // ---------------------------------------------------------------------------
-// HTTP server (http_server.cpp)
+// HTTP server (src/transport/http_server.cpp)
 // ---------------------------------------------------------------------------
 bool send_all(SOCKET sock, const char* data, int len);
 void send_http_response(SOCKET client, int status, const char* reason, const char* contentType, const char* body);
@@ -168,7 +156,7 @@ bool bind_http_socket(SOCKET listenSocket, unsigned short* outPort);
 DWORD WINAPI http_thread(LPVOID param);
 
 // ---------------------------------------------------------------------------
-// Broker management (broker.cpp)
+// Broker management (src/transport/broker.cpp)
 // ---------------------------------------------------------------------------
 void get_target_hint(char* out, size_t outSize);
 bool get_plugin_config_dir(char* out, size_t outSize);
@@ -184,7 +172,7 @@ void register_or_unregister_session();
 DWORD WINAPI watchdog_thread(LPVOID param);
 
 // ---------------------------------------------------------------------------
-// MCP server lifecycle (bridge_plugin.cpp)
+// MCP server lifecycle (src/plugin.cpp)
 // ---------------------------------------------------------------------------
 #define MENU_ENTRY_START_MCP 1
 #define MENU_ENTRY_STOP_MCP  2
@@ -192,7 +180,7 @@ void start_mcp_server();
 void stop_mcp_server();
 
 // ---------------------------------------------------------------------------
-// Instance file management (instance_file.cpp)
+// Instance file management (src/transport/instance_file.cpp)
 // ---------------------------------------------------------------------------
 json_t* build_instance_info_json();
 void delete_instance_file();

@@ -24,7 +24,6 @@ TOOL_TO_CMD: dict[str, str] = {
     "breakpoint_toggle": "toggle_breakpoint",
     "breakpoint_condition_get": "get_breakpoint_condition",
     "breakpoint_condition_set": "set_breakpoint_condition",
-    "breakpoint_condition_append": "append_breakpoint_condition",
     "breakpoint_condition_clear": "clear_breakpoint_condition",
     "debug_run": "run",
     "debug_pause": "pause",
@@ -33,13 +32,9 @@ TOOL_TO_CMD: dict[str, str] = {
     "debug_step_over": "step_over",
     "debug_step_out": "step_out",
     "debug_get_state": "get_debug_state",
-    "run_to": "run_to",
-    "set_eip": "set_eip",
     "threads_get": "get_threads",
-    "find_bytes": "find_bytes",
     "get_function_info": "get_function_info",
     "get_xrefs": "get_xrefs",
-    "set_bp_filter": "set_breakpoint_condition",
     "modules_get": "get_modules",
     "module_info": "get_module_info",
     "symbols_get": "get_symbols",
@@ -51,9 +46,6 @@ TOOL_TO_CMD: dict[str, str] = {
     "comment_get": "get_comment",
     "comment_set": "set_comment",
     "assemble": "assemble",
-    "string_read": "get_string",
-    "find_string": "find_string",
-    "cmd_exec": "cmd_exec",
     "labels_list": "enum_labels",
     "comments_list": "enum_comments",
     "imports_list": "enum_imports",
@@ -68,7 +60,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "type": "object",
             "properties": {
                 "addr": REQUIRED_ADDRESS,
-                "size": {"type": "string", "default": "256", "description": "Bytes to read (max 16MB)."},
+                "size": {"type": "string", "default": "256", "description": "Bytes to read (max 64KB)."},
             },
             "required": ["addr"],
         },
@@ -167,25 +159,6 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
     },
     {
-        "name": "breakpoint_condition_append",
-        "description": "Append one or more expressions to an existing x64dbg break condition.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "addr": REQUIRED_ADDRESS,
-                "type": {"type": "string", "enum": ["auto", "normal", "hardware", "memory", "dll", "exception"], "default": "auto", "description": "Breakpoint type. auto searches common types at the address."},
-                "condition": {"type": "string", "description": "x64dbg expression to append."},
-                "conditions": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Multiple x64dbg expressions to append.",
-                },
-                "op": {"type": "string", "enum": ["and", "or"], "default": "and", "description": "How to combine existing and new conditions."},
-            },
-            "required": ["addr"],
-        },
-    },
-    {
         "name": "breakpoint_condition_clear",
         "description": "Clear the native x64dbg break condition from a breakpoint.",
         "inputSchema": {
@@ -236,32 +209,9 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {"name": "comment_get", "description": "Get a comment at an address.", "inputSchema": {"type": "object", "properties": {"addr": REQUIRED_ADDRESS}, "required": ["addr"]}},
     {"name": "comment_set", "description": "Set a comment at an address.", "inputSchema": {"type": "object", "properties": {"addr": REQUIRED_ADDRESS, "comment": {"type": "string", "description": "Comment text."}}, "required": ["addr", "comment"]}},
     {"name": "assemble", "description": "Assemble and write an instruction to an address.", "inputSchema": {"type": "object", "properties": {"addr": REQUIRED_ADDRESS, "instruction": {"type": "string", "description": "Assembly ('mov eax, 0x1234')."}}, "required": ["addr", "instruction"]}},
-    {"name": "string_read", "description": "Read a string at an address from the debugged process.", "inputSchema": {"type": "object", "properties": {"addr": REQUIRED_ADDRESS}, "required": ["addr"]}},
-    {"name": "find_string", "description": "Fuzzy search for a string pattern in process memory.", "inputSchema": {"type": "object", "properties": {"pattern": {"type": "string", "description": "String pattern to search for."}}, "required": ["pattern"]}},
-    {"name": "find_bytes", "description": "Search for a hex byte pattern in process memory.", "inputSchema": {"type": "object", "properties": {"pattern": {"type": "string", "description": "Hex byte pattern ('48 8D 15' or '488D15')."}}, "required": ["pattern"]}},
-    {"name": "run_to", "description": "Set a temporary one-shot breakpoint and run to an address.", "inputSchema": {"type": "object", "properties": {"addr": REQUIRED_ADDRESS}, "required": ["addr"]}},
-    {"name": "set_eip", "description": "Set the instruction pointer (EIP/RIP) to an address.", "inputSchema": {"type": "object", "properties": {"addr": REQUIRED_ADDRESS}, "required": ["addr"]}},
     {"name": "threads_get", "description": "Get the list of threads in the debugged process with details.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_function_info", "description": "Get function boundaries (start/end) for an address.", "inputSchema": {"type": "object", "properties": {"addr": REQUIRED_ADDRESS}, "required": ["addr"]}},
     {"name": "get_xrefs", "description": "Get cross-references (who references this address).", "inputSchema": {"type": "object", "properties": {"addr": REQUIRED_ADDRESS}, "required": ["addr"]}},
-    {
-        "name": "set_bp_filter",
-        "description": "Set a native x64dbg condition on a breakpoint. Pass condition or conditions+op. The breakpoint stops only when the final expression evaluates non-zero.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "addr": REQUIRED_ADDRESS,
-                "condition": {"type": "string", "description": "x64dbg expression. Non-zero = break. Supports registers, memory, arithmetic, and x64dbg expression functions."},
-                "conditions": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Multiple x64dbg expressions to combine into one break condition.",
-                },
-                "op": {"type": "string", "enum": ["and", "or"], "default": "and", "description": "How to combine conditions when conditions is provided."},
-            },
-            "required": ["addr"],
-        },
-    },
     {
         "name": "labels_list",
         "description": "List all user-defined labels in the debugged process. Returns module, RVA, text, and whether each label is manually created.",
@@ -294,7 +244,6 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             },
         },
     },
-    {"name": "cmd_exec", "description": "Execute an x64dbg console command directly.", "inputSchema": {"type": "object", "properties": {"command": {"type": "string", "description": "x64dbg command ('alloc 0x1000', 'msg Hello')."}}, "required": ["command"]}},
 )
 
 
