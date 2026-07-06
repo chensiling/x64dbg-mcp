@@ -7,6 +7,7 @@ set(DIST_DIR "${REPO_ROOT}/build")
 set(PACKAGE_DIR "${DIST_DIR}/x64dbg-mcp")
 set(MCP_SERVER_DIR "${REPO_ROOT}/mcp-server")
 set(INTERMEDIATE_DIR "${CMAKE_BINARY_DIR}/intermediate")
+file(GLOB AGENT_TOOL_FILES "${MCP_SERVER_DIR}/agent_tools/*.py")
 
 add_library(mcp_bridge SHARED
     src/plugin.cpp
@@ -72,14 +73,20 @@ target_link_libraries(mcp_bridge
 )
 
 add_custom_command(TARGET mcp_bridge POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E remove_directory "${PACKAGE_DIR}/__pycache__"
+    COMMAND ${CMAKE_COMMAND} -E remove_directory "${PACKAGE_DIR}/agent_tools"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${PACKAGE_DIR}/web"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PACKAGE_DIR}/agent_tools"
     COMMAND ${CMAKE_COMMAND} -E remove -f "${PACKAGE_DIR}/tool_registry.py"
+    COMMAND ${CMAKE_COMMAND} -E remove -f "${PACKAGE_DIR}/agent_tools.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/server.py" "${PACKAGE_DIR}/server.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/bridge_client.py" "${PACKAGE_DIR}/bridge_client.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/bridge_commands.py" "${PACKAGE_DIR}/bridge_commands.py"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/agent_tools.py" "${PACKAGE_DIR}/agent_tools.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${AGENT_TOOL_FILES} "${PACKAGE_DIR}/agent_tools"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/requirements.txt" "${PACKAGE_DIR}/requirements.txt"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/config.json" "${PACKAGE_DIR}/config.json"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/web/health.html" "${PACKAGE_DIR}/web/health.html"
+    COMMAND ${CMAKE_COMMAND} -E remove_directory "${PACKAGE_DIR}/__pycache__"
+    COMMAND ${CMAKE_COMMAND} -E remove_directory "${PACKAGE_DIR}/agent_tools/__pycache__"
     COMMENT "Assembling x64dbg-mcp package in ${PACKAGE_DIR}"
 )

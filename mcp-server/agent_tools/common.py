@@ -1,0 +1,1118 @@
+from __future__ import annotations
+
+import re
+import time
+import unicodedata
+from typing import Any, Callable
+
+from bridge_commands import (
+    BridgeCall, read_memory, write_memory, get_memory_map,
+    disassemble, get_registers, set_register,
+    get_debug_state, debug_run, debug_pause,
+    debug_step_in, debug_step_over, debug_step_out,
+    get_breakpoints, set_breakpoint, delete_breakpoint, toggle_breakpoint,
+    get_breakpoint_condition, set_breakpoint_condition,
+    get_modules, get_module_info, get_symbols, evaluate,
+    get_call_stack, get_label, get_comment,
+    assemble, get_function_info, get_xrefs,
+    get_threads, enum_labels, enum_comments, enum_imports, enum_exports,
+    cmd_exec,
+)
+
+# ── Helpers ─────────────────────────────────────────────────────────
+
+def _ok(summary: str, **data: Any) -> dict[str, Any]:
+    return {"ok": True, "data": {"summary": summary, **data}, "error": None}
+
+
+def _error(code: str, message: str, **extra: Any) -> dict[str, Any]:
+    return {"ok": False, "data": extra if extra else None, "error": {"code": code, "message": message}}
+
+
+def _workflow_fields(findings: list[dict[str, Any]] | None = None,
+                     evidence: list[dict[str, Any]] | None = None,
+                     next_actions: list[dict[str, Any]] | None = None,
+                     warnings: list[str] | None = None,
+                     truncated: bool = False) -> dict[str, Any]:
+    return {
+        "findings": findings or [],
+        "evidence": evidence or [],
+        "next_actions": next_actions or [],
+        "warnings": warnings or [],
+        "truncated": truncated,
+    }
+
+
+# ── P1: Error code refinement ───────────────────────────────────────
+
+def _require_paused(bridge: BridgeCall) -> dict | None:
+    """Return None if debugger is paused, otherwise an error dict with actionable message."""
+    r = get_debug_state(bridge)
+    d = _raw_data(r)
+    st = d.get("state") if isinstance(d, dict) else "unknown"
+    if st == "paused":
+        return None
+    if st == "running":
+        return _error("DEBUGGER_RUNNING", "Debugger is running. Call pause first, then retry.")
+    if st == "stopped":
+        return _error("DEBUGGER_STOPPED", "No debug target is loaded. Open an executable first.")
+    return _error("UNEXPECTED_STATE", f"Unexpected debugger state '{st}'. Cannot proceed.")
+
+
+def _remap_bridge_error(result: dict, op: str) -> dict:
+    """Remap generic bridge error codes to actionable ones the LLM can self-correct."""
+    if result.get("ok"):
+        return result
+    err = result.get("error") or {}
+    msg = str(err.get("message") or "").lower()
+    code = str(err.get("code") or "UNKNOWN_ERROR")
+
+    if any(kw in msg for kw in ("failed to read memory", "cannot read", "not readable")):
+        return _error("INVALID_ADDRESS", f"{op}: address not readable (invalid or protected)")
+    if "not found" in msg:
+        return _error("NOT_FOUND", f"{op}: not found")
+    if any(kw in msg for kw in ("timeout", "timed out")):
+        return _error("TOOL_TIMEOUT", f"{op}: timed out")
+    if "transport" in msg.lower() or "unavailable" in msg.lower():
+        return _error("BRIDGE_UNAVAILABLE", f"{op}: x64dbg bridge not reachable")
+    if "unknown method" in msg.lower():
+        return _error("UNKNOWN_TOOL", f"{op}: tool or command not recognized")
+    if "failed" in msg or "fail" in msg:
+        return _error("COMMAND_FAILED", f"{op}: bridge command failed — check parameters or debugger state")
+
+    return _error(code, f"{op}: {err.get('message', 'unknown error')}")
+
+
+def _int_arg(args: dict[str, Any], name: str, default: int, lo: int, hi: int) -> int:
+    v = args.get(name, default)
+    try:
+        if isinstance(v, str):
+            n = int(v, 0)
+        else:
+            n = int(v)
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
+
+def _count_value(value: Any, default: int = 0) -> int:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            return int(text, 0)
+        except ValueError:
+            try:
+                return int(text, 16)
+            except ValueError:
+                return default
+    return default
+
+
+def _bool_arg(args: dict[str, Any], name: str, default: bool) -> bool:
+    v = args.get(name, default)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(v)
+
+
+def _str_arg(args: dict[str, Any], name: str, default: str = "") -> str:
+    v = args.get(name, default)
+    return str(v) if v else default
+
+
+def _hex(v: int) -> str:
+    return f"0x{v:X}"
+
+
+def _raw_data(result: dict) -> Any:
+    return result.get("data") if isinstance(result, dict) and result.get("ok") else None
+
+
+def _state_text(result: dict) -> str:
+    d = _raw_data(result)
+    if isinstance(d, dict):
+        return str(d.get("state", "unknown"))
+    return "unknown"
+
+
+def _addr_to_int(value: Any) -> int | None:
+    if isinstance(value, int):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return int(value.strip(), 16)
+    except ValueError:
+        return None
+
+
+MAX_MEMORY_CHUNK = 64 * 1024
+MEM_COMMIT = 0x1000
+PAGE_NOACCESS = 0x01
+PAGE_GUARD = 0x100
+
+
+def _hex_to_bytes(hex_text: str) -> bytes | None:
+    cleaned = "".join(ch for ch in str(hex_text).strip()
+                      if ch not in " \t\r\n,_-")
+    if cleaned.startswith(("0x", "0X")):
+        cleaned = cleaned[2:]
+    if len(cleaned) == 0 or len(cleaned) % 2 != 0:
+        return None
+    try:
+        return bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+
+
+def _bytes_to_hex(data: bytes) -> str:
+    return data.hex().upper()
+
+
+def _read_memory_bytes(bridge: BridgeCall, addr: str | int, size: int) -> bytes | None:
+    if size <= 0:
+        return b""
+    if size > MAX_MEMORY_CHUNK:
+        return None
+    addr_text = _hex(addr) if isinstance(addr, int) else str(addr)
+    mem_r = read_memory(bridge, addr_text, size=size)
+    mem_d = _raw_data(mem_r)
+    if not isinstance(mem_d, dict) or not mem_d.get("data"):
+        return None
+    return _hex_to_bytes(str(mem_d["data"]))
+
+
+def _is_readable_page(page: dict) -> bool:
+    state = _addr_to_int(page.get("state"))
+    protect = _addr_to_int(page.get("protect"))
+    if state is not None and state != MEM_COMMIT:
+        return False
+    if protect is None:
+        return True
+    return not bool(protect & (PAGE_NOACCESS | PAGE_GUARD))
+
+
+def _iter_readable_ranges(bridge: BridgeCall):
+    mm = get_memory_map(bridge)
+    pages_data = _raw_data(mm)
+    pages = pages_data.get("pages") if isinstance(pages_data, dict) else []
+    for page in pages if isinstance(pages, list) else []:
+        if not isinstance(page, dict) or not _is_readable_page(page):
+            continue
+        base = _addr_to_int(page.get("base"))
+        size = _addr_to_int(page.get("size"))
+        if base is None or size is None or size <= 0:
+            continue
+        yield base, size, str(page.get("info") or "")
+
+
+def _is_printable_text(text: str) -> bool:
+    return bool(text) and all(ch >= " " or ch in "\t\n\r" for ch in text)
+
+
+TEXT_HINTS = (
+    "\\", "/", ":", ".", "_", "-", "@", "http", "https", "www.",
+    ".dll", ".exe", ".pdb", ".sys", ".json", ".xml", ".ini", ".dat",
+    "software\\", "system32", "error", "fail", "exception", "debug",
+    "create", "open", "read", "write", "query", "process", "thread",
+)
+
+
+def _looks_like_useful_text(text: str, encoding: str, strict: bool) -> bool:
+    stripped = text.strip("\x00\r\n\t ")
+    if not stripped:
+        return False
+    if not _is_printable_text(stripped):
+        return False
+
+    length = len(stripped)
+    lower = stripped.lower()
+    has_hint = any(hint in lower for hint in TEXT_HINTS)
+    if length < 2:
+        return False
+    if strict and length < 4 and not has_hint:
+        return False
+
+    control_count = 0
+    private_or_invalid = 0
+    ascii_visible = 0
+    alnum = 0
+    cjk = 0
+    punctuation = 0
+    for ch in stripped:
+        code = ord(ch)
+        category = unicodedata.category(ch)
+        if ch in "\t\n\r":
+            continue
+        if code < 0x20 or 0x7F <= code < 0xA0:
+            control_count += 1
+        if category in {"Co", "Cs", "Cn"}:
+            private_or_invalid += 1
+        if 0x20 <= code < 0x7F:
+            ascii_visible += 1
+        if ch.isalnum():
+            alnum += 1
+        elif not ch.isspace():
+            punctuation += 1
+        if 0x3400 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF:
+            cjk += 1
+
+    if control_count or private_or_invalid:
+        return False
+
+    ascii_ratio = ascii_visible / max(1, length)
+    alnum_ratio = alnum / max(1, length)
+    punctuation_ratio = punctuation / max(1, length)
+    cjk_ratio = cjk / max(1, length)
+
+    if ascii_ratio >= 0.5:
+        return True
+    if has_hint:
+        return True
+    if strict and cjk_ratio > 0.7 and length < 8:
+        return False
+    if encoding == "utf-16-le" and strict and ascii_visible == 0 and length < 8:
+        return False
+    return length >= 8 and alnum_ratio >= 0.5 and punctuation_ratio <= 0.35
+
+
+def _decode_string_from_bytes(raw: bytes, strict: bool = False) -> tuple[str, str] | None:
+    if len(raw) < 2:
+        return None
+
+    utf16_end = None
+    for i in range(0, max(0, len(raw) - 1), 2):
+        if raw[i:i + 2] == b"\x00\x00":
+            utf16_end = i
+            break
+    if utf16_end and utf16_end >= 4:
+        try:
+            text = raw[:utf16_end].decode("utf-16-le").rstrip("\x00")
+            if _looks_like_useful_text(text, "utf-16-le", strict):
+                return "utf-16-le", text
+        except UnicodeDecodeError:
+            pass
+
+    ascii_raw = raw.split(b"\x00", 1)[0]
+    for encoding in ("utf-8", "ascii"):
+        try:
+            text = ascii_raw.decode(encoding).rstrip("\x00")
+            if _looks_like_useful_text(text, encoding, strict):
+                return encoding, text
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _normalize_search_text(text: str) -> str:
+    skip = set(" ,!.?;:'\"\t\r\n")
+    return "".join(ch.lower() for ch in text if ch not in skip)
+
+
+def _extract_ascii_strings(raw: bytes, base: int, min_len: int = 2):
+    start = -1
+    current: list[int] = []
+    for i, b in enumerate(raw):
+        if 0x20 <= b < 0x7F or b in (0x09, 0x0A, 0x0D):
+            if start < 0:
+                start = i
+            current.append(b)
+        else:
+            if start >= 0 and len(current) >= min_len:
+                yield base + start, bytes(current).decode("ascii", errors="ignore")
+            start = -1
+            current = []
+    if start >= 0 and len(current) >= min_len:
+        yield base + start, bytes(current).decode("ascii", errors="ignore")
+
+
+def _search_bytes_python(bridge: BridgeCall, pattern: str, max_results: int) -> list[dict[str, Any]] | dict:
+    needle = _hex_to_bytes(pattern)
+    if not needle:
+        return _error("INVALID_PARAM", "byte search pattern must be even-length hex")
+    matches: list[dict[str, Any]] = []
+    overlap = max(0, len(needle) - 1)
+    for base, size, module in _iter_readable_ranges(bridge):
+        offset = 0
+        carry = b""
+        while offset < size:
+            chunk_size = min(MAX_MEMORY_CHUNK, size - offset)
+            chunk = _read_memory_bytes(bridge, base + offset, chunk_size)
+            if chunk is None:
+                offset += chunk_size
+                carry = b""
+                continue
+            scan = carry + chunk
+            scan_base = base + offset - len(carry)
+            pos = scan.find(needle)
+            while pos >= 0:
+                addr = scan_base + pos
+                matches.append({"addr": _hex(addr), "module": module})
+                if len(matches) >= max_results:
+                    return matches
+                pos = scan.find(needle, pos + 1)
+            carry = scan[-overlap:] if overlap else b""
+            offset += chunk_size
+    return matches
+
+
+def _search_string_python(bridge: BridgeCall, pattern: str, max_results: int) -> list[dict[str, Any]] | dict:
+    normalized = _normalize_search_text(pattern)
+    if not normalized:
+        return _error("INVALID_PARAM", "string search pattern is empty after normalization")
+    matches: list[dict[str, Any]] = []
+    carry = 256
+    for base, size, module in _iter_readable_ranges(bridge):
+        offset = 0
+        previous_tail = b""
+        while offset < size:
+            chunk_size = min(MAX_MEMORY_CHUNK, size - offset)
+            chunk = _read_memory_bytes(bridge, base + offset, chunk_size)
+            if chunk is None:
+                offset += chunk_size
+                previous_tail = b""
+                continue
+            scan = previous_tail + chunk
+            scan_base = base + offset - len(previous_tail)
+            for addr, text in _extract_ascii_strings(scan, scan_base, min_len=2):
+                if normalized in _normalize_search_text(text):
+                    matches.append({"addr": _hex(addr), "module": module, "string": text[:512]})
+                    if len(matches) >= max_results:
+                        return matches
+            previous_tail = scan[-carry:]
+            offset += chunk_size
+    return matches
+
+
+def _build_break_condition_expr(condition: str, conditions: Any, op: str) -> str | dict:
+    if condition:
+        expr = condition
+    else:
+        if not isinstance(conditions, list) or not conditions:
+            return _error("MISSING_PARAM", "breakpoint condition requires 'condition' or 'conditions' parameter")
+        items = [str(item) for item in conditions if str(item)]
+        if len(items) != len(conditions):
+            return _error("INVALID_PARAM", "conditions must contain only non-empty strings")
+        if op not in ("and", "or"):
+            return _error("INVALID_PARAM", "op must be 'and' or 'or'")
+        joiner = "&&" if op == "and" else "||"
+        expr = joiner.join(f"({item})" for item in items)
+    if len(expr) >= 256:
+        return _error("INVALID_PARAM", "breakpoint condition is too long")
+    return expr
+
+
+def _write_memory_checked(bridge: BridgeCall, addr: str, data: bytes | str, op: str) -> dict | None:
+    hex_data = _bytes_to_hex(data) if isinstance(data, bytes) else str(data)
+    expected = len(hex_data[2:] if hex_data.startswith(("0x", "0X")) else hex_data) // 2
+    result = write_memory(bridge, addr, hex_data)
+    if not result.get("ok"):
+        return _remap_bridge_error(result, op)
+    written = None
+    data_obj = _raw_data(result)
+    if isinstance(data_obj, dict):
+        written = _addr_to_int(data_obj.get("written"))
+    if written is not None and written != expected:
+        return _error("WRITE_FAILED", f"{op}: expected to write {expected} byte(s), wrote {written}")
+    return None
+
+
+def _wait_while_running(bridge: BridgeCall, timeout_ms: int = 30000, poll_ms: int = 50) -> dict:
+    deadline = time.monotonic() + timeout_ms / 1000
+    last = None
+    while True:
+        r = get_debug_state(bridge)
+        last = r
+        if _state_text(r) != "running":
+            return r
+        if time.monotonic() >= deadline:
+            return r
+        time.sleep(poll_ms / 1000)
+
+
+def _regs_data(bridge: BridgeCall) -> dict[str, Any]:
+    regs_r = get_registers(bridge)
+    regs_d = _raw_data(regs_r)
+    return regs_d if isinstance(regs_d, dict) else {}
+
+
+def _ip_from_regs(regs: dict[str, Any]) -> str | None:
+    ip = regs.get("rip") or regs.get("eip")
+    return str(ip) if ip else None
+
+
+def _wait_after_debug_command(bridge: BridgeCall, old_ip: str | None = None,
+                              timeout_ms: int = 10000, poll_ms: int = 25,
+                              same_ip_grace_ms: int = 750) -> dict[str, Any]:
+    """Wait for an async x64dbg command to actually complete.
+
+    x64dbg may still report "paused" for a few polls immediately after DbgCmdExec.
+    For stepping commands, do not accept a same-IP paused sample until a short grace
+    window expires; otherwise the Agent can return stale pre-step context.
+    """
+    start = time.monotonic()
+    deadline = start + timeout_ms / 1000
+    same_ip_deadline = start + min(timeout_ms, same_ip_grace_ms) / 1000
+    saw_running = False
+    polls = 0
+    last_state = "unknown"
+    last_regs: dict[str, Any] = {}
+    last_ip = None
+
+    while True:
+        polls += 1
+        state_r = get_debug_state(bridge)
+        last_state = _state_text(state_r)
+
+        if last_state == "running":
+            saw_running = True
+            if time.monotonic() >= deadline:
+                return {
+                    "state": last_state,
+                    "regs": last_regs,
+                    "ip": last_ip,
+                    "saw_running": saw_running,
+                    "polls": polls,
+                    "timed_out": True,
+                    "did_not_advance": False,
+                }
+            time.sleep(poll_ms / 1000)
+            continue
+
+        if last_state == "paused":
+            last_regs = _regs_data(bridge)
+            last_ip = _ip_from_regs(last_regs)
+            advanced = old_ip is None or (last_ip is not None and last_ip != old_ip)
+            now = time.monotonic()
+            if advanced or saw_running or now >= same_ip_deadline or now >= deadline:
+                return {
+                    "state": last_state,
+                    "regs": last_regs,
+                    "ip": last_ip,
+                    "saw_running": saw_running,
+                    "polls": polls,
+                    "timed_out": False,
+                    "did_not_advance": bool(old_ip and last_ip == old_ip),
+                }
+
+        else:
+            return {
+                "state": last_state,
+                "regs": last_regs,
+                "ip": last_ip,
+                "saw_running": saw_running,
+                "polls": polls,
+                "timed_out": False,
+                "did_not_advance": False,
+            }
+
+        if time.monotonic() >= deadline:
+            return {
+                "state": last_state,
+                "regs": last_regs,
+                "ip": last_ip,
+                "saw_running": saw_running,
+                "polls": polls,
+                "timed_out": True,
+                "did_not_advance": bool(old_ip and last_ip == old_ip),
+            }
+        time.sleep(poll_ms / 1000)
+
+
+def _changed_regs(before_data: dict, after_data: dict) -> dict[str, dict[str, str]]:
+    changes: dict[str, dict[str, str]] = {}
+    reg_names = ["rax", "rbx", "rcx", "rdx", "rsp", "rbp", "rsi", "rdi",
+                 "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+                 "rip", "eflags",
+                 "eax", "ebx", "ecx", "edx", "esp", "ebp", "esi", "edi", "eip"]
+    for name in reg_names:
+        old = before_data.get(name)
+        new = after_data.get(name)
+        if old is not None and new is not None and old != new:
+            changes[name] = {"old": str(old), "new": str(new)}
+    return changes
+
+
+def _strip_zeros_xmm(regs: dict) -> dict[str, str]:
+    xmm = regs.get("xmm")
+    if not isinstance(xmm, dict):
+        return {}
+    return {k: str(v) for k, v in xmm.items()
+            if isinstance(v, str) and v != "0x00000000000000000000000000000000"}
+
+
+def _build_module_display(module_data: dict | None) -> str | None:
+    if not isinstance(module_data, dict):
+        return None
+    name = module_data.get("name", "")
+    base = module_data.get("base")
+    rva = module_data.get("rva")
+    if name and rva:
+        return f"{name}+{rva}"
+    if name:
+        return str(name)
+    if base:
+        return str(base)
+    return None
+
+
+def _resolve_module_for(bridge: BridgeCall, addr: str) -> dict | None:
+    modules_result = get_modules(bridge)
+    modules_list = _raw_data(modules_result)
+    addr_int = _addr_to_int(addr)
+    if not isinstance(modules_list, dict) or addr_int is None:
+        return None
+    mods = modules_list.get("modules")
+    if not isinstance(mods, list):
+        return None
+    for mod in mods:
+        if not isinstance(mod, dict):
+            continue
+        base = _addr_to_int(mod.get("base"))
+        size = _addr_to_int(mod.get("size"))
+        if base is not None and size is not None and base <= addr_int < base + size:
+            selected = dict(mod)
+            selected["rva"] = _hex(addr_int - base)
+            info = get_module_info(bridge, addr=selected.get("base"))
+            info_data = _raw_data(info)
+            if isinstance(info_data, dict):
+                if info_data.get("name"):
+                    selected["name"] = info_data["name"]
+                if info_data.get("path"):
+                    selected["path"] = info_data["path"]
+            return selected
+    return None
+
+
+def _resolve_page_for(bridge: BridgeCall, addr: str) -> dict | None:
+    mm = get_memory_map(bridge)
+    pages_data = _raw_data(mm)
+    addr_int = _addr_to_int(addr)
+    if not isinstance(pages_data, dict) or addr_int is None:
+        return None
+    pages = pages_data.get("pages")
+    if not isinstance(pages, list):
+        return None
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        base = _addr_to_int(page.get("base"))
+        size = _addr_to_int(page.get("size"))
+        if base is not None and size is not None and base <= addr_int < base + size:
+            return {"base": str(page.get("base")), "size": str(page.get("size")),
+                    "protect": str(page.get("protect")), "type": str(page.get("type")),
+                    "info": str(page.get("info") or "")}
+    return None
+
+
+def _is_executable_page(page: dict) -> bool:
+    try:
+        protect = int(str(page.get("protect", "0")), 16)
+    except (ValueError, TypeError):
+        return False
+    PAGE_EXECUTE = 0x10
+    PAGE_EXECUTE_READ = 0x20
+    PAGE_EXECUTE_READWRITE = 0x40
+    PAGE_EXECUTE_WRITECOPY = 0x80
+    return bool(protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+
+
+def _is_rwx_page(page: dict) -> bool:
+    protect = _addr_to_int(page.get("protect"))
+    return bool(protect is not None and protect & 0x40)
+
+
+def _protect_text(protect_value: Any) -> str:
+    protect = _addr_to_int(protect_value)
+    if protect is None:
+        return str(protect_value or "")
+    base = protect & 0xFF
+    names = {
+        0x01: "NOACCESS",
+        0x02: "R",
+        0x04: "RW",
+        0x08: "WC",
+        0x10: "X",
+        0x20: "XR",
+        0x40: "XRW",
+        0x80: "XWC",
+    }
+    suffix = []
+    if protect & PAGE_GUARD:
+        suffix.append("GUARD")
+    name = names.get(base, _hex(protect))
+    return "|".join([name, *suffix]) if suffix else name
+
+
+def _get_modules_list(bridge: BridgeCall) -> list[dict[str, Any]]:
+    mods_r = get_modules(bridge)
+    mods_d = _raw_data(mods_r)
+    mods = mods_d.get("modules") if isinstance(mods_d, dict) else []
+    return [m for m in mods if isinstance(m, dict)] if isinstance(mods, list) else []
+
+
+def _merge_module_info(bridge: BridgeCall, module: dict[str, Any]) -> dict[str, Any]:
+    result = dict(module)
+    base = result.get("base")
+    if base:
+        info_r = get_module_info(bridge, addr=str(base))
+        info_d = _raw_data(info_r)
+        if isinstance(info_d, dict):
+            for key in ("base", "name", "path", "size"):
+                if info_d.get(key):
+                    result[key] = info_d[key]
+    return result
+
+
+def _resolve_module_arg(bridge: BridgeCall, module_arg: str = "") -> dict[str, Any] | None:
+    if not module_arg:
+        regs_r = get_registers(bridge)
+        regs_d = _raw_data(regs_r)
+        ip = regs_d.get("rip") or regs_d.get("eip") if isinstance(regs_d, dict) else None
+        return _resolve_module_for(bridge, str(ip)) if ip else None
+
+    module_arg = str(module_arg).strip()
+    module_addr = _addr_to_int(module_arg)
+    modules = _get_modules_list(bridge)
+
+    if module_addr is not None:
+        for mod in modules:
+            base = _addr_to_int(mod.get("base"))
+            size = _addr_to_int(mod.get("size"))
+            if base is not None and size is not None and base <= module_addr < base + size:
+                enriched = _merge_module_info(bridge, mod)
+                enriched["rva"] = _hex(module_addr - base)
+                return enriched
+        info_r = get_module_info(bridge, addr=_hex(module_addr))
+        info_d = _raw_data(info_r)
+        return info_d if isinstance(info_d, dict) and info_d.get("base") else None
+
+    info_r = get_module_info(bridge, name=module_arg)
+    info_d = _raw_data(info_r)
+    if isinstance(info_d, dict) and info_d.get("base"):
+        return info_d
+
+    needle = module_arg.lower()
+    for mod in modules:
+        if needle in str(mod.get("name", "")).lower():
+            return _merge_module_info(bridge, mod)
+    return None
+
+
+def _module_pages(bridge: BridgeCall, module: dict[str, Any], limit: int) -> tuple[list[dict[str, Any]], int, int]:
+    base = _addr_to_int(module.get("base"))
+    size = _addr_to_int(module.get("size"))
+    if base is None or size is None:
+        return [], 0, 0
+
+    mm_r = get_memory_map(bridge)
+    mm_d = _raw_data(mm_r)
+    raw_pages = mm_d.get("pages") if isinstance(mm_d, dict) else []
+
+    pages: list[dict[str, Any]] = []
+    exec_count = 0
+    rwx_count = 0
+    for page in raw_pages if isinstance(raw_pages, list) else []:
+        if not isinstance(page, dict):
+            continue
+        page_base = _addr_to_int(page.get("base"))
+        if page_base is None or not (base <= page_base < base + size):
+            continue
+        entry = {
+            "base": page.get("base"),
+            "size": page.get("size"),
+            "protect": _protect_text(page.get("protect")),
+            "type": page.get("type"),
+            "info": page.get("info") or "",
+        }
+        if _is_executable_page(page):
+            exec_count += 1
+            if len(pages) < limit:
+                pages.append(entry)
+        if _is_rwx_page(page):
+            rwx_count += 1
+    return pages, exec_count, rwx_count
+
+
+API_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("anti_debug", ("isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess",
+                    "outputdebugstring", "debugactiveprocess", "queryperformancecounter")),
+    ("dynamic_import", ("loadlibrary", "getprocaddress", "ldrload", "ldrgetprocedureaddress")),
+    ("process_thread", ("createprocess", "openprocess", "virtualalloc", "virtualprotect",
+                        "writeprocessmemory", "createremotethread", "createfilemapping", "mapviewoffile")),
+    ("file", ("createfile", "readfile", "writefile", "deletefile", "movefile", "gettemp", "findfirstfile")),
+    ("registry", ("regopen", "regcreate", "regset", "regquery", "regdelete")),
+    ("network", ("winhttp", "internet", "wsastartup", "connect", "send", "recv", "http", "url")),
+    ("crypto", ("crypt", "bcrypt", "advapi", "hash", "encrypt", "decrypt")),
+    ("service", ("openscmanager", "createservice", "startservice", "controlservice")),
+)
+
+
+def _api_categories(name: Any) -> list[str]:
+    text = str(name or "").lower()
+    if not text:
+        return []
+    return [group for group, keywords in API_GROUPS if any(keyword in text for keyword in keywords)]
+
+
+def _pick_name(item: dict[str, Any]) -> str:
+    return str(item.get("undecorated_name") or item.get("undecorated") or item.get("name") or item.get("decorated") or "")
+
+
+def _limited_named_items(items: list[Any], limit: int, addr_key: str) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = _pick_name(item)
+        if not name:
+            continue
+        entry = {"name": name}
+        if item.get(addr_key):
+            entry["addr"] = item.get(addr_key)
+        if item.get("iat_va"):
+            entry["iat_va"] = item.get("iat_va")
+        if item.get("forwarded") is not None:
+            entry["forwarded"] = item.get("forwarded")
+        categories = _api_categories(name)
+        if categories:
+            entry["categories"] = categories
+        result.append(entry)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _read_pointer(bridge: BridgeCall, addr: int) -> str | None:
+    raw = _read_memory_bytes(bridge, addr, 8)
+    if raw is None or len(raw) < 8:
+        return None
+    return _hex(int.from_bytes(raw[:8], "little"))
+
+
+def _describe_value(bridge: BridgeCall, value: Any, decode_string: bool = True) -> dict[str, Any]:
+    addr = _addr_to_int(value)
+    if addr is None:
+        return {"value": str(value)}
+
+    text = _hex(addr)
+    result: dict[str, Any] = {"value": text}
+    module = _resolve_module_for(bridge, text)
+    module_display = _build_module_display(module)
+    if module_display:
+        result["module"] = module_display
+
+    page = _resolve_page_for(bridge, text)
+    executable_page = False
+    if page:
+        executable_page = _is_executable_page(page)
+        result["page"] = {
+            "base": page.get("base"),
+            "protect": _protect_text(page.get("protect")),
+            "info": page.get("info") or "",
+        }
+
+    if decode_string and not executable_page:
+        raw = _read_memory_bytes(bridge, addr, min(512, MAX_MEMORY_CHUNK))
+    else:
+        raw = None
+    if raw:
+        decoded = _decode_string_from_bytes(raw, strict=True)
+        if decoded:
+            encoding, text_value = decoded
+            result["string"] = text_value[:300]
+            result["encoding"] = encoding
+    return result
+
+
+def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[dict[str, Any] | None, str | None]:
+    regs_r = get_registers(bridge)
+    regs_d = _raw_data(regs_r)
+    if not isinstance(regs_d, dict):
+        return None, "registers are unavailable"
+
+    ip = regs_d.get("rip") or regs_d.get("eip")
+    instruction = None
+    target = None
+    is_call_site = False
+    if ip:
+        disasm_r = disassemble(bridge, str(ip), count=1)
+        disasm_d = _raw_data(disasm_r)
+        if isinstance(disasm_d, dict):
+            instrs = disasm_d.get("instructions", [])
+            if isinstance(instrs, list) and instrs:
+                ins = instrs[0]
+                if isinstance(ins, dict):
+                    instruction = {"addr": ins.get("address"), "instr": ins.get("instruction")}
+                    instr_text = str(ins.get("instruction") or "")
+                    is_call_site = instr_text.strip().lower().startswith("call")
+                    if instr_text.strip().lower().startswith("call") and ins.get("branch_dest"):
+                        target = _describe_value(bridge, ins.get("branch_dest"), decode_string=False)
+
+    args: dict[str, Any] = {}
+    for reg_name in ("rcx", "rdx", "r8", "r9"):
+        if regs_d.get(reg_name) is not None:
+            args[reg_name] = _describe_value(bridge, regs_d.get(reg_name))
+
+    rsp = _addr_to_int(regs_d.get("rsp") or regs_d.get("esp"))
+    stack: list[dict[str, Any]] = []
+    if rsp is not None:
+        for idx in range(stack_args):
+            offset = 0x20 + idx * 8
+            value = _read_pointer(bridge, rsp + offset)
+            stack.append({
+                "index": idx + 5,
+                "addr": _hex(rsp + offset),
+                "value": _describe_value(bridge, value) if value else None,
+            })
+
+    data = {
+        "ip": ip,
+        "instruction": instruction,
+        "is_call_site": is_call_site,
+        "call_target": target,
+        "convention": "win64",
+        "register_args": args,
+        "stack_args": stack,
+    }
+    return data, None
+
+
+def _xref_summary(bridge: BridgeCall, addr: str, limit: int) -> list[dict[str, Any]]:
+    xr = get_xrefs(bridge, addr)
+    xr_data = _raw_data(xr)
+    raw_xrefs = xr_data.get("xrefs", []) if isinstance(xr_data, dict) else []
+    result: list[dict[str, Any]] = []
+    for xref in raw_xrefs if isinstance(raw_xrefs, list) else []:
+        if not isinstance(xref, dict):
+            continue
+        x_addr = xref.get("addr")
+        entry = {"addr": x_addr, "type": xref.get("type", "unknown")}
+        if x_addr:
+            mod = _resolve_module_for(bridge, str(x_addr))
+            module_display = _build_module_display(mod)
+            if module_display:
+                entry["module"] = module_display
+        result.append(entry)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _instruction_immediates(instruction: str) -> list[str]:
+    values = []
+    for match in re.findall(r"0x[0-9A-Fa-f]+", instruction):
+        addr = _addr_to_int(match)
+        if addr is not None and addr >= 0x10000:
+            values.append(_hex(addr))
+    return values
+
+
+def _symbol_bounds_for_addr(bridge: BridgeCall, addr: str) -> dict[str, Any] | None:
+    target = _addr_to_int(addr)
+    module = _resolve_module_for(bridge, addr)
+    if target is None or not module or not module.get("base"):
+        return None
+
+    syms_r = get_symbols(bridge, str(module["base"]))
+    syms_d = _raw_data(syms_r)
+    raw_symbols = syms_d.get("symbols", []) if isinstance(syms_d, dict) else []
+    if not isinstance(raw_symbols, list):
+        return None
+
+    symbols: list[tuple[int, dict[str, Any]]] = []
+    for sym in raw_symbols:
+        if not isinstance(sym, dict):
+            continue
+        sym_addr = _addr_to_int(sym.get("address"))
+        name = _pick_name(sym)
+        if sym_addr is None or not name:
+            continue
+        symbols.append((sym_addr, sym))
+    if not symbols:
+        return None
+
+    symbols.sort(key=lambda item: item[0])
+    previous: tuple[int, dict[str, Any]] | None = None
+    following: tuple[int, dict[str, Any]] | None = None
+    for sym_addr, sym in symbols:
+        if sym_addr <= target:
+            previous = (sym_addr, sym)
+            continue
+        following = (sym_addr, sym)
+        break
+
+    if not previous:
+        return None
+    start_addr, start_sym = previous
+    distance = target - start_addr
+    if distance > 0x2000:
+        return None
+
+    end_addr = following[0] if following and 0 < following[0] - start_addr <= 0x20000 else None
+    confidence = "medium" if distance <= 0x400 else "low"
+    result = {
+        "start": _hex(start_addr),
+        "end": _hex(end_addr) if end_addr else None,
+        "size": _hex(end_addr - start_addr) if end_addr else None,
+        "source": "symbols",
+        "confidence": confidence,
+        "symbol": _pick_name(start_sym),
+    }
+    return result
+
+
+def _resolve_memory_operands(instr_text: str, bridge: BridgeCall) -> str | None:
+    """Extract [addr] from instruction and resolve memory value."""
+    matches = re.findall(r'(\w+:)?\[([^\]]+)\]', instr_text)
+    if not matches:
+        return None
+    seg = matches[0][0] or ""
+    expr = matches[0][1].strip()
+    # For LEA, skip — it doesn't dereference memory
+    if instr_text.strip().lower().startswith("lea "):
+        return None
+    try:
+        r = evaluate(bridge, f"{seg}[{expr}]")
+        d = _raw_data(r)
+        if isinstance(d, dict) and d.get("success"):
+            return str(d.get("value"))
+    except Exception:
+        pass
+    return None
+
+
+# ── Watch helpers ───────────────────────────────────────────────────
+
+def _snapshot_memory(bridge: BridgeCall, addrs: list[str]) -> dict[str, str | None]:
+    snap: dict[str, str | None] = {}
+    for addr in addrs:
+        r = read_memory(bridge, addr, size=8)
+        d = _raw_data(r)
+        if isinstance(d, dict) and d.get("data"):
+            snap[addr] = str(d["data"])
+        else:
+            snap[addr] = None
+    return snap
+
+
+def _diff_memory(before: dict[str, str | None], after: dict[str, str | None]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for addr in before:
+        old = before.get(addr)
+        new = after.get(addr)
+        if old is not None and new is not None and old != new:
+            result[addr] = {"old": old, "new": new}
+        else:
+            result[addr] = None
+    return result
+
+
+# ── Stop reason ─────────────────────────────────────────────────────
+
+def _check_breakpoint_hit(bridge: BridgeCall, ip: str | None) -> dict | None:
+    """Check if IP matches an enabled breakpoint. Returns bp dict if hit."""
+    if not ip:
+        return None
+    ip_int = _addr_to_int(ip)
+    bp_r = get_breakpoints(bridge)
+    bp_data = _raw_data(bp_r)
+    if not isinstance(bp_data, list):
+        return None
+    for b in bp_data:
+        if not isinstance(b, dict):
+            continue
+        bp_addr = _addr_to_int(b.get("address"))
+        if ip_int is not None and bp_addr == ip_int and b.get("enabled"):
+            return {"addr": b.get("address"), "type": b.get("type"),
+                    "condition": b.get("break_condition"), "name": b.get("name")}
+    return None
+
+
+def _breakpoint_list(bridge: BridgeCall) -> list[dict[str, Any]]:
+    bp_r = get_breakpoints(bridge)
+    bp_data = _raw_data(bp_r)
+    if not isinstance(bp_data, list):
+        return []
+    return [b for b in bp_data if isinstance(b, dict)]
+
+
+def _breakpoint_summary_items(bridge: BridgeCall) -> list[dict[str, Any]]:
+    return [{"addr": b.get("address"), "enabled": b.get("enabled"),
+             "type": b.get("type"), "condition": b.get("break_condition"),
+             "name": b.get("name")}
+            for b in _breakpoint_list(bridge)]
+
+
+def _stop_reason(bridge: BridgeCall, state: str, ip: str | None,
+                 timed_out: bool = False) -> dict[str, Any]:
+    if state == "running":
+        return {
+            "type": "wait_timeout" if timed_out else "running",
+            "message": "debuggee is still running" if timed_out else "debuggee is running",
+        }
+    if state == "stopped":
+        return {"type": "process_exit", "message": "debuggee is stopped or exited"}
+    if state != "paused":
+        return {"type": "unknown_state", "message": f"debugger state is {state}"}
+
+    bp = _check_breakpoint_hit(bridge, ip)
+    if bp:
+        return {"type": "breakpoint", "message": "stopped at enabled breakpoint", "breakpoint": bp}
+
+    instr = None
+    if ip:
+        disasm_r = disassemble(bridge, ip, count=1)
+        disasm_d = _raw_data(disasm_r)
+        if isinstance(disasm_d, dict):
+            instrs = disasm_d.get("instructions", [])
+            if isinstance(instrs, list) and instrs and isinstance(instrs[0], dict):
+                instr = str(instrs[0].get("instruction") or "")
+    if instr and instr.strip().lower().startswith("int3"):
+        return {"type": "trap_or_exception", "message": "paused at int3/trap instruction", "instruction": instr}
+
+    return {"type": "unknown_paused", "message": "paused for an unknown debugger event"}
+
+
+def _find_breakpoint(bridge: BridgeCall, addr: str, bp_type: str | None = None) -> dict | None:
+    target = _addr_to_int(addr)
+    if target is None:
+        return None
+    bp_r = get_breakpoints(bridge)
+    bp_data = _raw_data(bp_r)
+    if not isinstance(bp_data, list):
+        return None
+    for bp in bp_data:
+        if not isinstance(bp, dict):
+            continue
+        bp_addr = _addr_to_int(bp.get("address"))
+        if bp_addr == target and (bp_type is None or bp.get("type") == bp_type):
+            return bp
+    return None
+
+
+# ── Undo stack ──────────────────────────────────────────────────────
+
+_undo_history: list[dict[str, Any]] = []
+
+
+def _save_undo(addr: str, original_bytes: str):
+    _undo_history.append({"addr": addr, "bytes": original_bytes})
+
+
+def _pop_undo(addr: str | None = None) -> dict[str, Any] | None:
+    if not _undo_history:
+        return None
+    if addr is None:
+        return _undo_history.pop()
+    for i in range(len(_undo_history) - 1, -1, -1):
+        if _undo_history[i]["addr"] == addr:
+            return _undo_history.pop(i)
+    return None
+
+
+__all__ = [name for name in globals() if not name.startswith("__")]

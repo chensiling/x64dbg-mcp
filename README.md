@@ -8,7 +8,7 @@ x64dbg 的 MCP Server——通过 MCP 协议让任意 AI Agent 远程控制 x64d
 AI Agent (MCP 客户端)
     │  stdio (JSON-RPC, 十六进制字符串)
     ▼
-Python Agent 工具层 (agent_tools.py)  ← 25 个意图级工具
+Python Agent 工具层 (agent_tools/)  ← 25 个意图级工具
     │  组合调用
     ▼
 Python 桥命令 SDK (bridge_commands.py)  ← 38 个内部原子操作
@@ -64,13 +64,24 @@ build\
     server.py
     bridge_client.py
     bridge_commands.py
-    agent_tools.py
+    agent_tools\
+      __init__.py
+      definitions.py
+      dispatch.py
+      common.py
+      state.py
+      movement.py
+      analysis.py
+      examine.py
+      modify.py
+      discover.py
+      query.py
     requirements.txt
     web\
       health.html
 ```
 
-`build.bat` 会自动删除 `.lib`、`.exp`、`.pdb`、`.obj` 等中间产物。CMake 示例中 `build\cmake` 是临时生成目录，构建成功后可以删除；最终部署文件仍保留在根 `build`。
+`build.bat` 会把 `.obj`、`.lib`、`.exp`、`.pdb` 等编译中间产物放到 `build\intermediate\`，编译成功后自动删除该目录，并清理组包目录里的 `__pycache__`。CMake 示例中 `build\cmake` 是临时生成目录，构建成功后可以删除；最终部署文件仍保留在根 `build`。
 
 ### 2. 安装 Python 依赖
 
@@ -97,7 +108,18 @@ C:\path\to\x64dbg\release\x64\plugins\
     server.py
     bridge_client.py
     bridge_commands.py
-    agent_tools.py
+    agent_tools\
+      __init__.py
+      definitions.py
+      dispatch.py
+      common.py
+      state.py
+      movement.py
+      analysis.py
+      examine.py
+      modify.py
+      discover.py
+      query.py
     requirements.txt
     web\
       health.html
@@ -139,16 +161,27 @@ mcp-server\                        ← 复制到 build\x64dbg-mcp\
   server.py                       MCP服务端——broker模式（HTTP）或stdio模式（MCP客户端）
   bridge_client.py                HTTP客户端——连接broker或直连插件实例
   bridge_commands.py              桥命令SDK——38个内部原子操作（不暴露给MCP）
-  agent_tools.py                  Agent工具层——25个意图级MCP工具
+  agent_tools\                    Agent工具层——25个意图级MCP工具
+    __init__.py                   对外导出 get_tools/execute_agent_tool/is_agent_tool
+    definitions.py                MCP 工具 schema
+    dispatch.py                   工具名到 handler 的映射
+    common.py                     响应、参数、地址/字节、状态与解析辅助
+    state.py                      status / pause / state
+    movement.py                   step_into / step_over / step_out / go_to / run
+    analysis.py                   module_summary / analyze_function / current_call_args
+    examine.py                    examine / stack / xrefs / info
+    modify.py                     set / patch / undo / breakpoint
+    discover.py                   search / symbols / strings
+    query.py                      evaluate / labels / comments
   requirements.txt                唯一依赖：mcp>=1.0.0
   web\health.html                 Broker健康状态可视化页面
 
-mcp-server\tool_registry.py 是旧版工具映射，仅在源码中保留参考，不会复制到 `build\x64dbg-mcp\`；构建脚本会在组包时删除历史残留的 `tool_registry.py`。
+mcp-server\tool_registry.py 是旧版工具映射，仅在源码中保留参考，不会复制到 `build\x64dbg-mcp\`；构建脚本会在组包时删除历史残留的 `tool_registry.py`、旧版 `agent_tools.py` 和 Python `__pycache__` 缓存目录。
 ```
 
 `build` 由 `build.bat` 或 CMake 从 `bridge-plugin`（编译为 `mcp_bridge.dp64`）和 `mcp-server`（复制到 `x64dbg-mcp\`）生成。部署时应整体使用这两个产物。
 
-C++ 后端已完成 `BACKEND_REFACTOR.md` 的 primitive 化：文件按领域拆分，C++ 只保留基础 x64dbg 操作。`run_to`、`set_eip`、`get_string`、`find_string`、`find_bytes`、`append_breakpoint_condition`、`set_bp_filter` 已从 C++ 协议、dispatch、头文件和 Python SDK 中移除；等待、搜索、字符串解码、条件组合、临时断点和 undo 由 `agent_tools.py` 组合完成。
+C++ 后端已完成 `BACKEND_REFACTOR.md` 的 primitive 化：文件按领域拆分，C++ 只保留基础 x64dbg 操作。`run_to`、`set_eip`、`get_string`、`find_string`、`find_bytes`、`append_breakpoint_condition`、`set_bp_filter` 已从 C++ 协议、dispatch、头文件和 Python SDK 中移除；等待、搜索、字符串解码、条件组合、临时断点和 undo 由 `agent_tools/` 组合完成。
 
 ### C++ primitive 命令边界
 

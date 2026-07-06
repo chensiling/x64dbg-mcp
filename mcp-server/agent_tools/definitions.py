@@ -1,0 +1,563 @@
+from __future__ import annotations
+
+from typing import Any
+
+ADDRESS_HELP = "Hex address string (e.g. '0x7FF642030338')."
+ADDRESS_REQ = "Hex address string (e.g. '0x7FF642030338'). Required."
+
+AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+
+    # ── Orient ──────────────────────────────────────────────────────
+
+    {
+        "name": "status",
+        "description": (
+            "Get lightweight debugger/session status without requiring pause. "
+            "Returns debugger state, current IP when safely available, and counts for modules, "
+            "threads, and breakpoints when reachable. Use first when unsure whether the target "
+            "is running, paused, stopped, or bridge-connected. Works in any debugger state."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "pause",
+        "description": (
+            "Pause a running debuggee, wait until x64dbg reports paused, then return compact state. "
+            "Use after DEBUGGER_RUNNING or before analysis tools that require pause. "
+            "Returns timeout information if the process cannot be paused in time."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "timeout_ms": {
+                    "type": "string", "default": "5000",
+                    "description": "Max wait time in milliseconds.",
+                },
+            },
+        },
+    },
+    {
+        "name": "state",
+        "description": (
+            "Get full debug context: state, registers (non-zero XMM only), disassembly at IP, "
+            "call stack (top 5 with symbol only), thread summary, and breakpoint list. "
+            "~800-1200 tokens. "
+            "Use when you need to understand the complete situation before making a decision. "
+            "Requires debugger paused; use status/pause first if the target may be running."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "disasm_count": {
+                    "type": "string", "default": "12",
+                    "description": "Instructions to disassemble at IP.",
+                },
+                "stack_frames": {
+                    "type": "string", "default": "5",
+                    "description": "Call stack frames to include.",
+                },
+                "include_threads": {"type": "boolean", "default": True},
+                "include_breakpoints": {"type": "boolean", "default": True},
+            },
+        },
+    },
+
+    # ── Navigate ────────────────────────────────────────────────────
+
+    {
+        "name": "step_into",
+        "description": (
+            "Step into the next instruction, then return state with changed registers highlighted. "
+            "Waits for x64dbg to finish the async step so stale same-IP samples are not reported as success. "
+            "Use for instruction-level tracing when you need to enter CALL instructions. "
+            "After a RET, this may land in calling code. "
+            "Use step_over if you don't want to enter calls. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_disasm": {
+                    "type": "boolean", "default": True,
+                    "description": "Include disassembly at new IP.",
+                },
+                "watch_addrs": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Memory addresses to snapshot and diff after stepping (8 bytes each).",
+                },
+            },
+        },
+    },
+    {
+        "name": "step_over",
+        "description": (
+            "Step over the next instruction — CALLs are executed without entering, "
+            "then return state with changed registers highlighted. Waits for x64dbg to finish the async step. "
+            "Use when you want to skip into function internals. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_disasm": {
+                    "type": "boolean", "default": True,
+                    "description": "Include disassembly at new IP.",
+                },
+                "watch_addrs": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Memory addresses to snapshot and diff after stepping (8 bytes each).",
+                },
+            },
+        },
+    },
+    {
+        "name": "step_out",
+        "description": (
+            "Execute until the current function returns, then return context at the call site. "
+            "If x64dbg first stops on the RET instruction, the Agent executes that RET and verifies the caller address. "
+            "Use when you're done analyzing a function and want to go back to the caller. "
+            "If already in the top-level function, the debugger will keep running. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_disasm": {
+                    "type": "boolean", "default": True,
+                    "description": "Include disassembly at return site.",
+                },
+                "watch_addrs": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Memory addresses to snapshot and diff after stepping (8 bytes each).",
+                },
+            },
+        },
+    },
+    {
+        "name": "go_to",
+        "description": (
+            "Set a temporary one-shot breakpoint at addr and continue execution. "
+            "Returns state when the breakpoint is hit. The temporary breakpoint is auto-deleted. "
+            "Use to jump to a specific location for analysis. "
+            "Times out after 30 seconds if not hit; returns current state then. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "addr": {"type": "string", "description": ADDRESS_REQ},
+                "watch_addrs": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Memory addresses to snapshot and diff after arriving (8 bytes each).",
+                },
+            },
+            "required": ["addr"],
+        },
+    },
+    {
+        "name": "run",
+        "description": (
+            "Continue execution. The debuggee keeps running until a breakpoint, exception, exit, or manual pause occurs. "
+            "timeout_ms only limits how long this MCP call waits; timeout does not pause the debuggee. "
+            "Returns context and stop_reason when a stop occurs, or state='running' with timed_out=true if still running. "
+            "Use after setting breakpoints with the breakpoint tool. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "timeout_ms": {
+                    "type": "string", "default": "30000",
+                    "description": "Max wait time in milliseconds.",
+                },
+            },
+        },
+    },
+
+    # ── Examine ─────────────────────────────────────────────────────
+
+    {
+        "name": "examine",
+        "description": (
+            "Examine memory at an address — auto-detects what's there and returns the right data. "
+            "Code section → disassembly. Readable string → decoded text. "
+            "Known function → function boundaries. Otherwise → hex+ASCII dump. "
+            "Also returns module, label, and comment if available. "
+            "Use whenever you want to know 'what is at address X?' without guessing which tool to call. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "addr": {"type": "string", "description": ADDRESS_REQ},
+                "size": {
+                    "type": "string", "default": "256",
+                    "description": "Bytes to read (for hex dump fallback).",
+                },
+            },
+            "required": ["addr"],
+        },
+    },
+    {
+        "name": "stack",
+        "description": (
+            "Get call stack. Each frame returns only the return address, symbol name, and module "
+            "— no redundant nested details. "
+            "Use to understand the execution path to the current location. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "string", "default": "16",
+                    "description": "Max frames to return.",
+                },
+            },
+        },
+    },
+    {
+        "name": "xrefs",
+        "description": (
+            "Get all cross-references to an address — who calls, jumps to, or uses this location. "
+            "Each reference is annotated with module and instruction text. "
+            "Use to find callers of a function or track data usage. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "addr": {"type": "string", "description": ADDRESS_REQ},
+            },
+            "required": ["addr"],
+        },
+    },
+    {
+        "name": "info",
+        "description": (
+            "Get all metadata for an address: module (base+name+path), label, comment, "
+            "enclosing function boundaries, and memory page permissions. No disassembly. "
+            "Use to get a high-level understanding of what region an address belongs to. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "addr": {"type": "string", "description": ADDRESS_REQ},
+                "include_xrefs": {"type": "boolean", "default": False},
+            },
+            "required": ["addr"],
+        },
+    },
+    {
+        "name": "module_summary",
+        "description": (
+            "Build a reverse-engineering summary for one loaded module: module identity, "
+            "imports/exports samples, symbol counts, string samples, executable/RWX pages, "
+            "findings, evidence, warnings, and suggested next actions. "
+            "Use at the start of triage or when deciding what a module likely does. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "module": {
+                    "type": "string",
+                    "description": "Module name or base address. Defaults to the current IP module.",
+                },
+                "count": {
+                    "type": "string", "default": "25",
+                    "description": "Max imports, exports, strings, and pages to return in samples.",
+                },
+            },
+        },
+    },
+    {
+        "name": "analyze_function",
+        "description": (
+            "Analyze a function around addr: function boundaries, slim disassembly, calls, "
+            "API-looking targets, referenced strings, callers/xrefs, possible current call args, "
+            "findings, evidence, warnings, and next actions. "
+            "Use when you need semantic evidence for what code does instead of stepping line by line. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "addr": {
+                    "type": "string",
+                    "description": "Function address. Defaults to current RIP/EIP.",
+                },
+                "count": {
+                    "type": "string", "default": "80",
+                    "description": "Max instructions to inspect.",
+                },
+                "include_disasm": {
+                    "type": "string", "default": "true",
+                    "description": "Return slim disassembly when true.",
+                },
+            },
+        },
+    },
+    {
+        "name": "current_call_args",
+        "description": (
+            "Interpret the current instruction using the Windows x64 calling convention. "
+            "Returns RCX/RDX/R8/R9, optional stack arguments, and pointer dereference hints "
+            "such as strings/modules. Use when stopped before a CALL or inside API triage. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stack_args": {
+                    "type": "string", "default": "4",
+                    "description": "Additional stack arguments to read after the 32-byte shadow space.",
+                },
+            },
+        },
+    },
+
+    # ── Modify ──────────────────────────────────────────────────────
+
+    {
+        "name": "set",
+        "description": (
+            "Set a register value or change the instruction pointer (EIP/RIP). "
+            "Pass 'name' (register name), 'value' (new value as hex or decimal), "
+            "and the tool auto-detects whether this is a register or EIP change. "
+            "To change EIP specifically, use name='eip' or name='rip'. "
+            "Returns old and new values. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Register name (rax, rip, eip...) or 'eip'/'rip' to set instruction pointer.",
+                },
+                "value": {
+                    "type": "string",
+                    "description": "New value — hex string (e.g. '0x1000') or decimal.",
+                },
+            },
+            "required": ["name", "value"],
+        },
+    },
+    {
+        "name": "patch",
+        "description": (
+            "Write assembly instructions or raw hex bytes at an address. "
+            "Accepts 'instruction' (assembly text like 'nop' or 'mov eax, 1'), "
+            "'bytes' (hex like '90 90'), or 'nop_count' (number of NOP bytes to write). "
+            "Auto-saves original bytes to the undo stack. Use undo to restore. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "addr": {"type": "string", "description": ADDRESS_REQ},
+                "instruction": {
+                    "type": "string",
+                    "description": "Assembly instruction to assemble and write (e.g. 'nop', 'xor eax, eax').",
+                },
+                "bytes": {
+                    "type": "string",
+                    "description": "Raw hex bytes to write (e.g. '90 90' or '9090').",
+                },
+                "nop_count": {
+                    "type": "string",
+                    "description": "Shortcut: write this many NOP (0x90) bytes at addr.",
+                },
+            },
+            "required": ["addr"],
+        },
+    },
+    {
+        "name": "undo",
+        "description": (
+            "Undo the most recent patch at an address, restoring original bytes. "
+            "Each address has its own undo history. Empty params undoes the most recent patch globally."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "addr": {"type": "string", "description": "Optional: undo patch at this specific address."},
+            },
+        },
+    },
+    {
+        "name": "breakpoint",
+        "description": (
+            "Unified breakpoint management. "
+            "action='set' — set a breakpoint (optionally with condition). "
+            "action='delete' — delete a breakpoint. "
+            "action='toggle' — toggle enable/disable. "
+            "action='list' — list all breakpoints (summary only). "
+            "action='clear_all' — clear all software breakpoints and verify none remain. "
+            "action='condition' — set a break condition expression. "
+            "After set/delete/toggle/condition/clear_all, auto-verifies by listing the breakpoint state. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["set", "delete", "toggle", "list", "condition", "clear_all"],
+                    "description": "Breakpoint action to perform.",
+                },
+                "addr": {"type": "string", "description": "Address for set/delete/toggle/condition."},
+                "type": {
+                    "type": "string", "enum": ["normal", "hardware", "memory"],
+                    "default": "normal",
+                    "description": "Breakpoint type (for set).",
+                },
+                "condition": {
+                    "type": "string",
+                    "description": "x64dbg expression for conditional breakpoint (non-zero = break). For set/condition action.",
+                },
+                "conditions": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Multiple x64dbg expressions combined for break condition. Use with op.",
+                },
+                "op": {
+                    "type": "string", "enum": ["and", "or"], "default": "and",
+                    "description": "How to combine conditions when using conditions array.",
+                },
+                "hw_type": {
+                    "type": "string", "enum": ["access", "write", "execute"],
+                    "default": "execute",
+                    "description": "For hardware BP: access type.",
+                },
+                "hw_size": {
+                    "type": "string", "enum": ["byte", "word", "dword", "qword"],
+                    "default": "dword",
+                    "description": "For hardware BP: size.",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+
+    # ── Discover ────────────────────────────────────────────────────
+
+    {
+        "name": "search",
+        "description": (
+            "Search process memory. "
+            "find='bytes' — search for hex byte pattern. "
+            "find='string' — search for text (case-insensitive, punctuation-insensitive). "
+            "Results include address, module, and context (string content or nearby code). "
+            "Use to find data or code patterns without knowing their exact address. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "find": {
+                    "type": "string", "enum": ["bytes", "string"],
+                    "description": "What to search for.",
+                },
+                "pattern": {"type": "string", "description": "Search pattern: hex for bytes, text for string."},
+                "count": {
+                    "type": "string", "default": "20",
+                    "description": "Max matches to return.",
+                },
+            },
+            "required": ["find", "pattern"],
+        },
+    },
+    {
+        "name": "symbols",
+        "description": (
+            "Search for symbols (functions, exports) across all loaded modules. "
+            "Supports fuzzy matching — 'MessageBox' matches 'MessageBoxW', 'MessageBoxA', etc. "
+            "Use to find the address of a function by name. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Symbol name to search for (partial match)."},
+                "module": {
+                    "type": "string",
+                    "description": "Optional: limit search to this module name (e.g. 'kernel32.dll').",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "strings",
+        "description": (
+            "List readable strings in a memory range or module. "
+            "Use to discover error messages, registry paths, URLs, and other text embedded in a binary. "
+            "Specify 'module' (name or base address) to scan a specific module, "
+            "or 'addr'+'size' to scan an arbitrary range. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "module": {
+                    "type": "string",
+                    "description": "Module name (e.g. 'kernel32.dll') or base address to scan.",
+                },
+                "addr": {"type": "string", "description": "Start address of the range to scan."},
+                "size": {"type": "string", "description": "Size of the range to scan. Required if addr is given."},
+                "min_length": {
+                    "type": "string", "default": "4",
+                    "description": "Minimum string length.",
+                },
+                "count": {
+                    "type": "string", "default": "100",
+                    "description": "Max strings to return.",
+                },
+            },
+        },
+    },
+
+    # ── Query ────────────────────────────────────────────────────────
+
+    {
+        "name": "evaluate",
+        "description": (
+            "Evaluate an x64dbg expression and return its value. "
+            "Supports registers ('rip'), memory dereferences ('[rsp+8]'), "
+            "arithmetic ('rcx+0x18'), and module!symbol references. "
+            "Use to resolve addresses and compute offsets without manual calculation. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "expression": {"type": "string", "description": "x64dbg expression to evaluate (e.g. 'rip+0x100', '[rsp]', 'kernel32.GetProcAddress')."},
+            },
+            "required": ["expression"],
+        },
+    },
+    {
+        "name": "labels",
+        "description": (
+            "List all user-defined labels in the debugged process. "
+            "Returns module, RVA, text, and whether each label is manually created. "
+            "Use to discover what addresses have been named. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "comments",
+        "description": (
+            "List all user-defined comments in the debugged process. "
+            "Returns module, RVA, text, and whether each comment is manually created. "
+            "Use to discover annotated addresses. "
+            "Requires debugger paused."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+)
+
+AGENT_TOOL_NAMES = {t["name"] for t in AGENT_TOOL_DEFINITIONS}
