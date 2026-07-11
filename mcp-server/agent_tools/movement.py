@@ -313,14 +313,22 @@ def _step_out(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if st == "paused" and ip:
         ret_disasm_r = disassemble(bridge, str(ip), count=1)
         ret_disasm_d = _raw_data(ret_disasm_r)
-        ret_instr = None
+        ret_instruction = None
         if isinstance(ret_disasm_d, dict):
             instrs = ret_disasm_d.get("instructions", [])
             if isinstance(instrs, list) and instrs and isinstance(instrs[0], dict):
-                ret_instr = str(instrs[0].get("instruction") or "").strip().lower()
+                ret_instruction = instrs[0]
+        ret_fact_error = (
+            _instruction_fact_error(ret_instruction, "step out return instruction")
+            if isinstance(ret_instruction, dict) else None
+        )
         if not ret_disasm_r.get("ok") or not isinstance(ret_disasm_d, dict):
             failed_sources.append("disassemble:step_out_ret")
-        if ret_instr and ret_instr.startswith("ret"):
+        elif ret_instruction is None:
+            failed_sources.append("disassemble:step_out_ret_missing_instruction")
+        elif ret_fact_error:
+            failed_sources.append("disassemble:step_out_ret_structured_facts")
+        if isinstance(ret_instruction, dict) and not ret_fact_error and _instruction_is_return(ret_instruction):
             stopped_at_ret = True
             ret_eval = evaluate(bridge, "[rsp]" if "rsp" in after_d else "[esp]")
             ret_eval_d = _raw_data(ret_eval)

@@ -23,9 +23,18 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             )
     warnings: list[str] = []
     failed_sources: list[str] = []
-    findings: list[dict[str, Any]] = []
     evidence: list[dict[str, Any]] = [{"type": "debugger_state", "state": st}]
     next_actions: list[dict[str, Any]] = []
+
+    target = {
+        "pid": state_d.get("target_pid"),
+        "image": state_d.get("target_image"),
+        "generation": state_d.get("target_generation"),
+    }
+    last_event = state_d.get("last_event") if isinstance(state_d.get("last_event"), dict) else {}
+    event = {"seq": state_d.get("event_seq"), **last_event}
+    evidence.append({"type": "target_identity", **target})
+    evidence.append({"type": "debugger_event", **event})
 
     modules_r = get_modules(bridge)
     modules_d = _raw_data(modules_r)
@@ -56,23 +65,47 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
 
     ip = None
     module_display = None
+    current: dict[str, Any] | None = None
     if st == "paused":
-        regs_r = get_registers(bridge)
-        regs_d = _raw_data(regs_r)
-        if isinstance(regs_d, dict):
-            ip = regs_d.get("rip") or regs_d.get("eip")
-            if ip:
-                module_display = _build_module_display(_resolve_module_for(bridge, str(ip)))
-                evidence.append({"type": "ip", "addr": ip, "module": module_display})
-        if not isinstance(regs_d, dict) or not ip:
-            failed_sources.append("get_registers")
+        current_raw = state_d.get("current") if isinstance(state_d.get("current"), dict) else {}
+        ip = current_raw.get("ip")
+        if _addr_to_int(ip) is None:
+            regs_r = get_registers(bridge)
+            regs_d = _raw_data(regs_r)
+            ip = regs_d.get("rip") or regs_d.get("eip") if isinstance(regs_d, dict) else None
+            if _addr_to_int(ip) is None:
+                failed_sources.append("get_registers")
+                ip = None
+        if ip:
+            current = {
+                "ip": ip,
+                "module": current_raw.get("module"),
+                "path": current_raw.get("module_path"),
+                "base": None,
+                "rva": None,
+            }
+            module_info, module_error = _validated_module_info(
+                get_module_info(bridge, addr=str(ip)), "status current module"
+            )
+            if module_error:
+                failed_sources.append("get_module_info:current")
+            elif module_info:
+                base_int = _addr_to_int(module_info.get("base"))
+                ip_int = _addr_to_int(ip)
+                current.update({
+                    "module": module_info.get("name"),
+                    "path": module_info.get("path"),
+                    "base": module_info.get("base"),
+                    "rva": _hex(ip_int - base_int) if base_int is not None and ip_int is not None else None,
+                })
+                module_display = _build_module_display({**module_info, "rva": current["rva"]})
+            evidence.append({"type": "current_location", **current})
         next_actions.extend([
             {"tool": "state", "args": {}, "reason": "get full paused context"},
             {"tool": "analyze_function", "args": {"addr": str(ip)} if ip else {}, "reason": "summarize code at current IP"},
             {"tool": "module_summary", "args": {}, "reason": "triage current module"},
         ])
     elif st == "running":
-        findings.append({"type": "state", "message": "debuggee is running; analysis tools require pause"})
         next_actions.append({"tool": "pause", "args": {}, "reason": "pause the target before analysis"})
     elif st == "stopped":
         warnings.append("No active debug target is loaded.")
@@ -85,13 +118,15 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
 
     return _ok(summary,
                state=st,
+               target=target,
+               current=current,
+               event=event,
                ip=ip,
                module=module_display,
                modules=module_count,
                threads={"count": thread_count, "current": current_thread},
                breakpoints=breakpoint_count,
                **_workflow_fields(
-                   findings=findings,
                    evidence=evidence,
                    next_actions=next_actions,
                    warnings=warnings + [f"Optional status source failed: {item}" for item in failed_sources],
@@ -198,11 +233,19 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         disasm_data = _raw_data(disasm_r)
         if isinstance(disasm_data, dict) and isinstance(disasm_data.get("instructions"), list):
             instrs = disasm_data["instructions"]
-            disasm = [{"addr": i.get("address"), "instr": i.get("instruction"),
-                       "bytes": i.get("bytes_text"), "branch": i.get("branch"),
-                       "branch_dest": i.get("branch_dest"),
-                       "resolved": _resolve_memory_operands(str(i.get("instruction") or ""), bridge)}
-                      for i in instrs if isinstance(i, dict)]
+            structured: list[dict[str, Any]] = []
+            malformed = False
+            for index, instruction in enumerate(instrs):
+                fact_error = _instruction_fact_error(instruction, f"state disassembly instruction {index}")
+                if fact_error:
+                    malformed = True
+                    break
+                assert isinstance(instruction, dict)
+                structured.append(_slim_instruction_fact(instruction))
+            if malformed:
+                failed_sources.append("disassemble:structured_facts")
+            else:
+                disasm = structured
         else:
             failed_sources.append("disassemble")
 

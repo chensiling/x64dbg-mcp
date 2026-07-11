@@ -54,10 +54,13 @@ def _examine(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             return _error("INVALID_RESPONSE", f"disassemble code at {addr}: missing instruction list")
         instrs = disasm_d["instructions"]
 
-        disasm_slim = [{"addr": i.get("address"), "instr": i.get("instruction"),
-                        "bytes": i.get("bytes_text"), "branch": i.get("branch"),
-                        "branch_dest": i.get("branch_dest")}
-                       for i in instrs if isinstance(i, dict)]
+        disasm_slim: list[dict[str, Any]] = []
+        for index, instruction in enumerate(instrs):
+            fact_error = _instruction_fact_error(instruction, f"examine instruction {index}")
+            if fact_error:
+                return fact_error
+            assert isinstance(instruction, dict)
+            disasm_slim.append(_slim_instruction_fact(instruction))
 
         summary = f"Code at {addr}"
         if module_display:
