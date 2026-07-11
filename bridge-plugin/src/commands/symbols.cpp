@@ -7,12 +7,25 @@ void handle_get_symbols(json_t* req, json_t* params, json_t** out_resp)
     if(!require_addr_param(params, "module_base", id, &base, out_resp))
         return;
 
+    const DBGFUNCTIONS* funcs = DbgFunctions();
+    if(!funcs || !funcs->ModBaseFromAddr)
+    {
+        *out_resp = build_error_response_code(id, "UNAVAILABLE", "module lookup API is unavailable");
+        return;
+    }
+    duint resolvedBase = funcs->ModBaseFromAddr(base);
+    if(!resolvedBase)
+    {
+        *out_resp = build_error_response_code(id, "NOT_FOUND", "module not found for module_base");
+        return;
+    }
+
     struct symbol_context
     {
         json_t* symbols;
     } ctx = { json_array() };
 
-    DbgSymbolEnum(base, [](const SYMBOLPTR* sym, void* user) -> bool {
+    bool enumOk = DbgSymbolEnum(resolvedBase, [](const SYMBOLPTR* sym, void* user) -> bool {
         struct symbol_context* c = (struct symbol_context*)user;
         SYMBOLINFO info = {0};
         DbgGetSymbolInfo(sym, &info);
@@ -39,9 +52,15 @@ void handle_get_symbols(json_t* req, json_t* params, json_t** out_resp)
         json_array_append_new(c->symbols, s);
         return true;
     }, &ctx);
+    if(!enumOk)
+    {
+        json_decref(ctx.symbols);
+        *out_resp = build_error_response_code(id, "SOURCE_FAILED", "failed to enumerate module symbols");
+        return;
+    }
 
     json_t* data = json_object();
-    json_object_set_new(data, "module_base", addr_json(base));
+    json_object_set_new(data, "module_base", addr_json(resolvedBase));
     json_object_set_new(data, "symbols", ctx.symbols);
     *out_resp = build_value_response(id, data);
 }

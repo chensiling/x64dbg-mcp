@@ -38,23 +38,68 @@ static const char* disasm_segment_name(SEGMENTREG segment)
     }
 }
 
-static void extract_instruction_mnemonic(const char* instruction, char* out, size_t outSize)
+static void copy_instruction_token(instruction_token_span token, char* out, size_t outSize)
 {
     if(!out || !outSize)
         return;
     out[0] = '\0';
-    if(!instruction)
+    if(!token.begin)
         return;
-
-    while(*instruction == ' ' || *instruction == '\t')
-        instruction++;
-    size_t length = 0;
-    while(instruction[length] && instruction[length] != ' ' && instruction[length] != '\t')
-        length++;
+    size_t length = token.length;
     if(length >= outSize)
         length = outSize - 1;
-    memcpy(out, instruction, length);
+    for(size_t i = 0; i < length; i++)
+        out[i] = instruction_ascii_lower(token.begin[i]);
     out[length] = '\0';
+}
+
+static json_t* build_memory_read_fact(duint address, size_t width)
+{
+    json_t* read = json_object();
+    json_object_set_new(read, "method", json_string("DbgMemRead"));
+    json_object_set_new(read, "width", addr_json(duint(width)));
+
+    if(width == 0 || width > 64)
+    {
+        json_object_set_new(read, "available", json_false());
+        json_object_set_new(read, "scalar_available", json_false());
+        json_object_set_new(read, "limitation", json_string("declared operand width is unavailable or unsupported; value omitted"));
+        return read;
+    }
+
+    unsigned char bytes[64] = {0};
+    bool readOk = DbgMemRead(address, bytes, duint(width));
+    json_object_set_new(read, "available", json_boolean(readOk));
+    bool scalarAvailable = can_publish_memory_scalar(width, readOk, sizeof(duint));
+    json_object_set_new(read, "scalar_available", json_boolean(scalarAvailable));
+    if(!readOk)
+    {
+        json_object_set_new(read, "limitation", json_string("memory read failed for the full declared operand width; value omitted"));
+        return read;
+    }
+
+    char encoded[129] = {0};
+    hex_encode(bytes, width, encoded);
+    json_object_set_new(read, "bytes", json_string(encoded));
+    if(scalarAvailable)
+    {
+        duint scalar = 0;
+        memcpy(&scalar, bytes, width);
+        json_object_set_new(read, "scalar_value", addr_json(scalar));
+        json_object_set_new(read, "byte_order", json_string("little"));
+    }
+    return read;
+}
+
+static json_t* build_unavailable_memory_read(size_t width, const char* limitation)
+{
+    json_t* read = json_object();
+    json_object_set_new(read, "method", json_string("DbgMemRead"));
+    json_object_set_new(read, "width", addr_json(duint(width)));
+    json_object_set_new(read, "available", json_false());
+    json_object_set_new(read, "scalar_available", json_false());
+    json_object_set_new(read, "limitation", json_string(limitation));
+    return read;
 }
 
 json_t* describe_disasm_address(duint addr, char* outDisplay, size_t displaySize, char* outSymbol, size_t symbolSize)
@@ -213,12 +258,21 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
             json_object_set_new(entry, "symbol", json_string(symbol));
         json_object_set_new(entry, "symbol_details", symbolDetails);
         json_object_set_new(entry, "instruction", json_string(instr.instruction));
+        instruction_text_parts instructionParts = parse_instruction_text(instr.instruction);
         char mnemonic[64] = {0};
-        extract_instruction_mnemonic(instr.instruction, mnemonic, sizeof(mnemonic));
+        copy_instruction_token(instructionParts.mnemonic, mnemonic, sizeof(mnemonic));
         json_object_set_new(entry, "mnemonic", json_string(mnemonic));
-        json_object_set_new(entry, "mnemonic_source", json_string("instruction_text_token"));
+        json_object_set_new(entry, "mnemonic_source", json_string("instruction_text_after_prefixes"));
+        json_t* prefixes = json_array();
+        for(size_t prefixIndex = 0; prefixIndex < instructionParts.prefixCount; prefixIndex++)
+        {
+            char prefix[32] = {0};
+            copy_instruction_token(instructionParts.prefixes[prefixIndex], prefix, sizeof(prefix));
+            json_array_append_new(prefixes, json_string(prefix));
+        }
+        json_object_set_new(entry, "prefixes", prefixes);
         json_object_set_new(entry, "instruction_type", json_string(disasm_instruction_type_name(instr.type)));
-        bool decoded = instructionSize > 0 && instr.instruction[0] && strcmp(instr.instruction, "???") != 0;
+        bool decoded = instructionSize > 0 && mnemonic[0] && strcmp(mnemonic, "???") != 0;
         json_object_set_new(entry, "decoded", json_boolean(decoded));
         json_object_set_new(entry, "size", addr_json(instructionSize > 0 ? duint(instructionSize) : 0));
         json_object_set_new(entry, "branch", json_boolean(basicinfo.branch));
@@ -235,7 +289,7 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
         json_t* operands = json_array();
         bool hasMemoryOperand = false;
         duint memoryEffectiveAddress = 0;
-        duint memoryValue = 0;
+        json_t* primaryMemoryRead = NULL;
         for(int operandIndex = 0; operandIndex < instr.argcount && operandIndex < 3; operandIndex++)
         {
             const DISASM_ARG* argument = &instr.arg[operandIndex];
@@ -246,24 +300,22 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
             json_object_set_new(operand, "text", json_string(argument->mnemonic));
             json_object_set_new(operand, "segment", json_string(disasm_segment_name(argument->segment)));
             json_object_set_new(operand, "constant", addr_json(argument->constant));
-            json_object_set_new(operand, "value", addr_json(argument->value));
             if(isMemory)
             {
-                bool readable = DbgMemIsValidReadPtr(argument->value);
                 json_object_set_new(operand, "effective_address", addr_json(argument->value));
-                json_object_set_new(operand, "valid_read_pointer", json_boolean(readable));
-                if(readable)
-                {
-                    json_object_set_new(operand, "memory_value", addr_json(argument->memvalue));
-                    json_object_set_new(operand, "memory_value_source", json_string("DbgDisasmAt"));
-                }
+                size_t memoryWidth = !hasMemoryOperand && (basicinfo.type & TYPE_MEMORY) != 0 ?
+                    size_t(basicinfo.memory.size) : 0;
+                json_t* memoryRead = build_memory_read_fact(argument->value, memoryWidth);
+                json_object_set_new(operand, "read", memoryRead);
                 if(!hasMemoryOperand)
                 {
                     hasMemoryOperand = true;
                     memoryEffectiveAddress = argument->value;
-                    memoryValue = argument->memvalue;
+                    primaryMemoryRead = memoryRead;
                 }
             }
+            else
+                json_object_set_new(operand, "value", addr_json(argument->value));
             json_array_append_new(operands, operand);
         }
         json_object_set_new(entry, "operands", operands);
@@ -283,15 +335,12 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
             json_object_set_new(memory, "size", addr_json(duint(basicinfo.memory.size)));
             if(hasMemoryOperand)
             {
-                bool readable = DbgMemIsValidReadPtr(memoryEffectiveAddress);
                 json_object_set_new(memory, "effective_address", addr_json(memoryEffectiveAddress));
-                json_object_set_new(memory, "valid_read_pointer", json_boolean(readable));
-                if(readable)
-                {
-                    json_object_set_new(memory, "value", addr_json(memoryValue));
-                    json_object_set_new(memory, "value_source", json_string("DbgDisasmAt"));
-                }
+                json_object_set(memory, "read", primaryMemoryRead);
             }
+            else
+                json_object_set_new(memory, "read", build_unavailable_memory_read(
+                    size_t(basicinfo.memory.size), "effective address is unavailable; value omitted"));
             json_object_set_new(entry, "memory", memory);
         }
         char bytesText[96] = {0};

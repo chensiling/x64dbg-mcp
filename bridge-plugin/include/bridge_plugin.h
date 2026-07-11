@@ -20,6 +20,8 @@
 #include "jansson.h"
 #include "protocol.h"
 #include "address_parser.h"
+#include "instruction_facts.h"
+#include "context_guard.h"
 
 // ---------------------------------------------------------------------------
 // Global state
@@ -83,7 +85,7 @@ json_t* build_error_response(const char* id, const char* msg);
 // Debug state helpers (src/commands/debug.cpp)
 // ---------------------------------------------------------------------------
 const char* get_debug_state_string();
-json_t* build_debug_context();
+bool build_debug_context(json_t** outContext);
 void mcp_debug_callback(CBTYPE cbType, void* callbackInfo);
 
 // ---------------------------------------------------------------------------

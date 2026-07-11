@@ -6,7 +6,10 @@
 
 static SRWLOCK g_debugContextLock = SRWLOCK_INIT;
 static unsigned long long g_targetGeneration = 0;
+static unsigned long long g_identityRevision = 0;
 static unsigned long long g_eventSequence = 0;
+static bool g_targetActive = false;
+static bool g_targetIdentityReady = false;
 static DWORD g_targetProcessId = 0;
 static DWORD g_lastEventCode = 0;
 static DWORD g_lastEventProcessId = 0;
@@ -17,13 +20,28 @@ static char g_lastEventName[64] = "plugin_loaded";
 struct debug_context_snapshot
 {
     unsigned long long targetGeneration;
+    unsigned long long identityRevision;
     unsigned long long eventSequence;
+    bool targetActive;
     DWORD targetProcessId;
     DWORD lastEventCode;
     DWORD lastEventProcessId;
     DWORD lastEventThreadId;
     char targetImage[MAX_PATH * 4];
     char lastEventName[64];
+};
+
+struct debug_engine_sample
+{
+    char state[16];
+    bool active;
+    DWORD processId;
+    DWORD threadId;
+    char targetImage[MAX_PATH * 4];
+    bool hasCurrent;
+    duint currentIp;
+    char currentModule[MAX_MODULE_SIZE];
+    char currentModulePath[MAX_PATH * 4];
 };
 
 static const char* windows_debug_event_name(DWORD eventCode)
@@ -62,6 +80,31 @@ static void record_event_locked(const char* name, DWORD code, DWORD processId, D
     snprintf(g_lastEventName, sizeof(g_lastEventName), "%s", name ? name : "unknown");
 }
 
+static debug_context_guard capture_context_guard_locked()
+{
+    debug_context_guard guard = {
+        g_targetGeneration,
+        g_identityRevision,
+        g_eventSequence,
+        g_targetActive,
+    };
+    return guard;
+}
+
+static void capture_context_snapshot_locked(debug_context_snapshot* snapshot)
+{
+    snapshot->targetGeneration = g_targetGeneration;
+    snapshot->identityRevision = g_identityRevision;
+    snapshot->eventSequence = g_eventSequence;
+    snapshot->targetActive = g_targetActive;
+    snapshot->targetProcessId = g_targetProcessId;
+    snapshot->lastEventCode = g_lastEventCode;
+    snapshot->lastEventProcessId = g_lastEventProcessId;
+    snapshot->lastEventThreadId = g_lastEventThreadId;
+    snprintf(snapshot->targetImage, sizeof(snapshot->targetImage), "%s", g_targetImage);
+    snprintf(snapshot->lastEventName, sizeof(snapshot->lastEventName), "%s", g_lastEventName);
+}
+
 static bool query_target_image(char* out, size_t outSize)
 {
     if(!out || outSize < 2)
@@ -95,6 +138,9 @@ void mcp_debug_callback(CBTYPE cbType, void* callbackInfo)
     {
         const PLUG_CB_INITDEBUG* info = (const PLUG_CB_INITDEBUG*)callbackInfo;
         g_targetGeneration++;
+        g_identityRevision++;
+        g_targetActive = true;
+        g_targetIdentityReady = false;
         g_targetProcessId = 0;
         g_targetImage[0] = '\0';
         if(info && info->szFileName)
@@ -107,10 +153,19 @@ void mcp_debug_callback(CBTYPE cbType, void* callbackInfo)
         const PLUG_CB_CREATEPROCESS* info = (const PLUG_CB_CREATEPROCESS*)callbackInfo;
         DWORD processId = info && info->fdProcessInfo ? info->fdProcessInfo->dwProcessId : 0;
         DWORD threadId = info && info->fdProcessInfo ? info->fdProcessInfo->dwThreadId : 0;
+        if(!g_targetActive)
+        {
+            g_targetGeneration++;
+            g_targetActive = true;
+        }
         if(processId)
+        {
             g_targetProcessId = processId;
-        if(info && info->DebugFileName && info->DebugFileName[0])
+            g_targetIdentityReady = true;
+        }
+        if(!g_targetImage[0] && info && info->DebugFileName && info->DebugFileName[0])
             snprintf(g_targetImage, sizeof(g_targetImage), "%s", info->DebugFileName);
+        g_identityRevision++;
         record_event_locked("create_process", CREATE_PROCESS_DEBUG_EVENT, processId, threadId);
         break;
     }
@@ -118,8 +173,17 @@ void mcp_debug_callback(CBTYPE cbType, void* callbackInfo)
     {
         const PLUG_CB_ATTACH* info = (const PLUG_CB_ATTACH*)callbackInfo;
         DWORD processId = info ? info->dwProcessId : 0;
+        if(!g_targetActive)
+        {
+            g_targetGeneration++;
+            g_targetActive = true;
+        }
         if(processId)
+        {
             g_targetProcessId = processId;
+            g_targetIdentityReady = true;
+        }
+        g_identityRevision++;
         record_event_locked("attach", 0, processId, 0);
         break;
     }
@@ -129,8 +193,12 @@ void mcp_debug_callback(CBTYPE cbType, void* callbackInfo)
         const DEBUG_EVENT* event = info ? info->DebugEvent : NULL;
         if(event)
         {
-            if(event->dwProcessId)
+            if(!g_targetProcessId && event->dwProcessId)
+            {
                 g_targetProcessId = event->dwProcessId;
+                g_targetIdentityReady = true;
+                g_identityRevision++;
+            }
             record_event_locked(windows_debug_event_name(event->dwDebugEventCode), event->dwDebugEventCode,
                 event->dwProcessId, event->dwThreadId);
         }
@@ -149,6 +217,9 @@ void mcp_debug_callback(CBTYPE cbType, void* callbackInfo)
         break;
     case CB_STOPDEBUG:
         record_event_locked("stop_debug", 0, g_targetProcessId, 0);
+        g_identityRevision++;
+        g_targetActive = false;
+        g_targetIdentityReady = false;
         g_targetProcessId = 0;
         g_targetImage[0] = '\0';
         break;
@@ -172,53 +243,141 @@ static json_t* decimal_json(unsigned long long value)
     return json_string(text);
 }
 
-json_t* build_debug_context()
+static void collect_debug_engine_sample(debug_engine_sample* sample)
 {
     const char* state = get_debug_state_string();
-    bool active = strcmp(state, "stopped") != 0;
-    DWORD processId = active ? DbgGetProcessId() : 0;
-    DWORD threadId = active ? DbgGetThreadId() : 0;
-    char queriedImage[MAX_PATH * 4] = {0};
-    if(active)
-        query_target_image(queriedImage, sizeof(queriedImage));
+    snprintf(sample->state, sizeof(sample->state), "%s", state);
+    sample->active = strcmp(state, "stopped") != 0;
+    if(!sample->active)
+        return;
 
+    sample->processId = DbgGetProcessId();
+    sample->threadId = DbgGetThreadId();
+    query_target_image(sample->targetImage, sizeof(sample->targetImage));
+
+    if(strcmp(state, "paused") != 0)
+        return;
+
+    REGDUMP_AVX512 regdump = {0};
+    if(!DbgGetRegDumpEx(&regdump, sizeof(regdump)))
+        return;
+    sample->hasCurrent = true;
+    sample->currentIp = regdump.regcontext.cip;
+    const DBGFUNCTIONS* funcs = DbgFunctions();
+    if(funcs && funcs->ModNameFromAddr)
+        funcs->ModNameFromAddr(sample->currentIp, sample->currentModule, true);
+    if(funcs && funcs->ModPathFromAddr)
+        funcs->ModPathFromAddr(sample->currentIp, sample->currentModulePath, int(sizeof(sample->currentModulePath)));
+}
+
+bool build_debug_context(json_t** outContext)
+{
+    if(!outContext)
+        return false;
+    *outContext = NULL;
+
+    debug_engine_sample sample = {0};
     debug_context_snapshot snapshot = {0};
-    AcquireSRWLockExclusive(&g_debugContextLock);
-    if(active && g_targetGeneration == 0)
-        g_targetGeneration = 1;
-    if(processId)
-        g_targetProcessId = processId;
-    if(active && queriedImage[0])
-        snprintf(g_targetImage, sizeof(g_targetImage), "%s", queriedImage);
-    snapshot.targetGeneration = g_targetGeneration;
-    snapshot.eventSequence = g_eventSequence;
-    snapshot.targetProcessId = g_targetProcessId;
-    snapshot.lastEventCode = g_lastEventCode;
-    snapshot.lastEventProcessId = g_lastEventProcessId;
-    snapshot.lastEventThreadId = g_lastEventThreadId;
-    snprintf(snapshot.targetImage, sizeof(snapshot.targetImage), "%s", g_targetImage);
-    snprintf(snapshot.lastEventName, sizeof(snapshot.lastEventName), "%s", g_lastEventName);
-    ReleaseSRWLockExclusive(&g_debugContextLock);
+    bool consistent = false;
+    for(int attempt = 0; attempt < 4 && !consistent; attempt++)
+    {
+        debug_context_guard before = {0};
+        AcquireSRWLockShared(&g_debugContextLock);
+        before = capture_context_guard_locked();
+        ReleaseSRWLockShared(&g_debugContextLock);
+
+        memset(&sample, 0, sizeof(sample));
+        collect_debug_engine_sample(&sample);
+
+        AcquireSRWLockExclusive(&g_debugContextLock);
+        debug_context_guard after = capture_context_guard_locked();
+        if(!debug_context_guard_matches(before, after))
+        {
+            ReleaseSRWLockExclusive(&g_debugContextLock);
+            Sleep(0);
+            continue;
+        }
+
+        bool allowFallbackIdentity = false;
+        if(sample.active != g_targetActive)
+        {
+            if(sample.active && !g_targetActive && g_targetGeneration == 0)
+            {
+                g_targetGeneration = 1;
+                g_identityRevision++;
+                g_targetActive = true;
+                g_targetIdentityReady = false;
+                allowFallbackIdentity = true;
+            }
+            else
+            {
+                ReleaseSRWLockExclusive(&g_debugContextLock);
+                Sleep(0);
+                continue;
+            }
+        }
+
+        if(sample.active)
+        {
+            if(!g_targetIdentityReady && !allowFallbackIdentity)
+            {
+                ReleaseSRWLockExclusive(&g_debugContextLock);
+                Sleep(0);
+                continue;
+            }
+            if(!sample.processId || (g_targetIdentityReady && g_targetProcessId != sample.processId))
+            {
+                ReleaseSRWLockExclusive(&g_debugContextLock);
+                Sleep(0);
+                continue;
+            }
+            if(allowFallbackIdentity)
+            {
+                g_targetProcessId = sample.processId;
+                g_targetIdentityReady = true;
+                if(sample.targetImage[0])
+                    snprintf(g_targetImage, sizeof(g_targetImage), "%s", sample.targetImage);
+                g_identityRevision++;
+            }
+            else if(sample.targetImage[0] && g_targetImage[0] && _stricmp(g_targetImage, sample.targetImage) != 0)
+            {
+                ReleaseSRWLockExclusive(&g_debugContextLock);
+                Sleep(0);
+                continue;
+            }
+            else if(sample.targetImage[0] && !g_targetImage[0])
+            {
+                snprintf(g_targetImage, sizeof(g_targetImage), "%s", sample.targetImage);
+                g_identityRevision++;
+            }
+        }
+        capture_context_snapshot_locked(&snapshot);
+        ReleaseSRWLockExclusive(&g_debugContextLock);
+        consistent = true;
+    }
+
+    if(!consistent)
+        return false;
 
     char pluginId[64] = {0};
     snprintf(pluginId, sizeof(pluginId), "%lu:%u", GetCurrentProcessId(), (unsigned int)g_httpPort);
 
     json_t* context = json_object();
-    json_object_set_new(context, "state", json_string(state));
+    json_object_set_new(context, "state", json_string(sample.state));
     json_object_set_new(context, "plugin_id", json_string(pluginId));
-    json_object_set_new(context, "target_active", json_boolean(active));
-    if(active && snapshot.targetProcessId)
+    json_object_set_new(context, "target_active", json_boolean(snapshot.targetActive));
+    if(snapshot.targetActive && snapshot.targetProcessId)
         json_object_set_new(context, "target_pid", decimal_json(snapshot.targetProcessId));
     else
         json_object_set_new(context, "target_pid", json_null());
-    if(active && snapshot.targetImage[0])
+    if(snapshot.targetActive && snapshot.targetImage[0])
         json_object_set_new(context, "target_image", json_string(snapshot.targetImage));
     else
         json_object_set_new(context, "target_image", json_null());
     json_object_set_new(context, "target_generation", decimal_json(snapshot.targetGeneration));
     json_object_set_new(context, "event_seq", decimal_json(snapshot.eventSequence));
-    if(active && threadId)
-        json_object_set_new(context, "thread_id", decimal_json(threadId));
+    if(snapshot.targetActive && sample.threadId)
+        json_object_set_new(context, "thread_id", decimal_json(sample.threadId));
     else
         json_object_set_new(context, "thread_id", json_null());
 
@@ -229,31 +388,18 @@ json_t* build_debug_context()
     json_object_set_new(lastEvent, "thread_id", decimal_json(snapshot.lastEventThreadId));
     json_object_set_new(context, "last_event", lastEvent);
 
-    if(active && strcmp(state, "paused") == 0)
+    if(snapshot.targetActive && strcmp(sample.state, "paused") == 0 && sample.hasCurrent)
     {
-        REGDUMP_AVX512 regdump = {0};
-        if(DbgGetRegDumpEx(&regdump, sizeof(regdump)))
-        {
-            duint ip = regdump.regcontext.cip;
-            json_t* current = json_object();
-            json_object_set_new(current, "ip", addr_json(ip));
-            const DBGFUNCTIONS* funcs = DbgFunctions();
-            if(funcs && funcs->ModNameFromAddr)
-            {
-                char module[MAX_MODULE_SIZE] = {0};
-                if(funcs->ModNameFromAddr(ip, module, true) && module[0])
-                    json_object_set_new(current, "module", json_string(module));
-            }
-            if(funcs && funcs->ModPathFromAddr)
-            {
-                char modulePath[MAX_PATH * 4] = {0};
-                if(funcs->ModPathFromAddr(ip, modulePath, sizeof(modulePath)) && modulePath[0])
-                    json_object_set_new(current, "module_path", json_string(modulePath));
-            }
-            json_object_set_new(context, "current", current);
-        }
+        json_t* current = json_object();
+        json_object_set_new(current, "ip", addr_json(sample.currentIp));
+        if(sample.currentModule[0])
+            json_object_set_new(current, "module", json_string(sample.currentModule));
+        if(sample.currentModulePath[0])
+            json_object_set_new(current, "module_path", json_string(sample.currentModulePath));
+        json_object_set_new(context, "current", current);
     }
-    return context;
+    *outContext = context;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +411,12 @@ void handle_get_debug_state(json_t* req, json_t* params, json_t** out_resp)
     (void)params;
     const char* id = json_string_value(json_object_get(req, "id"));
 
-    json_t* data = build_debug_context();
+    json_t* data = NULL;
+    if(!build_debug_context(&data))
+    {
+        *out_resp = build_error_response_code(id, "CONTEXT_CHANGED", "target changed while debugger context was sampled; retry the request");
+        return;
+    }
     *out_resp = build_value_response(id, data);
 }
 
