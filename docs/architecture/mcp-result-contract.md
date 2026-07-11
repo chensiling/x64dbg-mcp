@@ -24,6 +24,12 @@
 - Invalid expressions return `INVALID_EXPRESSION` and do not change debugger state.
 - Successful values are returned as canonical hex strings. Optional decimal display is derived by the MCP layer.
 
+### Structured Memory Facts
+
+- A top-level memory fact may exist without an operand when the SDK identifies memory metadata but does not provide `arg_memory`. This shape has no effective address, is unavailable, and may use width `0x0` for unknown size.
+- When a primary memory operand exists, the top-level memory fact also exists and its effective address, size, width, and read evidence match exactly.
+- Additional memory operands have unknown width and unavailable read evidence. They never provide a control-flow target; target resolution uses only the instruction's first control operand.
+
 ## Output Envelope
 
 Every tool retains the stable `ok`, `data`, and `error` fields and adds structured metadata:
