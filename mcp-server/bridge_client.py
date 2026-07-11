@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 import urllib.error
@@ -21,29 +22,43 @@ DEFAULT_BUFFER_SIZE = 256 * 1024
 INSTANCE_DIR = Path(tempfile.gettempdir()) / "x64dbg-mcp" / "instances"
 
 ADDR_KEYS = {"addr", "address", "module_base", "base", "start", "end", "from", "to"}
+ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
+MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
 
 
-def _error_response(code: str, message: str, bridge_id: Any = None) -> dict:
+def _error_response(code: str, message: str, bridge_id: Any = None,
+                    data: Any = None, details: Any = None,
+                    context: dict[str, Any] | None = None) -> dict:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if details is not None:
+        error["details"] = details
     response = {
         "ok": False,
-        "data": None,
-        "error": {"code": code, "message": message},
+        "data": data,
+        "error": error,
     }
     if bridge_id is not None:
         response["bridge_id"] = bridge_id
+    if context is not None:
+        response["context"] = context
     return response
 
 
 def _convert_addrs(params: dict) -> dict:
-    """Convert integer address params to hex strings (safety net for JSON precision)."""
+    """Validate and canonicalize address strings at the bridge JSON boundary."""
     if not params:
         return params
     result = {}
     for k, v in params.items():
-        if k in ADDR_KEYS and isinstance(v, int):
-            result[k] = f"0x{v:X}"
-        else:
+        if k not in ADDR_KEYS:
             result[k] = v
+            continue
+        if isinstance(v, bool) or not isinstance(v, str) or not ADDRESS_RE.fullmatch(v):
+            raise ValueError(f"{k} must be an unsigned 0x-prefixed hexadecimal string")
+        significant = v[2:].lstrip("0") or "0"
+        if len(significant) > 16 or int(significant, 16) > MAX_X64_ADDRESS:
+            raise ValueError(f"{k} exceeds the x64 address range")
+        result[k] = f"0x{int(significant, 16):X}"
     return result
 
 
@@ -53,33 +68,49 @@ def _normalize_response(response: Any) -> dict:
         return _error_response("INVALID_RESPONSE", f"Expected object, got {type(response).__name__}")
 
     bridge_id = response.get("id")
-    if "error" in response:
-        error = response["error"]
+    top_level_error = response.get("error")
+    if top_level_error is not None:
+        error = top_level_error
         if isinstance(error, dict):
             code = str(error.get("code", "BRIDGE_ERROR"))
             message = str(error.get("message", error))
         else:
             code = "BRIDGE_ERROR"
             message = str(error)
-        return _error_response(code, message, bridge_id)
+        return _error_response(code, message, bridge_id, data=response.get("data"), details=error,
+                               context=response.get("context") if isinstance(response.get("context"), dict) else None)
 
     data = response.get("result", response.get("data", response))
-    ok = True
-    error = None
-    if isinstance(data, dict) and data.get("ok") is False:
-        ok = False
-        error = {
-            "code": "COMMAND_FAILED",
-            "message": str(data.get("error", "Bridge command failed")),
-        }
+    failed = response.get("ok") is False
+    if isinstance(data, dict):
+        failed = failed or data.get("ok") is False or data.get("success") is False
+
+    if failed:
+        domain_error = data.get("error") if isinstance(data, dict) else None
+        if isinstance(domain_error, dict):
+            code = str(domain_error.get("code") or "COMMAND_FAILED")
+            message = str(domain_error.get("message") or "Bridge command failed")
+        elif domain_error:
+            code = "COMMAND_FAILED"
+            message = str(domain_error)
+        elif isinstance(data, dict) and data.get("success") is False:
+            code = "COMMAND_FAILED"
+            message = str(data.get("message") or "Bridge command reported success=false")
+        else:
+            code = "COMMAND_FAILED"
+            message = "Bridge command failed"
+        return _error_response(code, message, bridge_id, data=data, details=domain_error,
+                               context=response.get("context") if isinstance(response.get("context"), dict) else None)
 
     normalized = {
-        "ok": ok,
+        "ok": True,
         "data": data,
-        "error": error,
+        "error": None,
     }
     if bridge_id is not None:
         normalized["bridge_id"] = bridge_id
+    if isinstance(response.get("context"), dict):
+        normalized["context"] = response["context"]
     return normalized
 
 
@@ -236,13 +267,17 @@ class BridgeClient:
 
     def call(self, method: str, params: Optional[dict] = None,
              timeout_ms: int = HTTP_TIMEOUT_MS) -> dict:
+        try:
+            converted_params = _convert_addrs(params or {})
+        except ValueError as exc:
+            return _error_response("INVALID_ADDRESS", str(exc))
         if self._base_url is None and not self.connect():
             return _error_response("BRIDGE_UNAVAILABLE", self.last_error or "Cannot connect to x64dbg HTTP bridge")
 
         request = {
             "id": str(int(time.time() * 1000000)),
             "method": method,
-            "params": _convert_addrs(params or {}),
+            "params": converted_params,
         }
 
         try:

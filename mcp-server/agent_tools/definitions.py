@@ -4,6 +4,65 @@ from typing import Any
 
 ADDRESS_HELP = "Hex address string (e.g. '0x7FF642030338')."
 ADDRESS_REQ = "Hex address string (e.g. '0x7FF642030338'). Required."
+ADDRESS_PATTERN = r"^0[xX][0-9A-Fa-f]+$"
+QUANTITY_PATTERN = r"^(?:[0-9]+|0[xX][0-9A-Fa-f]+)$"
+
+AGENT_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "schema_version", "ok", "context", "request", "data", "observations",
+        "derivations", "signals", "limitations", "verification", "error",
+    ],
+    "properties": {
+        "schema_version": {"type": "string", "const": "1"},
+        "ok": {"type": "boolean"},
+        "context": {"type": "object"},
+        "request": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["tool", "requested", "effective"],
+            "properties": {
+                "tool": {"type": "string"},
+                "requested": {"type": "object"},
+                "effective": {"type": "object"},
+            },
+        },
+        "data": {"type": ["object", "null"]},
+        "observations": {"type": "array", "items": {"type": "object"}},
+        "derivations": {"type": "array", "items": {"type": "object"}},
+        "signals": {"type": "array", "items": {"type": "object"}},
+        "limitations": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["warnings", "failed_sources", "partial", "truncated", "has_more", "cursor"],
+            "properties": {
+                "warnings": {"type": "array", "items": {"type": "string"}},
+                "failed_sources": {"type": "array", "items": {"type": "string"}},
+                "partial": {"type": "boolean"},
+                "truncated": {"type": "boolean"},
+                "has_more": {"type": "boolean"},
+                "cursor": {"type": ["string", "null"]},
+            },
+        },
+        "verification": {"type": ["object", "null"]},
+        "error": {
+            "anyOf": [
+                {"type": "null"},
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["code", "message"],
+                    "properties": {
+                        "code": {"type": "string"},
+                        "message": {"type": "string"},
+                        "details": {},
+                    },
+                },
+            ],
+        },
+    },
+}
 
 AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 
@@ -293,7 +352,7 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "description": "Max instructions to inspect.",
                 },
                 "include_disasm": {
-                    "type": "string", "default": "true",
+                    "type": "boolean", "default": True,
                     "description": "Return slim disassembly when true.",
                 },
             },
@@ -561,3 +620,36 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 AGENT_TOOL_NAMES = {t["name"] for t in AGENT_TOOL_DEFINITIONS}
+
+_READ_ONLY_TOOLS = {
+    "status", "state", "examine", "stack", "xrefs", "info", "module_summary",
+    "analyze_function", "current_call_args", "search", "symbols", "strings",
+    "evaluate", "labels", "comments",
+}
+_EXECUTION_TOOLS = {"step_into", "step_over", "step_out", "go_to", "run"}
+_DESTRUCTIVE_TOOLS = {"pause", "set", "patch", "undo", "breakpoint", *_EXECUTION_TOOLS}
+_NON_IDEMPOTENT_TOOLS = {
+    "set", "patch", "undo", "breakpoint", *_EXECUTION_TOOLS,
+}
+_QUANTITY_PROPERTIES = {
+    "timeout_ms", "disasm_count", "stack_frames", "size", "count", "stack_args",
+    "nop_count", "min_length",
+}
+
+for _definition in AGENT_TOOL_DEFINITIONS:
+    _name = _definition["name"]
+    _definition["outputSchema"] = AGENT_OUTPUT_SCHEMA
+    _definition["annotations"] = {
+        "readOnlyHint": _name in _READ_ONLY_TOOLS,
+        "destructiveHint": _name in _DESTRUCTIVE_TOOLS,
+        "idempotentHint": _name not in _NON_IDEMPOTENT_TOOLS,
+        "openWorldHint": _name in _EXECUTION_TOOLS,
+    }
+    _definition["inputSchema"]["additionalProperties"] = False
+    for _property_name, _property in _definition["inputSchema"].get("properties", {}).items():
+        if _property_name == "addr":
+            _property["pattern"] = ADDRESS_PATTERN
+        elif _property_name == "watch_addrs":
+            _property.setdefault("items", {})["pattern"] = ADDRESS_PATTERN
+        elif _property_name in _QUANTITY_PROPERTIES and _property.get("type") == "string":
+            _property["pattern"] = QUANTITY_PATTERN
