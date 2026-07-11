@@ -26,10 +26,10 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | F-06 | done | agent-core-001 | Transactional patch/set/undo | Success requires independent readback match; undo is retained after failed restore; partial writes are reported |
 | F-07 | done | agent-core-001 | Transactional breakpoint lifecycle | Validate before set; set/delete/toggle/condition are independently verified; partial changes are explicit |
 | F-08 | done | agent-core-001 | Stable movement result | Step/run/go-to retain from/to/target/diffs/watch data when a breakpoint is hit |
-| F-09 | in-progress | bridge-001 / agent-analysis-001 | Structured disassembly and operands | Plugin returns structured instruction facts; Agent Tools do not regex-parse display text for deterministic fields |
-| F-10 | in-progress | bridge-001 / agent-analysis-001 | Stable single-target identity and event context | Status distinguishes target image/PID from current module and reports state/event metadata |
-| F-11 | in-progress | agent-analysis-001 | Evidence class separation | API/RWX/string classifiers emit rule-based signals with limitations, not behavior findings |
-| F-12 | in-progress | agent-analysis-001 | Complete search/string coverage contract | Module base scans module size; UTF-16 and dedup supported; coverage, truncation, and cursor are explicit |
+| F-09 | done | bridge-001 / agent-analysis-001 | Structured disassembly and operands | Plugin returns structured instruction facts; Agent Tools do not regex-parse display text for deterministic fields |
+| F-10 | done | bridge-001 / agent-analysis-001 | Stable single-target identity and event context | Status distinguishes target image/PID from current module and reports state/event metadata |
+| F-11 | done | agent-analysis-001 | Evidence class separation | API/RWX/string classifiers emit rule-based signals with limitations, not behavior findings |
+| F-12 | done | agent-analysis-001 | Complete search/string coverage contract | Module base scans module size; UTF-16 and dedup supported; coverage, truncation, and cursor are explicit |
 | F-13 | in-progress | agent-core-001 / integration-001 | Native MCP structured output | Non-null structured content, output schema, domain `isError`, server instructions, and tool annotations |
 | F-14 | pending | integration-001 | Dependency, docs, and descriptions align | Runtime dependency is pinned to a verified range; schemas/descriptions match behavior; README is current |
 | F-15 | pending | integration-001 | Automated regression and package verification | Contract tests, error tests, py_compile, C++ build, and packaged-server smoke checks pass |
@@ -41,6 +41,7 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 |---|---|---|---|---|
 | `bridge-001` | `done` | Implemented in `936a32d`, `96ad4dd`, and `3936869`; independent reviews blocked two rounds, then passed round 3 at `ac1cfdb` with no findings | VS2022 x64 compile, link, package assembly, four contract harnesses, and 38-command protocol alignment passed | Deploy the final package and validate event timing, structured disassembly, and invalid-expression non-mutation in x64dbg |
 | `agent-core-001` | `done` | Implemented in `d1b3939`, `f38f8b3`, and `1bc9a39`; independent reviews blocked two rounds, then passed round 3 at `b0c4638` with no findings | 38 contract tests, full Python byte-compilation, 25 schema pairs, MCP 1.28 in-memory transport, and `pip check` passed after merge | Deploy the final package and validate mutation readback, target-bound undo, breakpoint rollback, and movement results in x64dbg |
+| `agent-analysis-001` | `done` | Implemented through `8dbd967`; independent reviews blocked rounds 1-11, then passed round 12 at `24b6983` with no findings | Merged at `585eae0`; 128 tests, Python byte-compilation, dependency check, 25 tools/50 schemas, static structured-fact audit, and independent 15-case/417-assertion fallback matrix passed | Deploy the final package and validate real event timing, native disassembly/function bounds, cross-page reads, and xref empty-result limitations in x64dbg |
 
 ## Live Baseline Evidence
 

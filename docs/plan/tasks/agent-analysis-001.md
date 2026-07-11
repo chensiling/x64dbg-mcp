@@ -1,7 +1,7 @@
 ---
 id: agent-analysis-001
 scope: mcp-server-analysis
-status: in-progress
+status: done
 depends-on: [bridge-001, agent-core-001]
 ---
 

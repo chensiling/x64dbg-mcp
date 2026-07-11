@@ -133,6 +133,7 @@ Movement tools keep a stable `data.kind="movement"` envelope with `mode`, `from`
 
 ## MCP Transport Contract
 
+- A bridge response ID must exactly match its originating request ID before response data is normalized or consumed.
 - Tools declare `outputSchema` and return structured content.
 - Text content remains as a compatibility rendering.
 - Domain errors set `CallToolResult.isError`.
