@@ -35,6 +35,7 @@
 - Current-location consumers bind a full register dump's `rip` to non-null `context.current.ip`. A non-empty thread list binds its selected entry's `thread_id` to non-null `context.thread_id`; it never compares the independent `ThreadNumber`.
 - Known debug-event names and numeric codes must match the plugin producer mapping. Producer-authorized null image, thread, or current fields remain valid, but consumers that require those facts return a typed failure or explicit partial result.
 - Function completion is derived from decoded byte coverage of the native inclusive range. Reaching the inclusive end is complete even when the instruction count equals the cap; a cap, zero-size decode stop, or uncovered suffix before that end is partial/truncated and cannot authorize complete whole-function counts.
+- Symbol-derived and forward-window scopes never imply a verified whole-function boundary. They report `observed_count` with `whole_function_count_available=false`; count caps and decoder stops mark the window partial/truncated, decoder stops record `DECODE_UNAVAILABLE`, and summaries describe only the observed prefix or window.
 
 ## Output Envelope
 

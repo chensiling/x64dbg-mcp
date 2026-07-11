@@ -2603,6 +2603,39 @@ class SourceBindingClosureTests(unittest.TestCase):
             code = nested.get("code")
         self.assertEqual(code, "INVALID_RESPONSE", error)
 
+    def _assert_fallback_function_observations(self, result):
+        data_fields = {
+            "calls": "calls",
+            "branches": "branches",
+            "returns": "returns",
+            "string_references": "string_refs",
+        }
+        observations = {item["type"]: item for item in result["observations"]
+                        if item.get("type") in data_fields}
+        self.assertEqual(set(observations), set(data_fields))
+        for observation_type, data_field in data_fields.items():
+            observation = observations[observation_type]
+            self.assertNotIn("count", observation)
+            self.assertEqual(
+                observation["observed_count"], len(result["data"][data_field]),
+            )
+            self.assertIs(observation["whole_function_count_available"], False)
+
+    def _assert_native_function_observations(self, result):
+        fact_types = {"calls", "branches", "returns", "string_references"}
+        observations = [item for item in result["observations"]
+                        if item.get("type") in fact_types]
+        self.assertEqual({item["type"] for item in observations}, fact_types)
+        for observation in observations:
+            self.assertIn("count", observation)
+            self.assertNotIn("observed_count", observation)
+            self.assertNotIn("whole_function_count_available", observation)
+
+    @staticmethod
+    def _normalized_function_miss(result, params):
+        _ = result, params
+        return failure("COMMAND_FAILED", "Bridge command failed", {"ok": False})
+
     def test_collection_validators_reject_unknown_envelope_item_and_nested_keys(self):
         module = {
             "base": "0x100000", "size": "0x20020", "name": "notepad.exe",
@@ -3354,6 +3387,7 @@ class SourceBindingClosureTests(unittest.TestCase):
                     {"addr": return_addr, "mnemonic": "ret"},
                     result["data"]["returns"],
                 )
+                self._assert_native_function_observations(result)
                 disasm_params = next(
                     params for command, params in bridge.calls if command == "disassemble"
                 )
@@ -3379,6 +3413,7 @@ class SourceBindingClosureTests(unittest.TestCase):
         self.assertEqual(result["data"]["returns"], [{"addr": maximum, "mnemonic": "ret"}])
         self.assertFalse(result["limitations"]["partial"])
         self.assertFalse(result["limitations"]["truncated"])
+        self._assert_native_function_observations(result)
         disasm_params = next(
             params for command, params in bridge.calls if command == "disassemble"
         )
@@ -3432,21 +3467,130 @@ class SourceBindingClosureTests(unittest.TestCase):
                 self.assertTrue(result["limitations"]["partial"])
                 self.assertTrue(result["limitations"]["truncated"])
 
-    def test_forward_window_keeps_count_cap_semantics_without_a_bound(self):
-        bridge = AnalysisBridge()
-        bridge.function = {"ok": False}
-        bridge.instructions = [
-            instruction(0x100000, "nop"), instruction(0x100001, "ret"),
-        ]
-        bridge.xrefs = [{"addr": "0x100000", "type": "call"}]
-
-        result = execute_agent_tool(
-            "analyze_function", {"addr": "0x100000", "count": "2"}, bridge,
+    def test_symbol_fallback_reports_only_observed_window_counts(self):
+        decoded_call = instruction(
+            0x100000, "call", display="call 0x200100", call=True, target=0x200100,
         )
+        decoded_call.update({
+            "size": "0x5", "bytes": "E8FB001000", "bytes_text": "E8 FB 00 10 00",
+        })
+        decoder_stop = instruction(0x100005, "", decoded=False)
+        decoder_stop["size"] = "0x0"
+        for field in ("bytes_ok", "bytes", "bytes_text"):
+            decoder_stop.pop(field)
 
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(result["data"]["function"]["source"], "forward_window")
-        self.assertTrue(result["limitations"]["truncated"])
+        complete = [copy.deepcopy(decoded_call)]
+        complete.extend(instruction(address, "nop") for address in range(0x100005, 0x100010))
+        cases = (
+            ("complete-derived-window", complete, "20", False, None),
+            ("instruction-cap", [decoded_call, instruction(0x100005, "nop")],
+             "2", True, None),
+            ("decoder-stop", [decoded_call, decoder_stop], "20", True,
+             "disassemble:0x100005:DECODE_UNAVAILABLE"),
+            ("uncovered-suffix", [decoded_call], "20", True, None),
+        )
+        for case, instructions, count, truncated, decode_failure in cases:
+            with self.subTest(case=case):
+                bridge = MutatingAnalysisBridge({
+                    "get_function_info": self._normalized_function_miss,
+                })
+                bridge.symbols["0x100000"] = [
+                    {"address": "0x100000", "undecorated": "entry", "type": "symbol"},
+                    {"address": "0x100010", "undecorated": "next", "type": "symbol"},
+                ]
+                bridge.instructions = copy.deepcopy(instructions)
+                bridge.labels["0x200100"] = "send"
+                bridge.xrefs = [{"addr": "0x100000", "type": "call"}]
+
+                result = execute_agent_tool(
+                    "analyze_function", {"addr": "0x100000", "count": count}, bridge,
+                )
+
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["data"]["function"]["source"], "symbols")
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertIs(result["limitations"]["truncated"], truncated)
+                summary = result["data"]["summary"].casefold()
+                self.assertTrue(
+                    "observed" in summary and ("prefix" in summary or "window" in summary),
+                    summary,
+                )
+                self._assert_fallback_function_observations(result)
+                failed_sources = result["limitations"]["failed_sources"]
+                self.assertEqual(len(failed_sources), len(set(failed_sources)))
+                for signal in result["signals"]:
+                    self.assertTrue(any(
+                        "incomplete or unverified observed window" in limitation.casefold()
+                        for limitation in signal["limitations"]
+                    ), signal)
+                if decode_failure:
+                    self.assertIn(decode_failure, failed_sources)
+                    self.assertTrue(any(
+                        signal["rule_id"] == "api.network.socket"
+                        for signal in result["signals"]
+                    ))
+
+    def test_forward_fallback_cap_and_decoder_stop_are_incomplete(self):
+        decoded_call = instruction(
+            0x100000, "call", display="call 0x200100", call=True, target=0x200100,
+        )
+        decoded_call.update({
+            "size": "0x5", "bytes": "E8FB001000", "bytes_text": "E8 FB 00 10 00",
+        })
+        decoder_stop = instruction(0x100005, "", decoded=False)
+        decoder_stop["size"] = "0x0"
+        for field in ("bytes_ok", "bytes", "bytes_text"):
+            decoder_stop.pop(field)
+        no_decode = instruction(0x100000, "", decoded=False)
+        no_decode["size"] = "0x0"
+        for field in ("bytes_ok", "bytes", "bytes_text"):
+            no_decode.pop(field)
+
+        cases = (
+            ("instruction-cap", [decoded_call, instruction(0x100005, "nop")],
+             "2", None, True),
+            ("decoder-stop", [decoded_call, decoder_stop], "20",
+             "disassemble:0x100005:DECODE_UNAVAILABLE", True),
+            ("no-decode", [no_decode], "20",
+             "disassemble:0x100000:DECODE_UNAVAILABLE", False),
+        )
+        for case, instructions, count, decode_failure, expect_signal in cases:
+            with self.subTest(case=case):
+                bridge = MutatingAnalysisBridge({
+                    "get_function_info": self._normalized_function_miss,
+                })
+                bridge.instructions = copy.deepcopy(instructions)
+                bridge.labels["0x200100"] = "send"
+                bridge.xrefs = [{"addr": "0x100000", "type": "call"}]
+
+                result = execute_agent_tool(
+                    "analyze_function", {"addr": "0x100000", "count": count}, bridge,
+                )
+
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["data"]["function"]["source"], "forward_window")
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertTrue(result["limitations"]["truncated"])
+                summary = result["data"]["summary"].casefold()
+                self.assertTrue(
+                    "observed" in summary and ("prefix" in summary or "window" in summary),
+                    summary,
+                )
+                self._assert_fallback_function_observations(result)
+                failed_sources = result["limitations"]["failed_sources"]
+                self.assertEqual(len(failed_sources), len(set(failed_sources)))
+                for signal in result["signals"]:
+                    self.assertTrue(any(
+                        "incomplete or unverified observed window" in limitation.casefold()
+                        for limitation in signal["limitations"]
+                    ), signal)
+                if decode_failure:
+                    self.assertIn(decode_failure, failed_sources)
+                self.assertIs(
+                    any(signal["rule_id"] == "api.network.socket"
+                        for signal in result["signals"]),
+                    expect_signal,
+                )
 
     def test_required_disassembly_envelope_and_sequence_matrix(self):
         def mutation(case):

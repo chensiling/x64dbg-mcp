@@ -302,6 +302,60 @@ def _inclusive_function_coverage(
     }
 
 
+def _observed_window_coverage(
+        instructions: list[dict[str, Any]], exclusive_end: str | None,
+        instruction_cap: int,
+        ) -> dict[str, Any]:
+    end_value = _canonical_hex_to_int(exclusive_end) if exclusive_end is not None else None
+    covered_through: int | None = None
+    zero_size_stop = False
+    decode_complete = True
+    for instruction in instructions:
+        address = _canonical_hex_to_int(instruction.get("address"))
+        size = _canonical_hex_to_int(instruction.get("size"))
+        assert address is not None and size is not None
+        if instruction.get("decoded") is not True:
+            decode_complete = False
+        if size == 0:
+            zero_size_stop = True
+            break
+        covered_through = address + size - 1
+
+    range_complete = (
+        end_value is not None
+        and covered_through is not None
+        and covered_through >= end_value - 1
+    )
+    if range_complete:
+        stop_reason = "observed_range_end"
+    elif zero_size_stop:
+        stop_reason = "decoder_stop"
+    elif len(instructions) >= instruction_cap:
+        stop_reason = "instruction_cap"
+    elif end_value is not None:
+        stop_reason = "uncovered_suffix"
+    elif covered_through == MAX_X64_ADDRESS:
+        stop_reason = "address_space_end"
+    else:
+        stop_reason = "uncovered_window"
+
+    truncated = stop_reason in {
+        "decoder_stop", "instruction_cap", "uncovered_suffix", "uncovered_window",
+    }
+    return {
+        "bytes_complete": range_complete,
+        "decode_complete": decode_complete,
+        "complete": False,
+        "covered_through": _hex(covered_through) if covered_through is not None else None,
+        "required_end": exclusive_end,
+        "end_semantics": "exclusive" if exclusive_end is not None else None,
+        "stop_reason": stop_reason,
+        "scope_verified": False,
+        "whole_function_count_available": False,
+        "truncated": truncated,
+    }
+
+
 def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
@@ -346,7 +400,9 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
         "module": module_display,
         "source": function.get("source"),
     })
-    inclusive_function_end = end if function.get("source") == "x64dbg" else None
+    function_source = str(function.get("source"))
+    exact_function_scope = function_source == "x64dbg"
+    inclusive_function_end = end if exact_function_scope else None
     disasm_end = end
     if inclusive_function_end is not None:
         inclusive_end_value = _canonical_hex_to_int(inclusive_function_end)
@@ -452,6 +508,7 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
                 break
 
     exact_function_coverage = None
+    observed_window_coverage = None
     whole_function_counts_complete = False
     if inclusive_function_end is not None:
         exact_function_coverage = _inclusive_function_coverage(
@@ -464,14 +521,53 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
             warnings.append(
                 "Disassembly stopped before the inclusive function end; whole-function counts are unavailable."
             )
-        if exact_function_coverage["decode_complete"] is not True:
-            failed_sources.extend(
-                f"disassemble:{address}:DECODE_UNAVAILABLE"
-                for address in undecoded_addresses
-            )
+    else:
+        observed_window_coverage = _observed_window_coverage(
+            instructions, end, max_instr,
+        )
+        function["coverage"] = observed_window_coverage
+        warnings.append(
+            "Function boundaries are unverified; counts describe only the observed window, not the whole function."
+        )
+        if observed_window_coverage["truncated"] is True:
+            failed_sources.append(f"disassemble:{start}:INCOMPLETE_COVERAGE")
+            stop_reason = observed_window_coverage["stop_reason"]
+            if stop_reason == "instruction_cap":
+                warnings.append(
+                    "The observed window reached the instruction cap; unobserved instructions may remain."
+                )
+            elif stop_reason == "decoder_stop":
+                warnings.append(
+                    "The decoder stopped before the observed window was complete."
+                )
+            else:
+                warnings.append(
+                    "Disassembly stopped before the observed window was complete."
+                )
+
+    if undecoded_addresses:
+        failed_sources.extend(
+            f"disassemble:{address}:DECODE_UNAVAILABLE"
+            for address in undecoded_addresses
+        )
+        if exact_function_scope:
             warnings.append(
                 "One or more function bytes lack decoded instruction facts; whole-function counts are unavailable."
             )
+        else:
+            warnings.append(
+                "One or more observed addresses lack decoded instruction facts; the window is incomplete."
+            )
+
+    if not whole_function_counts_complete:
+        incomplete_signal_limitation = (
+            "This signal comes from an incomplete or unverified observed window; "
+            "unobserved instructions may change the result."
+        )
+        for signal in signals:
+            limitations = signal.get("limitations")
+            if isinstance(limitations, list) and incomplete_signal_limitation not in limitations:
+                limitations.append(incomplete_signal_limitation)
 
     xrefs_result = get_xrefs(bridge, start)
     xrefs_source = f"get_xrefs:{start}"
@@ -501,7 +597,7 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
             ("calls", calls), ("branches", branches), ("returns", returns),
             ("string_references", string_refs)):
         observation: dict[str, Any] = {"type": fact_type}
-        if inclusive_function_end is not None and not whole_function_counts_complete:
+        if not whole_function_counts_complete:
             observation.update({
                 "observed_count": len(facts),
                 "whole_function_count_available": False,
@@ -549,16 +645,26 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
     if exact_function_coverage is not None:
         has_more = exact_function_coverage["bytes_complete"] is not True
     else:
-        has_more = len(instructions) >= max_instr
+        assert observed_window_coverage is not None
+        has_more = observed_window_coverage["truncated"] is True
     if inclusive_function_end is not None and not whole_function_counts_complete:
         summary = (
             f"Function {start}-{end}: incomplete analysis coverage with "
             f"{decoded_count} decoded instruction(s); whole-function call and return totals are unavailable"
         )
-    else:
+    elif exact_function_scope:
         summary = (
             f"Function {start}{f'-{end}' if end else ''}: {decoded_count} decoded instruction(s), "
             f"{len(calls)} call(s), {len(string_refs)} string reference(s), {len(callers)} xref sample(s)"
+        )
+    else:
+        scope_name = "symbol-derived window" if function_source == "symbols" else "forward window"
+        observed_extent = f" {start}-{end}" if end else f" from {start}"
+        prefix = "Observed prefix of" if has_more else "Observed"
+        summary = (
+            f"{prefix} {scope_name}{observed_extent}: {decoded_count} decoded instruction(s), "
+            f"{len(calls)} observed call(s), {len(string_refs)} observed string reference(s), "
+            f"{len(callers)} xref sample(s); whole-function totals are unavailable"
         )
     return _ok(
         summary,
@@ -579,7 +685,7 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
             next_actions=next_actions,
             warnings=list(dict.fromkeys(warnings)),
             failed_sources=list(dict.fromkeys(failed_sources)),
-            partial=bool(failed_sources) or function.get("source") == "forward_window" or (
+            partial=bool(failed_sources) or not exact_function_scope or (
                 exact_function_coverage is not None
                 and exact_function_coverage["complete"] is not True
             ),
