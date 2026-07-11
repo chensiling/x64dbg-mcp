@@ -29,6 +29,13 @@
 - A top-level memory fact may exist without an operand when the SDK identifies memory metadata but does not provide `arg_memory`. This shape has no effective address, is unavailable, and may use width `0x0` for unknown size.
 - When a primary memory operand exists, the top-level memory fact also exists and its effective address, size, width, and read evidence match exactly.
 - Additional memory operands have unknown width and unavailable read evidence. They never provide a control-flow target; target resolution uses only the instruction's first control operand.
+- Instruction immediate sizes use the SDK size set `1`, `2`, `4`, `8`, `16`, `32`, or `64`; other sizes are invalid producer facts.
+
+### Source Binding
+
+- Every bridge-produced address and size is canonical and is checked against the request that produced it.
+- Memory-read responses repeat the requested address and size exactly before their bytes can become an observation.
+- Exact label, module, and symbol enrichment is accepted only when its canonical address/range matches the requested target. Malformed optional enrichment produces `partial=true` with its source error and never supplies a name or signal.
 
 ## Output Envelope
 
