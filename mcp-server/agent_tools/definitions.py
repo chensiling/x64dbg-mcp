@@ -9,6 +9,7 @@ QUANTITY_PATTERN = r"^(?:[0-9]+|0[xX][0-9A-Fa-f]+)$"
 
 AGENT_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
+    "additionalProperties": False,
     "required": [
         "schema_version", "ok", "context", "request", "data", "observations",
         "derivations", "signals", "limitations", "verification", "error",
@@ -19,6 +20,7 @@ AGENT_OUTPUT_SCHEMA: dict[str, Any] = {
         "context": {"type": "object"},
         "request": {
             "type": "object",
+            "additionalProperties": False,
             "required": ["tool", "requested", "effective"],
             "properties": {
                 "tool": {"type": "string"},
@@ -32,6 +34,7 @@ AGENT_OUTPUT_SCHEMA: dict[str, Any] = {
         "signals": {"type": "array", "items": {"type": "object"}},
         "limitations": {
             "type": "object",
+            "additionalProperties": False,
             "required": ["warnings", "failed_sources", "partial", "truncated", "has_more", "cursor"],
             "properties": {
                 "warnings": {"type": "array", "items": {"type": "string"}},
@@ -48,6 +51,7 @@ AGENT_OUTPUT_SCHEMA: dict[str, Any] = {
                 {"type": "null"},
                 {
                     "type": "object",
+                    "additionalProperties": False,
                     "required": ["code", "message"],
                     "properties": {
                         "code": {"type": "string"},
@@ -622,9 +626,10 @@ _READ_ONLY_TOOLS = {
     "analyze_function", "current_call_args", "search", "symbols", "strings",
     "evaluate", "labels", "comments",
 }
-_DESTRUCTIVE_TOOLS = {"set", "patch", "undo", "breakpoint"}
+_EXECUTION_TOOLS = {"step_into", "step_over", "step_out", "go_to", "run"}
+_DESTRUCTIVE_TOOLS = {"pause", "set", "patch", "undo", "breakpoint", *_EXECUTION_TOOLS}
 _NON_IDEMPOTENT_TOOLS = {
-    "step_into", "step_over", "step_out", "go_to", "run", "patch", "undo", "breakpoint",
+    "set", "patch", "undo", "breakpoint", *_EXECUTION_TOOLS,
 }
 _QUANTITY_PROPERTIES = {
     "timeout_ms", "disasm_count", "stack_frames", "size", "count", "stack_args",
@@ -638,8 +643,9 @@ for _definition in AGENT_TOOL_DEFINITIONS:
         "readOnlyHint": _name in _READ_ONLY_TOOLS,
         "destructiveHint": _name in _DESTRUCTIVE_TOOLS,
         "idempotentHint": _name not in _NON_IDEMPOTENT_TOOLS,
-        "openWorldHint": False,
+        "openWorldHint": _name in _EXECUTION_TOOLS,
     }
+    _definition["inputSchema"]["additionalProperties"] = False
     for _property_name, _property in _definition["inputSchema"].get("properties", {}).items():
         if _property_name == "addr":
             _property["pattern"] = ADDRESS_PATTERN

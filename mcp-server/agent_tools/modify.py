@@ -40,14 +40,12 @@ def _read_register_value(bridge: BridgeCall, name: str) -> tuple[str | None, dic
 def _evaluate_expression_value(bridge: BridgeCall, expression: str) -> tuple[str | None, dict[str, Any] | None]:
     result = evaluate(bridge, expression)
     data = _raw_data(result)
-    if not result.get("ok") or not isinstance(data, dict) or data.get("success") is not True:
-        bridge_error = result.get("error") if isinstance(result.get("error"), dict) else None
-        return None, _error(
-            "INVALID_EXPRESSION",
-            f"Invalid x64dbg expression: {expression}",
-            expression=expression,
-            bridge_error=bridge_error,
-        )
+    if not result.get("ok"):
+        return None, _expression_failure(result, expression, f"evaluate '{expression}'")
+    if isinstance(data, dict) and data.get("success") is False:
+        return None, _expression_failure(result, expression, f"evaluate '{expression}'")
+    if not isinstance(data, dict) or data.get("success") is not True:
+        return None, _error("INVALID_RESPONSE", "evaluate returned no success marker", expression=expression)
     value = _canonical_value(data.get("value"))
     if value is None:
         return None, _error("INVALID_RESPONSE", "evaluate returned a non-canonical value",
@@ -151,7 +149,8 @@ def _memory_rollback(bridge: BridgeCall, addr: str, original: bytes) -> dict[str
 
 
 def _apply_patch(bridge: BridgeCall, addr: str, patch_bytes: bytes,
-                 *, summary: str, result_data: dict[str, Any]) -> dict[str, Any]:
+                 *, summary: str, result_data: dict[str, Any],
+                 target: dict[str, str]) -> dict[str, Any]:
     before, error = _read_patch_bytes(bridge, addr, len(patch_bytes), "snapshot original bytes")
     if error:
         return error
@@ -170,7 +169,7 @@ def _apply_patch(bridge: BridgeCall, addr: str, patch_bytes: bytes,
         command_ok=command_ok,
     )
     if matched:
-        _save_undo(addr, _bytes_to_hex(before))
+        _save_undo(addr, _bytes_to_hex(before), target)
         return _ok(
             summary,
             addr=addr,
@@ -190,7 +189,7 @@ def _apply_patch(bridge: BridgeCall, addr: str, patch_bytes: bytes,
     verification["rollback"] = rollback
     partial = changed and not rollback.get("matched", False)
     if partial:
-        _save_undo(addr, _bytes_to_hex(before))
+        _save_undo(addr, _bytes_to_hex(before), target)
     code = "WRITE_FAILED" if not command_ok else "VERIFICATION_FAILED"
     return _mutation_error(
         code,
@@ -224,6 +223,10 @@ def _patch(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         return _error("INVALID_PARAM", "patch accepts exactly one of instruction, bytes, or nop_count")
     if (err := _require_paused(bridge)):
         return err
+    target, target_error = _read_target_identity(bridge)
+    if target_error:
+        return target_error
+    assert target is not None
 
     if has_nop_count:
         count = _int_arg(args, "nop_count", 1, 1, 64)
@@ -233,6 +236,7 @@ def _patch(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             b"\x90" * count,
             summary=f"Patched {addr}: wrote {count} NOP(s)",
             result_data={"nop_count": count},
+            target=target,
         )
 
     if instruction:
@@ -256,6 +260,7 @@ def _patch(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             patch_bytes,
             summary=f"Patched {addr}: {instruction}",
             result_data={"instruction": instruction, "assembler_ok": True},
+            target=target,
         )
 
     patch_bytes = _hex_to_bytes(raw_bytes)
@@ -267,6 +272,7 @@ def _patch(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         patch_bytes,
         summary=f"Patched {addr}: wrote bytes",
         result_data={},
+        target=target,
     )
 
 
@@ -274,8 +280,22 @@ def _undo(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     addr = _str_arg(args, "addr") or None
     if (err := _require_paused(bridge)):
         return err
-    found = _peek_undo(addr)
+    target, target_error = _read_target_identity(bridge)
+    if target_error:
+        return target_error
+    assert target is not None
+    found = _peek_undo(addr, target)
     if not found:
+        stale = _peek_undo(addr)
+        if stale:
+            return _error(
+                "UNDO_TARGET_MISMATCH",
+                "Undo entry belongs to a different debugger target and was retained",
+                current_target=target,
+                stored_target=stale[1].get("target"),
+                addr=addr,
+                remaining_undos=len(_undo_history),
+            )
         return _error("NOTHING_TO_UNDO", "No patches to undo" + (f" at {addr}" if addr else ""))
     index, entry = found
     restore_addr = str(entry["addr"])
@@ -359,16 +379,112 @@ def _find_breakpoint_in(items: list[dict[str, Any]], addr: str,
     return None
 
 
+_BREAKPOINT_FIELDS = (
+    "enabled", "active", "singleshoot", "name", "module", "slot", "type", "type_ex",
+    "hw_size", "hit_count", "fast_resume", "silent", "break_condition", "log_text",
+    "log_condition", "command_text", "command_condition",
+)
+_HW_TYPE_BY_TYPE_EX = {"0x0": "access", "0x1": "write", "0x2": "execute"}
+_HW_SIZE_BY_VALUE = {"0x0": "byte", "0x1": "word", "0x2": "dword", "0x3": "qword"}
+_UNSUPPORTED_RESTORE_DEFAULTS = {
+    "singleshoot": False,
+    "name": "",
+    "hit_count": "0x0",
+    "fast_resume": False,
+    "silent": False,
+    "log_text": "",
+    "log_condition": "",
+    "command_text": "",
+    "command_condition": "",
+}
+
+
+def _canonical_breakpoint_scalar(value: Any) -> Any:
+    canonical = _canonical_value(value)
+    return canonical if canonical is not None else value
+
+
 def _breakpoint_view(item: dict[str, Any] | None) -> dict[str, Any] | None:
     if not item:
         return None
     address = _canonical_value(item.get("address")) or item.get("address")
-    return {
-        "addr": address,
-        "enabled": item.get("enabled"),
-        "type": item.get("type"),
-        "condition": item.get("break_condition", item.get("condition", "")),
+    view: dict[str, Any] = {"addr": address}
+    for field in _BREAKPOINT_FIELDS:
+        if field in item:
+            value = item[field]
+            if field in {"slot", "type_ex", "hw_size", "hit_count"}:
+                value = _canonical_breakpoint_scalar(value)
+            view[field] = value
+    condition = item.get("break_condition", item.get("condition", ""))
+    view["condition"] = condition
+    if view.get("type") == "hardware":
+        raw_type = str(view.get("type_ex") or "").lower()
+        raw_size = str(view.get("hw_size") or "").lower()
+        view["hw_type"] = item.get("hw_type") or _HW_TYPE_BY_TYPE_EX.get(raw_type)
+        view["hw_size_name"] = item.get("hw_size_name") or _HW_SIZE_BY_VALUE.get(raw_size)
+    return view
+
+
+def _breakpoint_diff(expected: dict[str, Any], observed: dict[str, Any] | None) -> dict[str, Any]:
+    if observed is None:
+        return {"breakpoint": {"expected": expected, "observed": None}}
+    differences: dict[str, Any] = {}
+    for field, expected_value in expected.items():
+        if field == "addr":
+            equal = _addresses_equal(expected_value, observed.get(field))
+        else:
+            equal = observed.get(field) == expected_value
+        if not equal:
+            differences[field] = {"expected": expected_value, "observed": observed.get(field)}
+    return differences
+
+
+def _unsupported_restore_fields(snapshot: dict[str, Any]) -> list[str]:
+    unsupported = []
+    for field, default in _UNSUPPORTED_RESTORE_DEFAULTS.items():
+        if field in snapshot and snapshot.get(field) != default:
+            unsupported.append(field)
+    return unsupported
+
+
+def _breakpoint_collection_diff(expected_items: list[dict[str, Any]],
+                                observed_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    differences: list[dict[str, Any]] = []
+    matched_observed: set[int] = set()
+    for expected_item in expected_items:
+        expected = _breakpoint_view(expected_item) or {}
+        observed = next(
+            (
+                item for item in observed_items
+                if _addresses_equal(item.get("address"), expected.get("addr"))
+                and item.get("type") == expected.get("type")
+            ),
+            None,
+        )
+        if observed is not None:
+            matched_observed.add(id(observed))
+        item_diff = _breakpoint_diff(expected, _breakpoint_view(observed))
+        if item_diff:
+            differences.append({"addr": expected.get("addr"), "differences": item_diff})
+    for observed in observed_items:
+        if id(observed) not in matched_observed:
+            differences.append({"unexpected": _breakpoint_view(observed)})
+    return differences
+
+
+def _breakpoint_request_diff(observed: dict[str, Any] | None, *, addr: str,
+                             bp_type: str, condition: str,
+                             hw_type: str, hw_size: str) -> dict[str, Any]:
+    expected: dict[str, Any] = {
+        "addr": addr,
+        "enabled": True,
+        "type": bp_type,
+        "condition": condition,
     }
+    if bp_type == "hardware":
+        expected["hw_type"] = hw_type
+        expected["hw_size_name"] = hw_size
+    return _breakpoint_diff(expected, observed)
 
 
 def _validate_condition(bridge: BridgeCall, expression: str) -> dict[str, Any] | None:
@@ -387,28 +503,44 @@ def _read_condition(bridge: BridgeCall, addr: str, bp_type: str) -> tuple[str | 
 
 
 def _restore_breakpoint(bridge: BridgeCall, snapshot: dict[str, Any]) -> dict[str, Any]:
-    addr = _canonical_value(snapshot.get("address"))
-    bp_type = str(snapshot.get("type") or "normal")
+    expected = _breakpoint_view(snapshot)
+    addr = str(expected.get("addr")) if expected else None
+    bp_type = str(expected.get("type") or "normal") if expected else "normal"
     if not addr:
         return {"attempted": True, "matched": False, "error": "snapshot address is invalid"}
-    command = set_breakpoint(bridge, addr, bp_type=bp_type)
+    hw_type = str(expected.get("hw_type") or "execute")
+    hw_size = str(expected.get("hw_size_name") or "dword")
+    command = set_breakpoint(bridge, addr, bp_type=bp_type, hw_type=hw_type, hw_size=hw_size)
     condition = str(snapshot.get("break_condition") or "")
     condition_command = None
     if command.get("ok") and condition:
         condition_command = set_breakpoint_condition(bridge, addr, condition, bp_type=bp_type)
+    toggle_command = None
     if command.get("ok") and snapshot.get("enabled") is False:
-        toggle_breakpoint(bridge, addr)
+        toggle_command = toggle_breakpoint(bridge, addr)
     items, error = _get_breakpoints_checked(bridge, "verify breakpoint rollback")
     observed = _find_breakpoint_in(items or [], addr, bp_type)
-    matched = error is None and observed is not None and observed.get("enabled") is snapshot.get("enabled")
-    if matched and condition:
-        matched = str(observed.get("break_condition") or "") == condition
+    observed_view = _breakpoint_view(observed)
+    differences = _breakpoint_diff(expected or {}, observed_view)
+    unsupported = _unsupported_restore_fields(expected or {})
+    matched = error is None and not differences and not unsupported
     return {
         "attempted": True,
-        "command_ok": command.get("ok") is True and (condition_command is None or condition_command.get("ok") is True),
-        "observed": _breakpoint_view(observed),
+        "command_ok": command.get("ok") is True
+        and (condition_command is None or condition_command.get("ok") is True)
+        and (toggle_command is None or toggle_command.get("ok") is True),
+        "observed": observed_view,
         "matched": matched,
-        "error": command.get("error") if not command.get("ok") else (error.get("error") if error else None),
+        "differences": differences,
+        "unsupported_fields": unsupported,
+        "partial": bool(differences or unsupported or error),
+        "error": command.get("error") if not command.get("ok") else (
+            condition_command.get("error") if condition_command and not condition_command.get("ok") else (
+                toggle_command.get("error") if toggle_command and not toggle_command.get("ok") else (
+                    error.get("error") if error else None
+                )
+            )
+        ),
     }
 
 
@@ -486,16 +618,34 @@ def _breakpoint(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             for item in before_items
             if _canonical_value(item.get("address")) not in remaining_addresses
         ]
-        rollback_matched = all(item.get("matched") for item in rollbacks) if rollbacks else True
-        verification["rollback"] = {"attempted": bool(rollbacks), "matched": rollback_matched, "items": rollbacks}
-        partial = bool(after_items != before_items) and not rollback_matched
+        restored_items, restored_error = _get_breakpoints_checked(bridge, "verify clear all rollback")
+        collection_differences = _breakpoint_collection_diff(before_items, restored_items or [])
+        rollback_matched = (
+            restored_error is None
+            and not collection_differences
+            and all(item.get("matched") for item in rollbacks)
+        )
+        unsupported = sorted({
+            field for item in rollbacks for field in item.get("unsupported_fields", [])
+        })
+        verification["rollback"] = {
+            "attempted": bool(rollbacks),
+            "matched": rollback_matched,
+            "items": rollbacks,
+            "differences": collection_differences,
+            "unsupported_fields": unsupported,
+        }
+        partial = bool(after_items != before_items) and (
+            not rollback_matched or bool(unsupported)
+        )
         return _mutation_error(
             "BREAKPOINT_FAILED" if not command.get("ok") else "VERIFICATION_FAILED",
             "clear all breakpoints failed independent readback verification",
             verification,
             partial=partial,
+            warnings=[f"Unsupported breakpoint restoration field: {field}" for field in unsupported],
             before=[_breakpoint_view(item) for item in before_items],
-            observed=[_breakpoint_view(item) for item in (after_items or [])],
+            observed=[_breakpoint_view(item) for item in (restored_items or after_items or [])],
         )
 
     before = _find_breakpoint_in(before_items, addr, bp_type)
@@ -509,22 +659,32 @@ def _breakpoint(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             condition_command = set_breakpoint_condition(bridge, addr, expression, bp_type=bp_type)
         after_items, read_error = _get_breakpoints_checked(bridge, f"verify breakpoint set at {addr}")
         observed = _find_breakpoint_in(after_items or [], addr, bp_type)
+        observed_view = _breakpoint_view(observed)
         command_ok = command.get("ok") is True and (
             condition_command is None or condition_command.get("ok") is True
         )
-        condition_matched = not expression or (
-            observed is not None and str(observed.get("break_condition") or "") == expression
+        differences = _breakpoint_request_diff(
+            observed_view,
+            addr=addr,
+            bp_type=bp_type,
+            condition=expression or "",
+            hw_type=hw_type,
+            hw_size=hw_size,
         )
-        matched = command_ok and read_error is None and observed is not None and condition_matched
+        matched = command_ok and read_error is None and not differences
+        requested = {"action": "set", "addr": addr, "type": bp_type, "condition": expression or ""}
+        if bp_type == "hardware":
+            requested.update({"hw_type": hw_type, "hw_size": hw_size})
         verification = _verification(
-            {"action": "set", "addr": addr, "type": bp_type, "condition": expression or ""},
-            _breakpoint_view(observed),
+            requested,
+            observed_view,
             matched,
             "get_breakpoints",
             command_ok=command_ok,
+            differences=differences,
         )
         if matched:
-            return _ok(f"Breakpoint set at {addr}", addr=addr, breakpoint=_breakpoint_view(observed),
+            return _ok(f"Breakpoint set at {addr}", addr=addr, breakpoint=observed_view,
                        verification=verification)
         rollback = _delete_new_breakpoint_rollback(bridge, addr, bp_type) if (
             observed or command.get("ok") or read_error
@@ -538,7 +698,7 @@ def _breakpoint(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             verification,
             partial=not rollback.get("matched", False),
             addr=addr,
-            breakpoint=_breakpoint_view(observed),
+            breakpoint=observed_view,
             bridge_error=(condition_command or command).get("error") if not command_ok else None,
             readback_error=read_error.get("error") if read_error else None,
         )
@@ -570,7 +730,13 @@ def _breakpoint(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             "BREAKPOINT_FAILED" if not command.get("ok") else "VERIFICATION_FAILED",
             f"Breakpoint delete at {addr} failed independent readback verification",
             verification,
-            partial=changed and not rollback.get("matched", False),
+            partial=changed and (
+                not rollback.get("matched", False) or rollback.get("partial", False)
+            ),
+            warnings=[
+                f"Unsupported breakpoint restoration field: {field}"
+                for field in rollback.get("unsupported_fields", [])
+            ],
             addr=addr,
             observed=_breakpoint_view(observed),
         )
@@ -578,37 +744,54 @@ def _breakpoint(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if action == "toggle":
         before_enabled = before.get("enabled") is True
         expected_enabled = not before_enabled
+        before_view = _breakpoint_view(before) or {}
+        expected_view = deepcopy(before_view)
+        expected_view["enabled"] = expected_enabled
         command = toggle_breakpoint(bridge, addr)
         after_items, read_error = _get_breakpoints_checked(bridge, f"verify breakpoint toggle at {addr}")
         observed = _find_breakpoint_in(after_items or [], addr, bp_type)
+        observed_view = _breakpoint_view(observed)
         observed_enabled = observed.get("enabled") if observed else None
-        matched = command.get("ok") is True and read_error is None and observed_enabled is expected_enabled
+        differences = _breakpoint_diff(expected_view, observed_view)
+        matched = command.get("ok") is True and read_error is None and not differences
         verification = _verification(
-            {"action": "toggle", "addr": addr, "enabled": expected_enabled},
-            {"enabled": observed_enabled},
+            {"action": "toggle", "breakpoint": expected_view},
+            observed_view,
             matched,
             "get_breakpoints",
-            before={"enabled": before_enabled},
+            before=before_view,
             command_ok=command.get("ok") is True,
+            differences=differences,
         )
         if matched:
             return _ok(f"Breakpoint toggled at {addr}", addr=addr, enabled=observed_enabled,
                        verification=verification)
         unknown_after = read_error is not None or observed is None
-        changed = observed is not None and observed_enabled is not before_enabled
-        if changed:
+        changed = observed is not None and bool(_breakpoint_diff(before_view, observed_view))
+        if changed and observed_enabled is not before_enabled:
             rollback_command = toggle_breakpoint(bridge, addr)
             rollback_items, rollback_error = _get_breakpoints_checked(bridge, "verify breakpoint toggle rollback")
             rollback_observed = _find_breakpoint_in(rollback_items or [], addr, bp_type)
+            rollback_view = _breakpoint_view(rollback_observed)
+            rollback_differences = _breakpoint_diff(before_view, rollback_view)
             rollback = {
                 "attempted": True,
                 "command_ok": rollback_command.get("ok") is True,
-                "observed": _breakpoint_view(rollback_observed),
-                "matched": rollback_error is None and rollback_observed is not None
-                and rollback_observed.get("enabled") is before_enabled,
+                "observed": rollback_view,
+                "matched": rollback_error is None and not rollback_differences,
+                "differences": rollback_differences,
+            }
+        elif changed:
+            rollback_differences = _breakpoint_diff(before_view, observed_view)
+            rollback = {
+                "attempted": False,
+                "matched": False,
+                "observed": observed_view,
+                "differences": rollback_differences,
+                "unsupported_fields": list(rollback_differences),
             }
         else:
-            rollback = {"attempted": False, "matched": True, "observed": _breakpoint_view(observed)}
+            rollback = {"attempted": False, "matched": not unknown_after, "observed": observed_view}
         verification["rollback"] = rollback
         return _mutation_error(
             "BREAKPOINT_FAILED" if not command.get("ok") else "VERIFICATION_FAILED",
@@ -620,39 +803,66 @@ def _breakpoint(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         )
 
     assert action == "condition" and expression is not None
+    before_view = _breakpoint_view(before) or {}
     before_condition, condition_error = _read_condition(bridge, addr, bp_type)
     if condition_error:
         return condition_error
     command = set_breakpoint_condition(bridge, addr, expression, bp_type=bp_type)
     observed_condition, read_error = _read_condition(bridge, addr, bp_type)
-    matched = command.get("ok") is True and read_error is None and observed_condition == expression
+    after_items, list_error = _get_breakpoints_checked(bridge, f"verify breakpoint condition at {addr}")
+    observed = _find_breakpoint_in(after_items or [], addr, bp_type)
+    observed_view = _breakpoint_view(observed)
+    expected_view = deepcopy(before_view)
+    expected_view["break_condition"] = expression
+    expected_view["condition"] = expression
+    differences = _breakpoint_diff(expected_view, observed_view)
+    matched = (
+        command.get("ok") is True
+        and read_error is None
+        and list_error is None
+        and observed_condition == expression
+        and not differences
+    )
     verification = _verification(
-        {"action": "condition", "addr": addr, "condition": expression},
-        observed_condition,
+        {"action": "condition", "breakpoint": expected_view},
+        observed_view,
         matched,
-        "get_breakpoint_condition",
-        before=before_condition,
+        "get_breakpoint_condition+get_breakpoints",
+        before=before_view,
         command_ok=command.get("ok") is True,
+        differences=differences,
     )
     if matched:
         return _ok(f"Condition set at {addr}", addr=addr, condition=observed_condition,
                    verification=verification)
 
-    changed = observed_condition is None or observed_condition != before_condition
+    changed = (
+        observed_condition is None
+        or observed_condition != before_condition
+        or bool(_breakpoint_diff(before_view, observed_view))
+    )
     if changed:
         if before_condition:
             rollback_command = set_breakpoint_condition(bridge, addr, before_condition, bp_type=bp_type)
         else:
             rollback_command = clear_breakpoint_condition(bridge, addr, bp_type=bp_type)
         rollback_observed, rollback_error = _read_condition(bridge, addr, bp_type)
+        rollback_items, rollback_list_error = _get_breakpoints_checked(
+            bridge, "verify breakpoint condition rollback"
+        )
+        rollback_bp = _find_breakpoint_in(rollback_items or [], addr, bp_type)
+        rollback_view = _breakpoint_view(rollback_bp)
+        rollback_differences = _breakpoint_diff(before_view, rollback_view)
         rollback = {
             "attempted": True,
             "command_ok": rollback_command.get("ok") is True,
-            "observed": rollback_observed,
-            "matched": rollback_error is None and rollback_observed == before_condition,
+            "observed": rollback_view,
+            "matched": rollback_error is None and rollback_list_error is None
+            and rollback_observed == before_condition and not rollback_differences,
+            "differences": rollback_differences,
         }
     else:
-        rollback = {"attempted": False, "matched": True, "observed": observed_condition}
+        rollback = {"attempted": False, "matched": True, "observed": observed_view}
     verification["rollback"] = rollback
     return _mutation_error(
         "BREAKPOINT_FAILED" if not command.get("ok") else "VERIFICATION_FAILED",

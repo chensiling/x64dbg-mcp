@@ -10,15 +10,12 @@ def _evaluate(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         return _error("MISSING_PARAM", "evaluate requires expression")
     r = evaluate(bridge, expression)
     if not r.get("ok"):
-        bridge_error = r.get("error") if isinstance(r.get("error"), dict) else {}
-        code = str(bridge_error.get("code") or "INVALID_EXPRESSION")
-        if code in {"COMMAND_FAILED", "BRIDGE_ERROR", "UNKNOWN_ERROR"}:
-            code = "INVALID_EXPRESSION"
-        message = str(bridge_error.get("message") or f"Invalid x64dbg expression: {expression}")
-        return _error(code, message, expression=expression, bridge_error=bridge_error)
+        return _expression_failure(r, expression, f"evaluate '{expression}'")
     d = _raw_data(r)
+    if isinstance(d, dict) and d.get("success") is False:
+        return _expression_failure(r, expression, f"evaluate '{expression}'")
     if not isinstance(d, dict) or d.get("success") is not True:
-        return _error("INVALID_EXPRESSION", f"Invalid x64dbg expression: {expression}", expression=expression)
+        return _error("INVALID_RESPONSE", "evaluate returned no success marker", expression=expression)
     value_int = _addr_to_int(d.get("value"))
     if value_int is None:
         return _error("INVALID_RESPONSE", "evaluate returned a non-canonical value", expression=expression,

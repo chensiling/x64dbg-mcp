@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 import urllib.error
@@ -21,6 +22,8 @@ DEFAULT_BUFFER_SIZE = 256 * 1024
 INSTANCE_DIR = Path(tempfile.gettempdir()) / "x64dbg-mcp" / "instances"
 
 ADDR_KEYS = {"addr", "address", "module_base", "base", "start", "end", "from", "to"}
+ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
+MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
 
 
 def _error_response(code: str, message: str, bridge_id: Any = None,
@@ -42,15 +45,20 @@ def _error_response(code: str, message: str, bridge_id: Any = None,
 
 
 def _convert_addrs(params: dict) -> dict:
-    """Convert integer address params to hex strings (safety net for JSON precision)."""
+    """Validate and canonicalize address strings at the bridge JSON boundary."""
     if not params:
         return params
     result = {}
     for k, v in params.items():
-        if k in ADDR_KEYS and isinstance(v, int):
-            result[k] = f"0x{v:X}"
-        else:
+        if k not in ADDR_KEYS:
             result[k] = v
+            continue
+        if isinstance(v, bool) or not isinstance(v, str) or not ADDRESS_RE.fullmatch(v):
+            raise ValueError(f"{k} must be an unsigned 0x-prefixed hexadecimal string")
+        significant = v[2:].lstrip("0") or "0"
+        if len(significant) > 16 or int(significant, 16) > MAX_X64_ADDRESS:
+            raise ValueError(f"{k} exceeds the x64 address range")
+        result[k] = f"0x{int(significant, 16):X}"
     return result
 
 
@@ -259,13 +267,17 @@ class BridgeClient:
 
     def call(self, method: str, params: Optional[dict] = None,
              timeout_ms: int = HTTP_TIMEOUT_MS) -> dict:
+        try:
+            converted_params = _convert_addrs(params or {})
+        except ValueError as exc:
+            return _error_response("INVALID_ADDRESS", str(exc))
         if self._base_url is None and not self.connect():
             return _error_response("BRIDGE_UNAVAILABLE", self.last_error or "Cannot connect to x64dbg HTTP bridge")
 
         request = {
             "id": str(int(time.time() * 1000000)),
             "method": method,
-            "params": _convert_addrs(params or {}),
+            "params": converted_params,
         }
 
         try:

@@ -27,6 +27,7 @@ SCHEMA_VERSION = "1"
 MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
 ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
 QUANTITY_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9A-Fa-f]+)$")
+TARGET_IDENTITY_FIELDS = ("plugin_id", "target_pid", "target_image", "target_generation")
 
 
 class AgentToolError(ValueError):
@@ -234,13 +235,21 @@ def _workflow_fields(findings: list[dict[str, Any]] | None = None,
                      evidence: list[dict[str, Any]] | None = None,
                      next_actions: list[dict[str, Any]] | None = None,
                      warnings: list[str] | None = None,
-                     truncated: bool = False) -> dict[str, Any]:
+                     truncated: bool = False,
+                     failed_sources: list[str] | None = None,
+                     partial: bool = False,
+                     has_more: bool = False,
+                     cursor: str | None = None) -> dict[str, Any]:
     return {
         "findings": findings or [],
         "evidence": evidence or [],
         "next_actions": next_actions or [],
         "warnings": warnings or [],
         "truncated": truncated,
+        "failed_sources": failed_sources or [],
+        "partial": partial,
+        "has_more": has_more,
+        "cursor": cursor,
     }
 
 
@@ -262,6 +271,40 @@ def _require_paused(bridge: BridgeCall) -> dict | None:
     if st == "stopped":
         return _error("DEBUGGER_STOPPED", "No debug target is loaded. Open an executable first.")
     return _error("UNEXPECTED_STATE", f"Unexpected debugger state '{st}'. Cannot proceed.")
+
+
+def _read_target_identity(bridge: BridgeCall) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
+    result = get_debug_state(bridge)
+    if not result.get("ok"):
+        return None, _remap_bridge_error(result, "read target identity")
+    data = _raw_data(result)
+    if not isinstance(data, dict):
+        return None, _error("INVALID_RESPONSE", "read target identity: bridge returned no context object")
+    missing = [
+        field for field in TARGET_IDENTITY_FIELDS
+        if not isinstance(data.get(field), str) or not data.get(field)
+    ]
+    if missing:
+        return None, _error(
+            "TARGET_IDENTITY_UNAVAILABLE",
+            "Debugger target identity is incomplete",
+            missing_fields=missing,
+        )
+    return {field: str(data[field]) for field in TARGET_IDENTITY_FIELDS}, None
+
+
+def _target_key(identity: dict[str, Any] | None) -> tuple[str, ...] | None:
+    if not isinstance(identity, dict):
+        return None
+    values = tuple(identity.get(field) for field in TARGET_IDENTITY_FIELDS)
+    if any(not isinstance(value, str) or not value for value in values):
+        return None
+    return values
+
+
+def _same_target(left: dict[str, Any] | None, right: dict[str, Any] | None) -> bool:
+    left_key = _target_key(left)
+    return left_key is not None and left_key == _target_key(right)
 
 
 def _remap_bridge_error(result: dict, op: str) -> dict:
@@ -291,6 +334,20 @@ def _remap_bridge_error(result: dict, op: str) -> dict:
         return _error("COMMAND_FAILED", f"{op}: bridge command failed - check parameters or debugger state", bridge_error=err)
 
     return _error(code, f"{op}: {err.get('message', 'unknown error')}", bridge_error=err)
+
+
+def _expression_failure(result: dict, expression: str, operation: str) -> dict[str, Any]:
+    error = result.get("error") if isinstance(result.get("error"), dict) else {}
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    confirmed_invalid = error.get("code") == "INVALID_EXPRESSION" or data.get("success") is False
+    if confirmed_invalid:
+        return _error(
+            "INVALID_EXPRESSION",
+            str(error.get("message") or f"Invalid x64dbg expression: {expression}"),
+            expression=expression,
+            bridge_error=error or None,
+        )
+    return _remap_bridge_error(result, operation)
 
 
 def _int_arg(args: dict[str, Any], name: str, default: int, lo: int, hi: int) -> int:
@@ -395,6 +452,24 @@ def _read_memory_bytes(bridge: BridgeCall, addr: str | int, size: int) -> bytes 
     return _hex_to_bytes(str(mem_d["data"]))
 
 
+def _read_memory_bytes_checked(bridge: BridgeCall, addr: str | int, size: int,
+                               operation: str) -> tuple[bytes | None, dict[str, Any] | None]:
+    if size <= 0 or size > MAX_MEMORY_CHUNK:
+        return None, _error("INVALID_PARAM", f"{operation}: size must be between 1 and {MAX_MEMORY_CHUNK}")
+    addr_text = _hex(addr) if isinstance(addr, int) else str(addr)
+    result = read_memory(bridge, addr_text, size=size)
+    if not result.get("ok"):
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    raw = _hex_to_bytes(str(data.get("data", ""))) if isinstance(data, dict) else None
+    if raw is None or len(raw) != size:
+        return None, _error(
+            "INVALID_RESPONSE",
+            f"{operation}: bridge returned {len(raw) if raw is not None else 0} of {size} requested byte(s)",
+        )
+    return raw, None
+
+
 def _is_readable_page(page: dict) -> bool:
     state = _addr_to_int(page.get("state"))
     protect = _addr_to_int(page.get("protect"))
@@ -406,9 +481,19 @@ def _is_readable_page(page: dict) -> bool:
 
 
 def _iter_readable_ranges(bridge: BridgeCall):
+    ranges, _ = _readable_ranges_checked(bridge)
+    yield from ranges
+
+
+def _readable_ranges_checked(bridge: BridgeCall) -> tuple[list[tuple[int, int, str]], dict[str, Any] | None]:
     mm = get_memory_map(bridge)
+    if not mm.get("ok"):
+        return [], _remap_bridge_error(mm, "enumerate readable memory ranges")
     pages_data = _raw_data(mm)
-    pages = pages_data.get("pages") if isinstance(pages_data, dict) else []
+    if not isinstance(pages_data, dict) or not isinstance(pages_data.get("pages"), list):
+        return [], _error("INVALID_RESPONSE", "enumerate readable memory ranges: missing page list")
+    pages = pages_data["pages"]
+    ranges: list[tuple[int, int, str]] = []
     for page in pages if isinstance(pages, list) else []:
         if not isinstance(page, dict) or not _is_readable_page(page):
             continue
@@ -416,7 +501,8 @@ def _iter_readable_ranges(bridge: BridgeCall):
         size = _addr_to_int(page.get("size"))
         if base is None or size is None or size <= 0:
             continue
-        yield base, size, str(page.get("info") or "")
+        ranges.append((base, size, str(page.get("info") or "")))
+    return ranges, None
 
 
 def _is_printable_text(text: str) -> bool:
@@ -539,22 +625,33 @@ def _extract_ascii_strings(raw: bytes, base: int, min_len: int = 2):
         yield base + start, bytes(current).decode("ascii", errors="ignore")
 
 
-def _search_bytes_python(bridge: BridgeCall, pattern: str, max_results: int) -> list[dict[str, Any]] | dict:
+def _search_bytes_python(bridge: BridgeCall, pattern: str,
+                         max_results: int) -> tuple[list[dict[str, Any]], list[str]] | dict:
     needle = _hex_to_bytes(pattern)
     if not needle:
         return _error("INVALID_PARAM", "byte search pattern must be even-length hex")
     matches: list[dict[str, Any]] = []
+    failed_sources: list[str] = []
+    any_read = False
     overlap = max(0, len(needle) - 1)
-    for base, size, module in _iter_readable_ranges(bridge):
+    ranges, range_error = _readable_ranges_checked(bridge)
+    if range_error:
+        return range_error
+    for base, size, module in ranges:
         offset = 0
         carry = b""
         while offset < size:
             chunk_size = min(MAX_MEMORY_CHUNK, size - offset)
-            chunk = _read_memory_bytes(bridge, base + offset, chunk_size)
-            if chunk is None:
+            chunk, chunk_error = _read_memory_bytes_checked(
+                bridge, base + offset, chunk_size, f"search bytes at {_hex(base + offset)}"
+            )
+            if chunk_error:
+                failed_sources.append(f"read_memory:{_hex(base + offset)}")
                 offset += chunk_size
                 carry = b""
                 continue
+            assert chunk is not None
+            any_read = True
             scan = carry + chunk
             scan_base = base + offset - len(carry)
             pos = scan.find(needle)
@@ -562,39 +659,54 @@ def _search_bytes_python(bridge: BridgeCall, pattern: str, max_results: int) -> 
                 addr = scan_base + pos
                 matches.append({"addr": _hex(addr), "module": module})
                 if len(matches) >= max_results:
-                    return matches
+                    return matches, failed_sources
                 pos = scan.find(needle, pos + 1)
             carry = scan[-overlap:] if overlap else b""
             offset += chunk_size
-    return matches
+    if ranges and not any_read and failed_sources:
+        return _error("READ_FAILED", "All readable memory search ranges failed")
+    return matches, failed_sources
 
 
-def _search_string_python(bridge: BridgeCall, pattern: str, max_results: int) -> list[dict[str, Any]] | dict:
+def _search_string_python(bridge: BridgeCall, pattern: str,
+                          max_results: int) -> tuple[list[dict[str, Any]], list[str]] | dict:
     normalized = _normalize_search_text(pattern)
     if not normalized:
         return _error("INVALID_PARAM", "string search pattern is empty after normalization")
     matches: list[dict[str, Any]] = []
+    failed_sources: list[str] = []
+    any_read = False
     carry = 256
-    for base, size, module in _iter_readable_ranges(bridge):
+    ranges, range_error = _readable_ranges_checked(bridge)
+    if range_error:
+        return range_error
+    for base, size, module in ranges:
         offset = 0
         previous_tail = b""
         while offset < size:
             chunk_size = min(MAX_MEMORY_CHUNK, size - offset)
-            chunk = _read_memory_bytes(bridge, base + offset, chunk_size)
-            if chunk is None:
+            chunk, chunk_error = _read_memory_bytes_checked(
+                bridge, base + offset, chunk_size, f"search string at {_hex(base + offset)}"
+            )
+            if chunk_error:
+                failed_sources.append(f"read_memory:{_hex(base + offset)}")
                 offset += chunk_size
                 previous_tail = b""
                 continue
+            assert chunk is not None
+            any_read = True
             scan = previous_tail + chunk
             scan_base = base + offset - len(previous_tail)
             for addr, text in _extract_ascii_strings(scan, scan_base, min_len=2):
                 if normalized in _normalize_search_text(text):
                     matches.append({"addr": _hex(addr), "module": module, "string": text[:512]})
                     if len(matches) >= max_results:
-                        return matches
+                        return matches, failed_sources
             previous_tail = scan[-carry:]
             offset += chunk_size
-    return matches
+    if ranges and not any_read and failed_sources:
+        return _error("READ_FAILED", "All readable memory string-search ranges failed")
+    return matches, failed_sources
 
 
 def _build_break_condition_expr(condition: str, conditions: Any, op: str) -> str | dict:
@@ -677,7 +789,23 @@ def _wait_after_debug_command(bridge: BridgeCall, old_ip: str | None = None,
     while True:
         polls += 1
         state_r = get_debug_state(bridge)
-        last_state = _state_text(state_r)
+        if not state_r.get("ok"):
+            return {
+                "state": "unknown", "regs": {}, "ip": None, "saw_running": saw_running,
+                "polls": polls, "timed_out": False, "did_not_advance": False,
+                "failed_sources": ["get_debug_state:post_step"],
+                "source_errors": [state_r.get("error")],
+            }
+        state_data = _raw_data(state_r)
+        state_value = state_data.get("state") if isinstance(state_data, dict) else None
+        if not isinstance(state_value, str) or not state_value:
+            return {
+                "state": "unknown", "regs": {}, "ip": None, "saw_running": saw_running,
+                "polls": polls, "timed_out": False, "did_not_advance": False,
+                "failed_sources": ["get_debug_state:post_step"],
+                "source_errors": [{"code": "INVALID_RESPONSE", "message": "debugger state is missing"}],
+            }
+        last_state = state_value
 
         if last_state == "running":
             saw_running = True
@@ -695,8 +823,25 @@ def _wait_after_debug_command(bridge: BridgeCall, old_ip: str | None = None,
             continue
 
         if last_state == "paused":
-            last_regs = _regs_data(bridge)
+            regs_result = get_registers(bridge)
+            regs_data = _raw_data(regs_result)
+            if not regs_result.get("ok") or not isinstance(regs_data, dict):
+                return {
+                    "state": last_state, "regs": {}, "ip": None, "saw_running": saw_running,
+                    "polls": polls, "timed_out": False, "did_not_advance": False,
+                    "failed_sources": ["get_registers:post_step"],
+                    "source_errors": [regs_result.get("error")],
+                }
+            last_regs = regs_data
             last_ip = _ip_from_regs(last_regs)
+            if last_ip is None:
+                return {
+                    "state": last_state, "regs": last_regs, "ip": None,
+                    "saw_running": saw_running, "polls": polls, "timed_out": False,
+                    "did_not_advance": False,
+                    "failed_sources": ["get_registers:post_step"],
+                    "source_errors": [{"code": "INVALID_RESPONSE", "message": "instruction pointer is missing"}],
+                }
             advanced = old_ip is None or (last_ip is not None and last_ip != old_ip)
             now = time.monotonic()
             if advanced or saw_running or now >= same_ip_deadline or now >= deadline:
@@ -772,14 +917,21 @@ def _build_module_display(module_data: dict | None) -> str | None:
 
 
 def _resolve_module_for(bridge: BridgeCall, addr: str) -> dict | None:
+    module, _ = _resolve_module_for_checked(bridge, addr)
+    return module
+
+
+def _resolve_module_for_checked(bridge: BridgeCall, addr: str) -> tuple[dict | None, list[str]]:
     modules_result = get_modules(bridge)
     modules_list = _raw_data(modules_result)
     addr_int = _addr_to_int(addr)
+    if not modules_result.get("ok"):
+        return None, ["get_modules"]
     if not isinstance(modules_list, dict) or addr_int is None:
-        return None
+        return None, ["get_modules:invalid_response"]
     mods = modules_list.get("modules")
     if not isinstance(mods, list):
-        return None
+        return None, ["get_modules:invalid_response"]
     for mod in mods:
         if not isinstance(mod, dict):
             continue
@@ -795,29 +947,39 @@ def _resolve_module_for(bridge: BridgeCall, addr: str) -> dict | None:
                     selected["name"] = info_data["name"]
                 if info_data.get("path"):
                     selected["path"] = info_data["path"]
-            return selected
-    return None
+                return selected, []
+            if not info.get("ok"):
+                return selected, ["get_module_info"]
+            return selected, ["get_module_info:invalid_response"]
+    return None, []
 
 
 def _resolve_page_for(bridge: BridgeCall, addr: str) -> dict | None:
+    page, _ = _resolve_page_for_checked(bridge, addr)
+    return page
+
+
+def _resolve_page_for_checked(bridge: BridgeCall, addr: str) -> tuple[dict | None, list[str]]:
     mm = get_memory_map(bridge)
     pages_data = _raw_data(mm)
     addr_int = _addr_to_int(addr)
+    if not mm.get("ok"):
+        return None, ["get_memory_map"]
     if not isinstance(pages_data, dict) or addr_int is None:
-        return None
+        return None, ["get_memory_map:invalid_response"]
     pages = pages_data.get("pages")
     if not isinstance(pages, list):
-        return None
+        return None, ["get_memory_map:invalid_response"]
     for page in pages:
         if not isinstance(page, dict):
             continue
         base = _addr_to_int(page.get("base"))
         size = _addr_to_int(page.get("size"))
         if base is not None and size is not None and base <= addr_int < base + size:
-            return {"base": str(page.get("base")), "size": str(page.get("size")),
-                    "protect": str(page.get("protect")), "type": str(page.get("type")),
-                    "info": str(page.get("info") or "")}
-    return None
+            return ({"base": str(page.get("base")), "size": str(page.get("size")),
+                     "protect": str(page.get("protect")), "type": str(page.get("type")),
+                     "info": str(page.get("info") or "")}, [])
+    return None, []
 
 
 def _is_executable_page(page: dict) -> bool:
@@ -1199,16 +1361,20 @@ def _resolve_memory_operands(instr_text: str, bridge: BridgeCall) -> str | None:
 
 # ── Watch helpers ───────────────────────────────────────────────────
 
-def _snapshot_memory(bridge: BridgeCall, addrs: list[str]) -> dict[str, str | None]:
+def _snapshot_memory(bridge: BridgeCall, addrs: list[str],
+                     phase: str) -> tuple[dict[str, str | None], list[str]]:
     snap: dict[str, str | None] = {}
+    failed_sources: list[str] = []
     for addr in addrs:
         r = read_memory(bridge, addr, size=8)
         d = _raw_data(r)
-        if isinstance(d, dict) and d.get("data"):
+        raw = _hex_to_bytes(str(d.get("data", ""))) if isinstance(d, dict) else None
+        if raw is not None and len(raw) == 8:
             snap[addr] = str(d["data"])
         else:
             snap[addr] = None
-    return snap
+            failed_sources.append(f"read_memory:{phase}:{addr}")
+    return snap, failed_sources
 
 
 def _diff_memory(before: dict[str, str | None], after: dict[str, str | None]) -> dict[str, Any]:
@@ -1227,21 +1393,29 @@ def _diff_memory(before: dict[str, str | None], after: dict[str, str | None]) ->
 
 def _check_breakpoint_hit(bridge: BridgeCall, ip: str | None) -> dict | None:
     """Check if IP matches an enabled breakpoint. Returns bp dict if hit."""
+    breakpoint, _ = _check_breakpoint_hit_checked(bridge, ip)
+    return breakpoint
+
+
+def _check_breakpoint_hit_checked(bridge: BridgeCall,
+                                  ip: str | None) -> tuple[dict | None, list[str]]:
     if not ip:
-        return None
+        return None, []
     ip_int = _addr_to_int(ip)
     bp_r = get_breakpoints(bridge)
     bp_data = _raw_data(bp_r)
+    if not bp_r.get("ok"):
+        return None, ["get_breakpoints:stop_reason"]
     if not isinstance(bp_data, list):
-        return None
+        return None, ["get_breakpoints:invalid_response"]
     for b in bp_data:
         if not isinstance(b, dict):
             continue
         bp_addr = _addr_to_int(b.get("address"))
         if ip_int is not None and bp_addr == ip_int and b.get("enabled"):
-            return {"addr": b.get("address"), "type": b.get("type"),
-                    "condition": b.get("break_condition"), "name": b.get("name")}
-    return None
+            return ({"addr": b.get("address"), "type": b.get("type"),
+                     "condition": b.get("break_condition"), "name": b.get("name")}, [])
+    return None, []
 
 
 def _breakpoint_list(bridge: BridgeCall) -> list[dict[str, Any]]:
@@ -1311,21 +1485,25 @@ def _find_breakpoint(bridge: BridgeCall, addr: str, bp_type: str | None = None) 
 _undo_history: list[dict[str, Any]] = []
 
 
-def _save_undo(addr: str, original_bytes: str):
+def _save_undo(addr: str, original_bytes: str, target: dict[str, str]):
     canonical = _parse_address(addr)
-    _undo_history.append({"addr": canonical, "bytes": original_bytes})
+    if _target_key(target) is None:
+        raise AgentToolError("TARGET_IDENTITY_UNAVAILABLE", "Cannot save undo without a complete target identity")
+    _undo_history.append({"addr": canonical, "bytes": original_bytes, "target": deepcopy(target)})
 
 
-def _peek_undo(addr: str | None = None) -> tuple[int, dict[str, Any]] | None:
+def _peek_undo(addr: str | None = None,
+               target: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]] | None:
     if not _undo_history:
         return None
-    if addr is None:
-        index = len(_undo_history) - 1
-        return index, _undo_history[index]
-    target = _addr_to_int(addr)
+    addr_value = _addr_to_int(addr) if addr is not None else None
     for index in range(len(_undo_history) - 1, -1, -1):
-        if target is not None and _addr_to_int(_undo_history[index].get("addr")) == target:
-            return index, _undo_history[index]
+        entry = _undo_history[index]
+        if addr is not None and (addr_value is None or _addr_to_int(entry.get("addr")) != addr_value):
+            continue
+        if target is not None and not _same_target(entry.get("target"), target):
+            continue
+        return index, entry
     return None
 
 
@@ -1336,8 +1514,9 @@ def _remove_undo(index: int, entry: dict[str, Any]) -> bool:
     return False
 
 
-def _pop_undo(addr: str | None = None) -> dict[str, Any] | None:
-    found = _peek_undo(addr)
+def _pop_undo(addr: str | None = None,
+              target: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    found = _peek_undo(addr, target)
     if not found:
         return None
     index, entry = found

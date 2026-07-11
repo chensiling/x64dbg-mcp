@@ -56,6 +56,13 @@ def _normalize_arguments(name: str, arguments: dict[str, Any] | None) -> tuple[d
 
     schema = definition["inputSchema"]
     properties = schema.get("properties", {})
+    unknown = sorted(set(requested) - set(properties))
+    if unknown:
+        raise AgentToolError(
+            "INVALID_PARAM",
+            f"Unknown parameter(s) for {name}: {', '.join(unknown)}",
+            unknown_parameters=unknown,
+        )
     for required in schema.get("required", []):
         if required not in requested:
             raise AgentToolError("MISSING_PARAM", f"{name} requires {required}", parameter=required)

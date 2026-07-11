@@ -130,15 +130,17 @@ def _forward_rpc_bytes(alias: str, body: bytes) -> bytes:
 def _call_bridge_tool(command: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     from bridge_client import _convert_addrs, _normalize_response
 
-    request = {
-        "id": str(int(time.time() * 1000000)),
-        "method": command,
-        "params": _convert_addrs(params or {}),
-    }
     try:
+        request = {
+            "id": str(int(time.time() * 1000000)),
+            "method": command,
+            "params": _convert_addrs(params or {}),
+        }
         raw = _forward_rpc_bytes("", json.dumps(request).encode("utf-8"))
         response = json.loads(raw.decode("utf-8")) if raw else {}
         return _normalize_response(response)
+    except ValueError as exc:
+        return {"ok": False, "data": None, "error": {"code": "INVALID_ADDRESS", "message": str(exc)}}
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         return {"ok": False, "data": None, "error": {"code": "TRANSPORT_ERROR", "message": str(exc)}}
 

@@ -16,9 +16,10 @@ if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
 from agent_tools import execute_agent_tool, get_tools  # noqa: E402
-from agent_tools.common import _parse_address, _parse_bool, _undo_history  # noqa: E402
+from agent_tools.common import AgentToolError, _parse_address, _parse_bool, _undo_history  # noqa: E402
+from agent_tools.definitions import AGENT_TOOL_DEFINITIONS  # noqa: E402
 from agent_tools.dispatch import _normalize_arguments  # noqa: E402
-from bridge_client import _normalize_response  # noqa: E402
+from bridge_client import _convert_addrs, _normalize_response  # noqa: E402
 from server import SERVER_INSTRUCTIONS, _create_broker_mcp_server, _make_call_tool_result  # noqa: E402
 
 
@@ -34,9 +35,14 @@ class FakeBridge:
     def __init__(self):
         self.calls: list[tuple[str, dict | None]] = []
         self.state = "paused"
+        self.plugin_id = "2520:21464"
+        self.target_pid = "1234"
+        self.target_image = "C:\\test\\sample.exe"
+        self.target_generation = "1"
         self.regs = {"rip": "0x1000", "rax": "0x1", "rsp": "0x8000", "eflags": "0x202"}
         self.memory = {"0x1000": bytearray.fromhex("EB009090")}
         self.breakpoints: list[dict] = []
+        self.modules: list[dict] = []
         self.write_failure: str | None = None
         self.write_failures: list[str] = []
         self.delete_noop = False
@@ -45,6 +51,44 @@ class FakeBridge:
         self.set_breakpoint_calls = 0
         self.fail_register_read_after_next_set = False
         self.fail_next_register_read = False
+        self.fail_register_read_after_step = False
+        self.post_step_register_failures = 0
+        self.fail_register_reads_after_step = 0
+        self.fail_register_reads_after_run = 0
+        self.command_failures: dict[str, list[dict]] = {}
+        self.set_breakpoint_mutate_then_fail = False
+        self.toggle_breakpoint_mutate_then_fail = False
+        self.delete_breakpoint_mutate_then_fail = False
+        self.hardware_mismatch = False
+
+    def queue_failure(self, command: str, code: str = "TRANSPORT_ERROR", message: str = "simulated failure"):
+        self.command_failures.setdefault(command, []).append(failure(code, message))
+
+    @staticmethod
+    def _breakpoint_record(params: dict) -> dict:
+        bp_type = str(params.get("type", "normal"))
+        hw_types = {"access": "0x0", "write": "0x1", "execute": "0x2"}
+        hw_sizes = {"byte": "0x0", "word": "0x1", "dword": "0x2", "qword": "0x3"}
+        return {
+            "address": str(params["addr"]),
+            "enabled": True,
+            "active": True,
+            "singleshoot": False,
+            "name": "",
+            "module": "",
+            "slot": "0x0",
+            "type": bp_type,
+            "type_ex": hw_types.get(str(params.get("hw_type", "execute")), "0x0") if bp_type == "hardware" else "0x0",
+            "hw_size": hw_sizes.get(str(params.get("hw_size", "dword")), "0x0") if bp_type == "hardware" else "0x0",
+            "hit_count": "0x0",
+            "fast_resume": False,
+            "silent": False,
+            "break_condition": "",
+            "log_text": "",
+            "log_condition": "",
+            "command_text": "",
+            "command_condition": "",
+        }
 
     def _eval(self, expression: str) -> tuple[bool, int]:
         if expression == "not_a_valid_expression":
@@ -66,19 +110,26 @@ class FakeBridge:
         self.calls.append((command, params))
         params = params or {}
 
+        queued = self.command_failures.get(command)
+        if queued:
+            return queued.pop(0)
+
         if command == "get_debug_state":
             return ok({
                 "state": self.state,
-                "plugin_id": "2520:21464",
-                "target_pid": "1234",
-                "target_image": "C:\\test\\sample.exe",
-                "target_generation": "1",
+                "plugin_id": self.plugin_id,
+                "target_pid": self.target_pid,
+                "target_image": self.target_image,
+                "target_generation": self.target_generation,
                 "event_seq": "7",
             })
         if command == "evaluate":
             valid, value = self._eval(str(params.get("expression", "")))
             return ok({"success": valid, "value": f"0x{value:X}"})
         if command == "get_registers":
+            if self.post_step_register_failures > 0:
+                self.post_step_register_failures -= 1
+                return failure("READ_FAILED", "simulated post-step register failure")
             if self.fail_next_register_read:
                 self.fail_next_register_read = False
                 return failure("READ_FAILED", "simulated register readback failure")
@@ -124,24 +175,31 @@ class FakeBridge:
             return ok([dict(item) for item in self.breakpoints])
         if command == "set_breakpoint":
             self.set_breakpoint_calls += 1
-            addr = str(params["addr"])
-            self.breakpoints.append({
-                "address": addr,
-                "enabled": True,
-                "type": params.get("type", "normal"),
-                "break_condition": "",
-            })
+            record = self._breakpoint_record(params)
+            if self.hardware_mismatch and record["type"] == "hardware":
+                record["type_ex"] = "0x0"
+                record["hw_size"] = "0x0"
+            self.breakpoints.append(record)
+            if self.set_breakpoint_mutate_then_fail:
+                self.set_breakpoint_mutate_then_fail = False
+                return failure("COMMAND_FAILED", "set mutated then failed")
             return ok({"ok": True})
         if command == "delete_breakpoint":
             addr = str(params["addr"])
             if not self.delete_noop:
                 self.breakpoints = [item for item in self.breakpoints if item["address"] != addr]
+            if self.delete_breakpoint_mutate_then_fail:
+                self.delete_breakpoint_mutate_then_fail = False
+                return failure("COMMAND_FAILED", "delete mutated then failed")
             return ok({"ok": True})
         if command == "toggle_breakpoint":
             addr = str(params["addr"])
             for item in self.breakpoints:
                 if item["address"] == addr:
                     item["enabled"] = not item["enabled"]
+                    if self.toggle_breakpoint_mutate_then_fail:
+                        self.toggle_breakpoint_mutate_then_fail = False
+                        return failure("COMMAND_FAILED", "toggle mutated then failed")
                     return ok({"ok": True})
             return failure("NOT_FOUND", "breakpoint not found")
         if command == "set_breakpoint_condition":
@@ -165,20 +223,35 @@ class FakeBridge:
             return ok({"ok": True})
         if command in {"step_in", "step_over", "step_out"}:
             self.regs["rip"] = "0x1001"
+            self.post_step_register_failures = self.fail_register_reads_after_step
+            if self.fail_register_read_after_step:
+                self.fail_register_read_after_step = False
+                self.fail_next_register_read = True
             return ok({"state": "paused"})
         if command == "run":
             enabled = next((item for item in self.breakpoints if item.get("enabled")), None)
             self.regs["rip"] = str(enabled["address"] if enabled else self.run_target)
+            self.post_step_register_failures = self.fail_register_reads_after_run
             return ok({"state": "paused"})
         if command == "disassemble":
             addr = str(params["addr"])
             return ok({"instructions": [{"address": addr, "instruction": "nop", "bytes_text": "90"}]})
         if command == "get_modules":
-            return ok([])
+            return ok({"modules": [dict(item) for item in self.modules]})
         if command == "get_memory_map":
-            return ok([])
+            return ok({"pages": []})
         if command in {"get_label", "get_comment"}:
             return ok({})
+        if command == "get_call_stack":
+            return ok({"callstack": [], "total": 0})
+        if command == "get_threads":
+            return ok({"threads": [], "current_thread": None})
+        if command == "get_xrefs":
+            return ok({"xrefs": []})
+        if command == "get_symbols":
+            return ok({"symbols": []})
+        if command in {"get_function_info", "get_module_info"}:
+            return ok({"ok": False})
         return failure("UNKNOWN_METHOD", command)
 
 
@@ -228,6 +301,22 @@ class InputAndNormalizationTests(unittest.TestCase):
         self.assertEqual(failed["error"]["code"], "COMMAND_FAILED")
         self.assertEqual(failed["data"]["value"], "0x0")
 
+    def test_every_tool_rejects_unknown_parameters_and_schema_forbids_them(self):
+        for definition in AGENT_TOOL_DEFINITIONS:
+            with self.subTest(tool=definition["name"]):
+                self.assertIs(definition["inputSchema"]["additionalProperties"], False)
+                with self.assertRaises(AgentToolError) as raised:
+                    _normalize_arguments(definition["name"], {"__unexpected__": "value"})
+                self.assertEqual(raised.exception.code, "INVALID_PARAM")
+                self.assertEqual(raised.exception.details["unknown_parameters"], ["__unexpected__"])
+
+    def test_bridge_address_boundary_rejects_non_strings_and_invalid_forms(self):
+        self.assertEqual(_convert_addrs({"addr": "0X000a", "size": "4"})["addr"], "0xA")
+        for value in (True, False, 1, -1, None, "1000", "-0x1", " 0x1", "0x10000000000000000"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    _convert_addrs({"addr": value})
+
 
 class QueryAndMutationTests(unittest.TestCase):
     def setUp(self):
@@ -244,6 +333,23 @@ class QueryAndMutationTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "INVALID_EXPRESSION")
         self.assertEqual(result["data"]["expression"], "not_a_valid_expression")
+
+    def test_evaluate_and_set_preserve_non_expression_failure_codes(self):
+        for code in ("TRANSPORT_ERROR", "TIMEOUT", "DEBUGGER_RUNNING"):
+            with self.subTest(code=code, tool="evaluate"):
+                bridge = FakeBridge()
+                bridge.queue_failure("evaluate", code, f"simulated {code}")
+                result = execute_agent_tool("evaluate", {"expression": "rax+1"}, bridge)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], code)
+            with self.subTest(code=code, tool="set"):
+                bridge = FakeBridge()
+                bridge.queue_failure("evaluate", code, f"simulated {code}")
+                result = execute_agent_tool("set", {"name": "rax", "value": "rax+1"}, bridge)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], code)
+                self.assertEqual(bridge.set_register_calls, 0)
+                self.assertEqual(bridge.regs["rax"], "0x1")
 
     def test_set_validates_expression_before_mutation(self):
         before = self.bridge.regs["rax"]
@@ -319,6 +425,26 @@ class QueryAndMutationTests(unittest.TestCase):
         self.assertEqual(len(_undo_history), 0)
         self.assertEqual(bytes(self.bridge.memory["0x1000"][:2]), b"\xEB\x00")
 
+    def test_undo_refuses_entry_after_target_generation_changes(self):
+        patch_result = execute_agent_tool(
+            "patch", {"addr": "0x1000", "bytes": "9090"}, self.bridge
+        )
+        self.assertTrue(patch_result["ok"])
+        self.assertEqual(_undo_history[0]["target"]["target_generation"], "1")
+
+        self.bridge.target_pid = "5678"
+        self.bridge.target_image = "C:\\test\\other.exe"
+        self.bridge.target_generation = "2"
+        writes_before = len([call for call in self.bridge.calls if call[0] == "write_memory"])
+        result = execute_agent_tool("undo", {"addr": "0x1000"}, self.bridge)
+        writes_after = len([call for call in self.bridge.calls if call[0] == "write_memory"])
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "UNDO_TARGET_MISMATCH")
+        self.assertEqual(writes_after, writes_before)
+        self.assertEqual(len(_undo_history), 1)
+        self.assertEqual(bytes(self.bridge.memory["0x1000"][:2]), b"\x90\x90")
+
     def test_breakpoint_set_delete_toggle_and_condition_are_verified(self):
         set_result = execute_agent_tool(
             "breakpoint", {"action": "set", "addr": "0x1000", "condition": "rax==1"}, self.bridge
@@ -336,7 +462,7 @@ class QueryAndMutationTests(unittest.TestCase):
             "breakpoint", {"action": "condition", "addr": "0x1000", "condition": "rax!=0"}, self.bridge
         )
         self.assertTrue(condition_result["ok"])
-        self.assertEqual(condition_result["verification"]["observed"], "rax!=0")
+        self.assertEqual(condition_result["verification"]["observed"]["condition"], "rax!=0")
 
         self.bridge.delete_noop = True
         delete_result = execute_agent_tool(
@@ -354,6 +480,250 @@ class QueryAndMutationTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "INVALID_EXPRESSION")
         self.assertEqual(self.bridge.set_breakpoint_calls, 0)
+
+    def test_hardware_breakpoint_size_and_type_are_verified(self):
+        self.bridge.hardware_mismatch = True
+        result = execute_agent_tool(
+            "breakpoint",
+            {
+                "action": "set",
+                "addr": "0x1000",
+                "type": "hardware",
+                "hw_type": "write",
+                "hw_size": "qword",
+            },
+            self.bridge,
+        )
+        self.assertFalse(result["ok"])
+        differences = result["verification"]["differences"]
+        self.assertIn("hw_type", differences)
+        self.assertIn("hw_size_name", differences)
+        self.assertEqual(self.bridge.breakpoints, [])
+
+    def test_lossy_breakpoint_rollback_is_explicitly_partial(self):
+        snapshot = self.bridge._breakpoint_record({"addr": "0x1000", "type": "normal"})
+        snapshot["name"] = "important"
+        snapshot["fast_resume"] = True
+        self.bridge.breakpoints.append(snapshot)
+        self.bridge.delete_breakpoint_mutate_then_fail = True
+
+        result = execute_agent_tool(
+            "breakpoint", {"action": "delete", "addr": "0x1000"}, self.bridge
+        )
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["limitations"]["partial"])
+        unsupported = result["verification"]["rollback"]["unsupported_fields"]
+        self.assertIn("name", unsupported)
+        self.assertIn("fast_resume", unsupported)
+        self.assertFalse(result["verification"]["rollback"]["matched"])
+
+
+class SourceFailureTests(unittest.TestCase):
+    def setUp(self):
+        self.bridge = FakeBridge()
+
+    def test_examine_required_memory_failure_is_not_successful_empty(self):
+        self.bridge.queue_failure("read_memory", "READ_FAILED", "string probe failed")
+        self.bridge.queue_failure("read_memory", "READ_FAILED", "fallback failed")
+        result = execute_agent_tool("examine", {"addr": "0x1000", "size": "4"}, self.bridge)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "READ_FAILED")
+
+    def test_examine_successful_fallback_marks_failed_string_probe_partial(self):
+        result = execute_agent_tool("examine", {"addr": "0x1000", "size": "4"}, self.bridge)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["limitations"]["partial"])
+        self.assertIn("read_memory:string_probe", result["limitations"]["failed_sources"])
+        self.assertTrue(result["data"]["hex"])
+
+    def test_stack_and_xrefs_required_failures_are_typed(self):
+        for tool, command, arguments in (
+            ("stack", "get_call_stack", {}),
+            ("xrefs", "get_xrefs", {"addr": "0x1000"}),
+        ):
+            with self.subTest(tool=tool):
+                bridge = FakeBridge()
+                bridge.queue_failure(command, "TRANSPORT_ERROR", f"{command} failed")
+                result = execute_agent_tool(tool, arguments, bridge)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], "TRANSPORT_ERROR")
+
+    def test_symbol_required_sources_distinguish_total_and_partial_failure(self):
+        self.bridge.queue_failure("get_modules", "TRANSPORT_ERROR", "modules failed")
+        failed_modules = execute_agent_tool("symbols", {"query": "x"}, self.bridge)
+        self.assertFalse(failed_modules["ok"])
+        self.assertEqual(failed_modules["error"]["code"], "TRANSPORT_ERROR")
+
+        bridge = FakeBridge()
+        bridge.modules = [{"name": "a.dll", "base": "0x1000", "size": "0x100"}]
+        bridge.queue_failure("get_symbols", "TRANSPORT_ERROR", "symbols failed")
+        all_failed = execute_agent_tool("symbols", {"query": "x"}, bridge)
+        self.assertFalse(all_failed["ok"])
+        self.assertEqual(all_failed["error"]["code"], "SYMBOL_SOURCE_FAILED")
+
+        bridge = FakeBridge()
+        bridge.modules = [
+            {"name": "a.dll", "base": "0x1000", "size": "0x100"},
+            {"name": "b.dll", "base": "0x2000", "size": "0x100"},
+        ]
+        bridge.queue_failure("get_symbols", "TRANSPORT_ERROR", "first module failed")
+        partial = execute_agent_tool("symbols", {"query": "x"}, bridge)
+        self.assertTrue(partial["ok"])
+        self.assertTrue(partial["limitations"]["partial"])
+        self.assertEqual(partial["limitations"]["failed_sources"], ["get_symbols:a.dll"])
+
+    def test_search_memory_map_failure_is_typed(self):
+        self.bridge.queue_failure("get_memory_map", "TRANSPORT_ERROR", "map failed")
+        result = execute_agent_tool(
+            "search", {"find": "bytes", "pattern": "90"}, self.bridge
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "TRANSPORT_ERROR")
+
+    def test_strings_total_read_failure_is_typed(self):
+        self.bridge.queue_failure("read_memory", "READ_FAILED", "strings read failed")
+        result = execute_agent_tool(
+            "strings", {"addr": "0x1000", "size": "4"}, self.bridge
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "READ_FAILED")
+
+    def test_state_registers_are_required_and_enrichments_are_partial(self):
+        self.bridge.queue_failure("get_registers", "TRANSPORT_ERROR", "registers failed")
+        required = execute_agent_tool("state", {}, self.bridge)
+        self.assertFalse(required["ok"])
+        self.assertEqual(required["error"]["code"], "TRANSPORT_ERROR")
+
+        bridge = FakeBridge()
+        for command in (
+            "disassemble", "get_call_stack", "get_threads", "get_breakpoints",
+            "get_modules", "get_label", "get_comment",
+        ):
+            bridge.queue_failure(command, "TRANSPORT_ERROR", f"{command} failed")
+        partial = execute_agent_tool("state", {}, bridge)
+        self.assertTrue(partial["ok"])
+        self.assertTrue(partial["limitations"]["partial"])
+        for source in (
+            "disassemble", "get_call_stack", "get_threads", "get_breakpoints",
+            "get_modules", "get_label", "get_comment",
+        ):
+            self.assertIn(source, partial["limitations"]["failed_sources"])
+
+    def test_step_required_before_state_errors_and_optional_failures_are_partial(self):
+        self.bridge.queue_failure("get_registers", "TRANSPORT_ERROR", "before registers failed")
+        required = execute_agent_tool("step_into", {}, self.bridge)
+        self.assertFalse(required["ok"])
+        self.assertEqual(required["error"]["code"], "TRANSPORT_ERROR")
+
+        bridge = FakeBridge()
+        bridge.fail_register_reads_after_step = 2
+        post_step = execute_agent_tool("step_into", {}, bridge)
+        self.assertTrue(post_step["ok"])
+        self.assertIsNone(post_step["data"]["to"])
+        self.assertTrue(post_step["limitations"]["partial"])
+        self.assertIn("get_registers:post_step", post_step["limitations"]["failed_sources"])
+
+        bridge = FakeBridge()
+        watched = execute_agent_tool(
+            "step_into", {"watch_addrs": ["0x1000"]}, bridge
+        )
+        self.assertTrue(watched["ok"])
+        self.assertTrue(watched["limitations"]["partial"])
+        self.assertTrue(any(source.startswith("read_memory:") for source in watched["limitations"]["failed_sources"]))
+
+        bridge = FakeBridge()
+        bridge.queue_failure("disassemble", "TRANSPORT_ERROR", "disasm failed")
+        enriched = execute_agent_tool("step_into", {}, bridge)
+        self.assertTrue(enriched["ok"])
+        self.assertTrue(enriched["limitations"]["partial"])
+        self.assertIn("disassemble:post_step", enriched["limitations"]["failed_sources"])
+
+    def test_movement_validates_instruction_pointer_and_post_step_state_shape(self):
+        for tool, arguments, forbidden_commands in (
+            ("step_into", {}, {"step_in"}),
+            ("step_out", {}, {"step_out"}),
+            ("go_to", {"addr": "0x3000"}, {"set_breakpoint", "run"}),
+            ("run", {"timeout_ms": "100"}, {"run"}),
+        ):
+            with self.subTest(tool=tool, phase="before"):
+                bridge = FakeBridge()
+                bridge.regs = {"rax": "0x1"}
+                result = execute_agent_tool(tool, arguments, bridge)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertTrue(forbidden_commands.isdisjoint(command for command, _ in bridge.calls))
+
+        bridge = FakeBridge()
+        register_reads = 0
+
+        def missing_post_ip(command, params=None):
+            nonlocal register_reads
+            if command == "get_registers":
+                register_reads += 1
+                if register_reads > 1:
+                    return ok({"rax": "0x1"})
+            return bridge(command, params)
+
+        post_ip = execute_agent_tool("step_into", {}, missing_post_ip)
+        self.assertTrue(post_ip["ok"])
+        self.assertIsNone(post_ip["data"]["to"])
+        self.assertTrue(post_ip["limitations"]["partial"])
+        self.assertIn("get_registers:post_step", post_ip["limitations"]["failed_sources"])
+
+        bridge = FakeBridge()
+        state_reads = 0
+
+        def missing_post_state(command, params=None):
+            nonlocal state_reads
+            if command == "get_debug_state":
+                state_reads += 1
+                if state_reads == 2:
+                    return ok({})
+            return bridge(command, params)
+
+        post_state = execute_agent_tool("step_into", {}, missing_post_state)
+        self.assertTrue(post_state["ok"])
+        self.assertTrue(post_state["limitations"]["partial"])
+        self.assertIn("get_debug_state:post_step", post_state["limitations"]["failed_sources"])
+
+    def test_step_out_go_to_and_run_post_state_failures_are_partial(self):
+        bridge = FakeBridge()
+        bridge.fail_register_reads_after_step = 2
+        step_out = execute_agent_tool("step_out", {}, bridge)
+        self.assertTrue(step_out["ok"])
+        self.assertTrue(step_out["limitations"]["partial"])
+        self.assertIsNone(step_out["data"]["to"])
+        self.assertTrue(any("post_step" in source or "post_step_out" in source
+                            for source in step_out["limitations"]["failed_sources"]))
+
+        bridge = FakeBridge()
+        bridge.fail_register_reads_after_run = 1
+        go_to = execute_agent_tool("go_to", {"addr": "0x3000"}, bridge)
+        self.assertTrue(go_to["ok"])
+        self.assertTrue(go_to["limitations"]["partial"])
+        self.assertIn("get_registers:post_go_to", go_to["limitations"]["failed_sources"])
+        self.assertIn(
+            "Optional movement source failed: get_registers:post_go_to",
+            go_to["limitations"]["warnings"],
+        )
+
+        bridge = FakeBridge()
+        bridge.fail_register_reads_after_run = 1
+        run = execute_agent_tool("run", {"timeout_ms": "100"}, bridge)
+        self.assertTrue(run["ok"])
+        self.assertTrue(run["limitations"]["partial"])
+        self.assertIn("get_registers:post_step", run["limitations"]["failed_sources"])
+
+        bridge = FakeBridge()
+        bridge.queue_failure("get_call_stack", "TRANSPORT_ERROR", "stack enrichment failed")
+        run = execute_agent_tool("run", {"timeout_ms": "100"}, bridge)
+        self.assertTrue(run["ok"])
+        self.assertTrue(run["limitations"]["partial"])
+        self.assertIn("get_call_stack", run["limitations"]["failed_sources"])
+        self.assertIn(
+            "Optional movement source failed: get_call_stack",
+            run["limitations"]["warnings"],
+        )
 
 
 class MovementAndMcpTests(unittest.TestCase):
@@ -395,6 +765,26 @@ class MovementAndMcpTests(unittest.TestCase):
         with patch("agent_tools.movement._state", return_value=self._snapshot("0x3000")):
             go_result = execute_agent_tool("go_to", {"addr": "0X3000"}, self.bridge)
         self._assert_movement(go_result, "go_to", "0x1000", "0x3000", "0x3000")
+
+    def test_go_to_reads_back_and_cleans_up_breakpoint_after_command_failure(self):
+        self.bridge.set_breakpoint_mutate_then_fail = True
+        result = execute_agent_tool("go_to", {"addr": "0x3000"}, self.bridge)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["verification"]["rollback"]["matched"])
+        self.assertEqual(self.bridge.breakpoints, [])
+        self.assertFalse(any(command == "run" for command, _ in self.bridge.calls))
+
+        bridge = FakeBridge()
+        existing = bridge._breakpoint_record({"addr": "0x3000", "type": "normal"})
+        existing["enabled"] = False
+        existing["name"] = "keep-me"
+        bridge.breakpoints.append(existing)
+        bridge.toggle_breakpoint_mutate_then_fail = True
+        toggled = execute_agent_tool("go_to", {"addr": "0x3000"}, bridge)
+        self.assertFalse(toggled["ok"])
+        self.assertTrue(toggled["verification"]["rollback"]["matched"])
+        self.assertEqual(bridge.breakpoints[0], existing)
+        self.assertFalse(any(command == "run" for command, _ in bridge.calls))
 
     def test_public_envelope_and_mcp_sdk_contract(self):
         result = execute_agent_tool("evaluate", {"expression": "0x10"}, self.bridge)
@@ -444,6 +834,31 @@ class MovementAndMcpTests(unittest.TestCase):
             sdk_error = asyncio.run(handler(error_request)).root
         self.assertTrue(sdk_error.isError)
         self.assertEqual(sdk_error.structuredContent["error"]["code"], "INVALID_EXPRESSION")
+
+    def test_annotation_matrix_matches_execution_and_mutation_behavior(self):
+        tools = {tool.name: tool for tool in get_tools()}
+        expected = {
+            "pause": (False, True, True, False),
+            "step_into": (False, True, False, True),
+            "step_over": (False, True, False, True),
+            "step_out": (False, True, False, True),
+            "go_to": (False, True, False, True),
+            "run": (False, True, False, True),
+            "set": (False, True, False, False),
+            "patch": (False, True, False, False),
+            "undo": (False, True, False, False),
+            "breakpoint": (False, True, False, False),
+        }
+        for name, hints in expected.items():
+            with self.subTest(tool=name):
+                annotations = tools[name].annotations
+                actual = (
+                    annotations.readOnlyHint,
+                    annotations.destructiveHint,
+                    annotations.idempotentHint,
+                    annotations.openWorldHint,
+                )
+                self.assertEqual(actual, hints)
 
     def test_dispatch_collects_context_for_read_only_handler_without_state_call(self):
         result = execute_agent_tool("breakpoint", {"action": "list"}, self.bridge)
