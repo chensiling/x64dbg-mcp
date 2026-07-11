@@ -151,23 +151,15 @@ def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             })
         if find == "bytes" and m_addr:
             ds = disassemble(bridge, str(m_addr), count=1)
-            ds_d = _raw_data(ds)
-            if ds.get("ok") and isinstance(ds_d, dict):
-                ds_instrs = ds_d.get("instructions")
-                if isinstance(ds_instrs, list) and ds_instrs and isinstance(ds_instrs[0], dict):
-                    entry["instruction"] = ds_instrs[0].get("instruction")
-                else:
-                    failure = {
-                        "source": f"disassemble:search_match:{m_addr}",
-                        "code": "INVALID_RESPONSE",
-                        "message": "disassembler returned no instruction list",
-                    }
-                    failed_sources.append(f"{failure['source']}:{failure['code']}")
-                    warnings.append(
-                        f"Optional source failed: {failure['source']} ({failure['code']}): {failure['message']}"
-                    )
+            source = f"disassemble:search_match:{m_addr}"
+            ds_instrs, ds_error = _disassembly_response_checked(
+                ds, str(m_addr), 1, source,
+            )
+            if ds_error is None and ds_instrs:
+                entry["instruction"] = ds_instrs[0]["instruction"]
             else:
-                failure = _resolver_failure(f"disassemble:search_match:{m_addr}", ds)
+                assert ds_error is not None
+                failure = _resolver_failure(source, ds_error)
                 failed_sources.append(f"{failure['source']}:{failure['code']}")
                 warnings.append(
                     f"Optional source failed: {failure['source']} ({failure['code']}): {failure['message']}"
@@ -234,26 +226,26 @@ def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
 def _symbols(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
+    context_before, context_error = _read_analysis_context(bridge, "symbols start context")
+    if context_error:
+        return context_error
+    assert context_before is not None
     query = _str_arg(args, "query").lower()
     module_filter = _str_arg(args, "module").lower()
     if not query:
         return _error("MISSING_PARAM", "symbols requires query")
 
     mods_r = get_modules(bridge)
-    if not mods_r.get("ok"):
-        return _remap_bridge_error(mods_r, "symbols module enumeration")
-    mods_d = _raw_data(mods_r)
-    if not isinstance(mods_d, dict) or not isinstance(mods_d.get("modules"), list):
-        return _error("INVALID_RESPONSE", "symbols module enumeration returned no module list")
-    modules_list = mods_d["modules"]
+    modules_list, modules_error = _module_list_checked(mods_r, "symbols module enumeration")
+    if modules_error:
+        return modules_error
+    assert modules_list is not None
 
     results = []
     failed_sources: list[str] = []
     selected_modules = 0
     successful_sources = 0
-    for mod in (modules_list if isinstance(modules_list, list) else []):
-        if not isinstance(mod, dict):
-            continue
+    for mod in modules_list:
         mod_name = str(mod.get("name", "")).lower()
         if module_filter and module_filter not in mod_name:
             continue
@@ -262,15 +254,14 @@ def _symbols(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             continue
         selected_modules += 1
         syms_r = get_symbols(bridge, str(mod_base))
-        syms_d = _raw_data(syms_r)
-        if not syms_r.get("ok") or not isinstance(syms_d, dict) or not isinstance(syms_d.get("symbols"), list):
-            failed_sources.append(f"get_symbols:{mod_name or mod_base}")
+        source = f"get_symbols:{mod_name or mod_base}"
+        syms_list, syms_error = _symbols_response_checked(syms_r, mod, source)
+        if syms_error:
+            failed_sources.append(source)
             continue
         successful_sources += 1
-        syms_list = syms_d["symbols"]
-        for s in (syms_list if isinstance(syms_list, list) else []):
-            if not isinstance(s, dict):
-                continue
+        assert syms_list is not None
+        for s in syms_list:
             name = str(s.get("undecorated") or s.get("decorated") or "").lower()
             if query in name:
                 results.append({
@@ -283,6 +274,10 @@ def _symbols(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
                     break
         if len(results) >= 50:
             break
+
+    changed = _ensure_analysis_context(bridge, context_before, "symbols")
+    if changed:
+        return changed
 
     if selected_modules and successful_sources == 0 and failed_sources:
         return _error(

@@ -48,12 +48,7 @@ def _source_warning(failed_sources: list[str]) -> list[str]:
 
 def _movement_breakpoints(bridge: BridgeCall, operation: str) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
     result = get_breakpoints(bridge)
-    if not result.get("ok"):
-        return None, _remap_bridge_error(result, operation)
-    data = _raw_data(result)
-    if not isinstance(data, list):
-        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no breakpoint list")
-    return [item for item in data if isinstance(item, dict)], None
+    return _breakpoints_response_checked(result, operation)
 
 
 def _movement_find_breakpoint(items: list[dict[str, Any]], addr: str) -> dict[str, Any] | None:
@@ -105,11 +100,12 @@ def _step_and_report(args: dict[str, Any], bridge: BridgeCall,
     if (err := _require_paused(bridge)):
         return err
     before_r = get_registers(bridge)
-    if not before_r.get("ok"):
-        return _remap_bridge_error(before_r, f"{label.lower()} register snapshot")
-    before_d = _raw_data(before_r)
-    if not isinstance(before_d, dict):
-        return _error("INVALID_RESPONSE", f"{label.lower()} register snapshot returned no register object")
+    before_d, before_error = _registers_response_checked(
+        before_r, f"{label.lower()} register snapshot", require_ip=True,
+    )
+    if before_error:
+        return before_error
+    assert before_d is not None
     old_ip = _ip_from_regs(before_d)
     if old_ip is None:
         return _error("INVALID_RESPONSE", f"{label.lower()} register snapshot is missing the instruction pointer")
@@ -149,8 +145,10 @@ def _step_and_report(args: dict[str, Any], bridge: BridgeCall,
     after_d = wait_info.get("regs")
     if not isinstance(after_d, dict) or not after_d:
         after_result = get_registers(bridge)
-        after_data = _raw_data(after_result)
-        if isinstance(after_data, dict) and _ip_from_regs(after_data) is not None:
+        after_data, after_error = _registers_response_checked(
+            after_result, f"{label.lower()} post-step registers", require_ip=True,
+        )
+        if after_error is None and after_data is not None:
             after_d = after_data
         else:
             after_d = {}
@@ -181,19 +179,20 @@ def _step_and_report(args: dict[str, Any], bridge: BridgeCall,
     module_display = None
     disasm_list = None
     if ip:
-        disasm_r = disassemble(bridge, ip, count=3 if _bool_arg(args, "include_disasm", True) else 1)
-        disasm_d = _raw_data(disasm_r)
-        if isinstance(disasm_d, dict):
-            instrs = disasm_d.get("instructions", [])
-            if isinstance(instrs, list) and instrs:
-                instr = {"addr": instrs[0].get("address"), "instr": instrs[0].get("instruction"),
-                         "bytes": instrs[0].get("bytes_text")}
-                if len(instrs) > 1:
-                    disasm_list = [{"addr": i.get("address"), "instr": i.get("instruction"),
-                                   "bytes": i.get("bytes_text")}
-                                  for i in instrs if isinstance(i, dict)]
-        if not disasm_r.get("ok") or not isinstance(disasm_d, dict):
-            failed_sources.append("disassemble:post_step")
+        disasm_count = 3 if _bool_arg(args, "include_disasm", True) else 1
+        disasm_r = disassemble(bridge, ip, count=disasm_count)
+        instrs, disasm_error = _disassembly_response_checked(
+            disasm_r, str(ip), disasm_count, "post-step disassembly",
+        )
+        if disasm_error:
+            failure = _resolver_failure("disassemble:post_step", disasm_error)
+            failed_sources.extend(["disassemble:post_step", f"{failure['source']}:{failure['code']}"])
+        elif instrs:
+            instr = {"addr": instrs[0]["address"], "instr": instrs[0]["instruction"],
+                     "bytes": instrs[0].get("bytes_text")}
+            if len(instrs) > 1:
+                disasm_list = [{"addr": item["address"], "instr": item["instruction"],
+                                "bytes": item.get("bytes_text")} for item in instrs]
 
         module, module_failures = _resolve_module_for_checked(bridge, ip)
         failed_sources.extend(module_failures)
@@ -258,11 +257,12 @@ def _step_out(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
     before_r = get_registers(bridge)
-    if not before_r.get("ok"):
-        return _remap_bridge_error(before_r, "step out register snapshot")
-    before_d = _raw_data(before_r)
-    if not isinstance(before_d, dict):
-        return _error("INVALID_RESPONSE", "step out register snapshot returned no register object")
+    before_d, before_error = _registers_response_checked(
+        before_r, "step out register snapshot", require_ip=True,
+    )
+    if before_error:
+        return before_error
+    assert before_d is not None
     old_ip = _ip_from_regs(before_d)
     if old_ip is None:
         return _error("INVALID_RESPONSE", "step out register snapshot is missing the instruction pointer")
@@ -290,8 +290,10 @@ def _step_out(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     after_d = wait_info.get("regs")
     if not isinstance(after_d, dict) or not after_d:
         after_result = get_registers(bridge)
-        after_data = _raw_data(after_result)
-        if isinstance(after_data, dict) and _ip_from_regs(after_data) is not None:
+        after_data, after_error = _registers_response_checked(
+            after_result, "step out post-step registers", require_ip=True,
+        )
+        if after_error is None and after_data is not None:
             after_d = after_data
         else:
             after_d = {}
@@ -312,30 +314,27 @@ def _step_out(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     return_addr = None
     if st == "paused" and ip:
         ret_disasm_r = disassemble(bridge, str(ip), count=1)
-        ret_disasm_d = _raw_data(ret_disasm_r)
-        ret_instruction = None
-        if isinstance(ret_disasm_d, dict):
-            instrs = ret_disasm_d.get("instructions", [])
-            if isinstance(instrs, list) and instrs and isinstance(instrs[0], dict):
-                ret_instruction = instrs[0]
-        ret_fact_error = (
-            _instruction_fact_error(ret_instruction, "step out return instruction")
-            if isinstance(ret_instruction, dict) else None
+        ret_instrs, ret_disasm_error = _disassembly_response_checked(
+            ret_disasm_r, str(ip), 1, "step out return instruction",
         )
-        if not ret_disasm_r.get("ok") or not isinstance(ret_disasm_d, dict):
-            failed_sources.append("disassemble:step_out_ret")
-        elif ret_instruction is None:
-            failed_sources.append("disassemble:step_out_ret_missing_instruction")
-        elif ret_fact_error:
-            failed_sources.append("disassemble:step_out_ret_structured_facts")
-        if isinstance(ret_instruction, dict) and not ret_fact_error and _instruction_is_return(ret_instruction):
+        ret_instruction = ret_instrs[0] if ret_disasm_error is None and ret_instrs else None
+        if ret_disasm_error:
+            failure = _resolver_failure("disassemble:step_out_ret", ret_disasm_error)
+            failed_sources.append(f"{failure['source']}:{failure['code']}")
+        if isinstance(ret_instruction, dict) and _instruction_is_return(ret_instruction):
             stopped_at_ret = True
-            ret_eval = evaluate(bridge, "[rsp]" if "rsp" in after_d else "[esp]")
-            ret_eval_d = _raw_data(ret_eval)
-            if isinstance(ret_eval_d, dict):
-                return_addr = ret_eval_d.get("value")
+            stack_pointer = _canonical_hex_to_int(after_d.get("rsp") or after_d.get("esp"))
+            pointer_size = 8 if "rsp" in after_d else 4
+            if stack_pointer is not None:
+                return_raw, return_error = _read_memory_bytes_checked(
+                    bridge, stack_pointer, pointer_size, "step out return address",
+                )
+                if return_error is None and return_raw is not None:
+                    return_addr = _hex(int.from_bytes(return_raw, "little"))
+                else:
+                    failed_sources.append("read_memory:step_out_return")
             else:
-                failed_sources.append("evaluate:step_out_return")
+                failed_sources.append("get_registers:step_out_stack_pointer")
             evidence.append({"type": "step_out_ret", "ret_ip": ip, "return_addr": return_addr})
 
             ret_step_r = debug_step_in(bridge)
@@ -354,8 +353,10 @@ def _step_out(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
                     after_d = final_regs
                 else:
                     final_result = get_registers(bridge)
-                    final_data = _raw_data(final_result)
-                    if isinstance(final_data, dict) and _ip_from_regs(final_data) is not None:
+                    final_data, final_error = _registers_response_checked(
+                        final_result, "step out post-return registers", require_ip=True,
+                    )
+                    if final_error is None and final_data is not None:
                         after_d = final_data
                     else:
                         after_d = {}
@@ -393,19 +394,20 @@ def _step_out(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     module_display = None
     disasm_list = None
     if ip:
-        disasm_r = disassemble(bridge, ip, count=3 if _bool_arg(args, "include_disasm", True) else 1)
-        disasm_d = _raw_data(disasm_r)
-        if isinstance(disasm_d, dict):
-            instrs = disasm_d.get("instructions", [])
-            if isinstance(instrs, list) and instrs:
-                instr = {"addr": instrs[0].get("address"), "instr": instrs[0].get("instruction"),
-                         "bytes": instrs[0].get("bytes_text")}
-                if len(instrs) > 1:
-                    disasm_list = [{"addr": i.get("address"), "instr": i.get("instruction"),
-                                   "bytes": i.get("bytes_text")}
-                                  for i in instrs if isinstance(i, dict)]
-        if not disasm_r.get("ok") or not isinstance(disasm_d, dict):
-            failed_sources.append("disassemble:post_step_out")
+        disasm_count = 3 if _bool_arg(args, "include_disasm", True) else 1
+        disasm_r = disassemble(bridge, ip, count=disasm_count)
+        instrs, disasm_error = _disassembly_response_checked(
+            disasm_r, str(ip), disasm_count, "post-step-out disassembly",
+        )
+        if disasm_error:
+            failure = _resolver_failure("disassemble:post_step_out", disasm_error)
+            failed_sources.append(f"{failure['source']}:{failure['code']}")
+        elif instrs:
+            instr = {"addr": instrs[0]["address"], "instr": instrs[0]["instruction"],
+                     "bytes": instrs[0].get("bytes_text")}
+            if len(instrs) > 1:
+                disasm_list = [{"addr": item["address"], "instr": item["instruction"],
+                                "bytes": item.get("bytes_text")} for item in instrs]
         module, module_failures = _resolve_module_for_checked(bridge, ip)
         failed_sources.extend(module_failures)
         module_display = _build_module_display(module)
@@ -466,11 +468,12 @@ def _go_to(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         return _error("MISSING_PARAM", "go_to requires addr")
 
     before_r = get_registers(bridge)
-    if not before_r.get("ok"):
-        return _remap_bridge_error(before_r, "go_to register snapshot")
-    before_d = _raw_data(before_r)
-    if not isinstance(before_d, dict):
-        return _error("INVALID_RESPONSE", "go_to register snapshot returned no register object")
+    before_d, before_error = _registers_response_checked(
+        before_r, "go_to register snapshot", require_ip=True,
+    )
+    if before_error:
+        return before_error
+    assert before_d is not None
     old_ip = _ip_from_regs(before_d)
     if old_ip is None:
         return _error("INVALID_RESPONSE", "go_to register snapshot is missing the instruction pointer")
@@ -560,15 +563,14 @@ def _go_to(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     )
 
     after_r = get_registers(bridge)
-    after_d = _raw_data(after_r)
-    after_registers_failed = (
-        not after_r.get("ok")
-        or not isinstance(after_d, dict)
-        or _ip_from_regs(after_d) is None
+    after_d, after_error = _registers_response_checked(
+        after_r, "go_to post-run registers", require_ip=True,
     )
-    if after_registers_failed:
+    after_registers_failed = after_error is not None
+    if after_error:
         after_d = {}
         failed_sources.append("get_registers:post_go_to")
+    assert after_d is not None
     ip = after_d.get("rip") or after_d.get("eip")
 
     changes = _changed_regs(before_d, after_d)
@@ -578,14 +580,15 @@ def _go_to(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     module_display = None
     if ip:
         disasm_r = disassemble(bridge, ip, count=1)
-        disasm_d = _raw_data(disasm_r)
-        if isinstance(disasm_d, dict):
-            instrs = disasm_d.get("instructions", [])
-            if isinstance(instrs, list) and instrs:
-                instr = {"addr": instrs[0].get("address"), "instr": instrs[0].get("instruction"),
-                         "bytes": instrs[0].get("bytes_text")}
-        if not disasm_r.get("ok") or not isinstance(disasm_d, dict):
-            failed_sources.append("disassemble:post_go_to")
+        instrs, disasm_error = _disassembly_response_checked(
+            disasm_r, str(ip), 1, "post-go-to disassembly",
+        )
+        if disasm_error:
+            failure = _resolver_failure("disassemble:post_go_to", disasm_error)
+            failed_sources.append(f"{failure['source']}:{failure['code']}")
+        elif instrs:
+            instr = {"addr": instrs[0]["address"], "instr": instrs[0]["instruction"],
+                     "bytes": instrs[0].get("bytes_text")}
         module, module_failures = _resolve_module_for_checked(bridge, ip)
         failed_sources.extend(module_failures)
         module_display = _build_module_display(module)
@@ -654,11 +657,12 @@ def _run(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         return err
     timeout_ms = _int_arg(args, "timeout_ms", 30000, 0, 600000)
     before_result = get_registers(bridge)
-    if not before_result.get("ok"):
-        return _remap_bridge_error(before_result, "run register snapshot")
-    before_d = _raw_data(before_result)
-    if not isinstance(before_d, dict):
-        return _error("INVALID_RESPONSE", "run register snapshot returned no register object")
+    before_d, before_error = _registers_response_checked(
+        before_result, "run register snapshot", require_ip=True,
+    )
+    if before_error:
+        return before_error
+    assert before_d is not None
     old_ip = _ip_from_regs(before_d)
     if old_ip is None:
         return _error("INVALID_RESPONSE", "run register snapshot is missing the instruction pointer")

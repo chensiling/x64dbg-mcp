@@ -53,18 +53,19 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     evidence.append({"type": "debugger_event", **event})
 
     modules_r = get_modules(bridge)
-    modules_d = _raw_data(modules_r)
-    modules = modules_d.get("modules") if isinstance(modules_d, dict) else None
-    if not modules_r.get("ok") or not isinstance(modules, list):
-        failed_sources.append("get_modules")
+    modules, modules_error = _module_list_checked(modules_r, "status module enumeration")
+    if modules_error:
+        failure = _resolver_failure("get_modules:status", modules_error)
+        failed_sources.append(f"{failure['source']}:{failure['code']}")
         modules = []
+    assert modules is not None
     module_count = len(modules)
 
     thread_count = None
     current_thread = None
     thr_r = get_threads(bridge)
-    thr_d = _raw_data(thr_r)
-    if isinstance(thr_d, dict) and isinstance(thr_d.get("threads"), list):
+    thr_d, threads_error = _threads_response_checked(thr_r, "status threads")
+    if threads_error is None and thr_d is not None:
         threads = thr_d["threads"]
         thread_count = len(threads)
         current_thread = thr_d.get("current_thread")
@@ -73,8 +74,8 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
 
     breakpoint_count = None
     bp_r = get_breakpoints(bridge)
-    bp_d = _raw_data(bp_r)
-    if isinstance(bp_d, list):
+    bp_d, breakpoints_error = _breakpoints_response_checked(bp_r, "status breakpoints")
+    if breakpoints_error is None and bp_d is not None:
         breakpoint_count = len(bp_d)
     else:
         failed_sources.append("get_breakpoints")
@@ -85,12 +86,15 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if st == "paused":
         current_raw = state_d.get("current") if isinstance(state_d.get("current"), dict) else {}
         ip = current_raw.get("ip")
-        if _addr_to_int(ip) is None:
+        if _canonical_hex_to_int(ip) is None:
             regs_r = get_registers(bridge)
-            regs_d = _raw_data(regs_r)
-            ip = regs_d.get("rip") or regs_d.get("eip") if isinstance(regs_d, dict) else None
-            if _addr_to_int(ip) is None:
-                failed_sources.append("get_registers")
+            regs_d, regs_error = _registers_response_checked(
+                regs_r, "status current registers", require_ip=True,
+            )
+            ip = regs_d.get("rip") or regs_d.get("eip") if regs_d is not None else None
+            if regs_error:
+                failure = _resolver_failure("get_registers:status", regs_error)
+                failed_sources.append(f"{failure['source']}:{failure['code']}")
                 ip = None
         if ip:
             current = {
@@ -100,8 +104,9 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
                 "base": None,
                 "rva": None,
             }
-            module_info, module_error = _validated_module_info(
-                get_module_info(bridge, addr=str(ip)), "status current module"
+            module_info, module_error = _module_info_data_checked(
+                get_module_info(bridge, addr=str(ip)), "status current module",
+                requested_addr=str(ip),
             )
             if module_error:
                 failed_sources.append("get_module_info:current")
@@ -219,6 +224,10 @@ def _pause(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
 def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
+    context_before, context_error = _read_analysis_context(bridge, "state start context")
+    if context_error:
+        return context_error
+    assert context_before is not None
     state_r = get_debug_state(bridge)
     state_d, state_error = _require_debug_state_payload(state_r, "state")
     if state_error:
@@ -236,14 +245,13 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
 
     # Registers
     regs_r = get_registers(bridge)
-    if not regs_r.get("ok"):
-        return _remap_bridge_error(regs_r, "state registers")
-    regs_d = _raw_data(regs_r)
-    if not isinstance(regs_d, dict):
-        return _error("INVALID_RESPONSE", "state registers: bridge returned no register object")
-    ip = regs_d.get("rip") or regs_d.get("eip") if isinstance(regs_d, dict) else None
-    if not ip:
-        return _error("INVALID_RESPONSE", "state registers: instruction pointer is missing")
+    regs_d, regs_error = _registers_response_checked(
+        regs_r, "state registers", require_ip=True,
+    )
+    if regs_error:
+        return regs_error
+    assert regs_d is not None
+    ip = str(regs_d.get("rip") or regs_d.get("eip"))
     failed_sources: list[str] = []
 
     # Strip zeros from XMM to save tokens
@@ -261,31 +269,22 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     disasm = None
     if ip:
         disasm_r = disassemble(bridge, ip, count=disasm_count)
-        disasm_data = _raw_data(disasm_r)
-        if isinstance(disasm_data, dict) and isinstance(disasm_data.get("instructions"), list):
-            instrs = disasm_data["instructions"]
-            structured: list[dict[str, Any]] = []
-            malformed = False
-            for index, instruction in enumerate(instrs):
-                fact_error = _instruction_fact_error(instruction, f"state disassembly instruction {index}")
-                if fact_error:
-                    malformed = True
-                    break
-                assert isinstance(instruction, dict)
-                structured.append(_slim_instruction_fact(instruction))
-            if malformed:
-                failed_sources.append("disassemble:structured_facts")
-            else:
-                disasm = structured
+        instrs, disasm_error = _disassembly_response_checked(
+            disasm_r, ip, disasm_count, "state disassembly",
+        )
+        if disasm_error:
+            failure = _resolver_failure(f"disassemble:state:{ip}", disasm_error)
+            failed_sources.extend(["disassemble", f"{failure['source']}:{failure['code']}"])
         else:
-            failed_sources.append("disassemble")
+            assert instrs is not None
+            disasm = [_slim_instruction_fact(instruction) for instruction in instrs]
 
     # Call stack (slim)
     callstack = None
     if ip:
         cs_r = get_call_stack(bridge, stack_words=0)
-        cs_data = _raw_data(cs_r)
-        if isinstance(cs_data, dict) and isinstance(cs_data.get("callstack"), list):
+        cs_data, cs_error = _call_stack_response_checked(cs_r, 0, "state call stack")
+        if cs_error is None and cs_data is not None:
             frames = cs_data["callstack"]
             callstack = []
             for i, f in enumerate(frames if isinstance(frames, list) else []):
@@ -302,14 +301,16 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
                 if len(callstack) >= stack_frames:
                     break
         else:
-            failed_sources.append("get_call_stack")
+            assert cs_error is not None
+            failure = _resolver_failure("get_call_stack:state", cs_error)
+            failed_sources.extend(["get_call_stack", f"{failure['source']}:{failure['code']}"])
 
     # Threads summary
     threads_summary = None
     if include_threads:
         thr_r = get_threads(bridge)
-        thr_data = _raw_data(thr_r)
-        if isinstance(thr_data, dict) and isinstance(thr_data.get("threads"), list):
+        thr_data, threads_error = _threads_response_checked(thr_r, "state threads")
+        if threads_error is None and thr_data is not None:
             threads_raw = thr_data["threads"]
             current_thr = thr_data.get("current_thread")
             threads_summary = {
@@ -329,8 +330,8 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     bps_summary = None
     if include_breakpoints:
         bp_r = get_breakpoints(bridge)
-        bp_data = _raw_data(bp_r)
-        if isinstance(bp_data, list):
+        bp_data, breakpoints_error = _breakpoints_response_checked(bp_r, "state breakpoints")
+        if breakpoints_error is None and bp_data is not None:
             bps_summary = [{"addr": b.get("address"), "enabled": b.get("enabled"),
                             "type": b.get("type"), "condition": b.get("break_condition"),
                             "name": b.get("name")}
@@ -341,6 +342,10 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     # Module
     module, module_failures = _resolve_module_for_checked(bridge, ip)
     failed_sources.extend(module_failures)
+    if any(source.startswith("get_modules:") for source in module_failures):
+        failed_sources.append("get_modules")
+    if any(source.startswith("get_module_info:") for source in module_failures):
+        failed_sources.append("get_module_info")
     module_display = _build_module_display(module)
 
     # Label & comment
@@ -348,18 +353,18 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     comment_text = None
     if ip:
         label_r = get_label(bridge, ip)
-        label_d = _raw_data(label_r)
-        if isinstance(label_d, dict):
-            label_text = label_d.get("label")
-        elif not label_r.get("ok"):
-            failed_sources.append("get_label")
+        label_text, label_failure = _exact_label_checked(label_r, ip)
+        if label_failure:
+            failed_sources.extend(["get_label", f"{label_failure['source']}:{label_failure['code']}"])
 
         comment_r = get_comment(bridge, ip)
-        comment_d = _raw_data(comment_r)
-        if isinstance(comment_d, dict):
-            comment_text = comment_d.get("comment")
-        elif not comment_r.get("ok"):
-            failed_sources.append("get_comment")
+        comment_text, comment_failure = _exact_comment_checked(comment_r, ip)
+        if comment_failure:
+            failed_sources.extend(["get_comment", f"{comment_failure['source']}:{comment_failure['code']}"])
+
+    changed = _ensure_analysis_context(bridge, context_before, "state")
+    if changed:
+        return changed
 
     summary = f"Debugger {st} at {ip or '?'}"
     if module_display:

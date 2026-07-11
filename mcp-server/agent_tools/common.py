@@ -587,6 +587,15 @@ def _require_debug_state_payload(result: dict, operation: str) -> tuple[dict[str
             f"{operation}: bridge returned a missing or invalid debugger state",
             observed_state=state,
         )
+    current = data.get("current")
+    if current is not None:
+        if (not isinstance(current, dict)
+                or ("ip" in current and _canonical_hex_to_int(current.get("ip")) is None)
+                or any(field in current and not isinstance(current.get(field), str)
+                       for field in ("module", "module_path"))):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: current debugger location is malformed"
+            )
     return data, None
 
 
@@ -631,6 +640,317 @@ def _canonical_hex_to_int(value: Any) -> int | None:
     if parsed is None or not isinstance(value, str) or value != _hex(parsed):
         return None
     return parsed
+
+
+def _module_list_checked(result: dict[str, Any], operation: str) -> tuple[
+        list[dict[str, Any]] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    modules = data.get("modules") if isinstance(data, dict) else None
+    if not isinstance(modules, list):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no module list")
+    validated: list[dict[str, Any]] = []
+    seen_bases: set[int] = set()
+    for index, module in enumerate(modules):
+        if not isinstance(module, dict):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: module entry {index} is not an object"
+            )
+        base = _canonical_hex_to_int(module.get("base"))
+        size = _canonical_hex_to_int(module.get("size"))
+        name = module.get("name")
+        path = module.get("path")
+        if (base is None or size is None or size <= 0
+                or base > MAX_X64_ADDRESS - (size - 1)
+                or not isinstance(name, str) or not name
+                or (path is not None and (not isinstance(path, str) or not path))):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: module entry {index} is malformed"
+            )
+        if base in seen_bases:
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: module list contains duplicate bases",
+                module_base=_hex(base),
+            )
+        seen_bases.add(base)
+        validated.append(dict(module))
+    return validated, None
+
+
+def _module_info_data_checked(
+        result: dict[str, Any], operation: str, *, requested_addr: str | None = None,
+        selected: dict[str, Any] | None = None, require_base_equal: bool = False,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    if not isinstance(data, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no module object")
+    base = _canonical_hex_to_int(data.get("base"))
+    size = _canonical_hex_to_int(data.get("size"))
+    name = data.get("name")
+    path = data.get("path")
+    if (base is None or size is None or size <= 0
+            or base > MAX_X64_ADDRESS - (size - 1)
+            or not isinstance(name, str) or not name
+            or not isinstance(path, str) or not path):
+        return None, _error("INVALID_RESPONSE", f"{operation}: module metadata is malformed")
+
+    requested_value = _canonical_hex_to_int(requested_addr) if requested_addr is not None else None
+    if requested_addr is not None and (
+            requested_value is None or not (base <= requested_value < base + size)
+            or (require_base_equal and requested_value != base)):
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: module metadata is not bound to the requested address",
+            requested_addr=requested_addr, returned_base=data.get("base"), returned_size=data.get("size"),
+        )
+
+    if selected is not None:
+        selected_base = _canonical_hex_to_int(selected.get("base"))
+        selected_size = _canonical_hex_to_int(selected.get("size"))
+        selected_name = selected.get("name")
+        selected_path = selected.get("path")
+        if (selected_base is None or selected_size is None
+                or not isinstance(selected_name, str) or not selected_name
+                or base != selected_base or size != selected_size
+                or name.casefold() != selected_name.casefold()
+                or (selected_path is not None and path != selected_path)):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: module metadata contradicts the selected module identity",
+                selected={
+                    "base": selected.get("base"), "size": selected.get("size"),
+                    "name": selected.get("name"), "path": selected.get("path"),
+                },
+                returned={"base": data.get("base"), "size": data.get("size"),
+                          "name": name, "path": path},
+            )
+    return dict(data), None
+
+
+def _module_bound_collection_checked(
+        result: dict[str, Any], module: dict[str, Any], key: str, operation: str,
+        ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    values = data.get(key) if isinstance(data, dict) else None
+    base = _canonical_hex_to_int(module.get("base"))
+    size = _canonical_hex_to_int(module.get("size"))
+    module_name = module.get("name")
+    returned_base = _canonical_hex_to_int(data.get("module_base")) if isinstance(data, dict) else None
+    returned_name = data.get("module") if isinstance(data, dict) else None
+    count = data.get("count") if isinstance(data, dict) else None
+    if (base is None or size is None or not isinstance(module_name, str) or not module_name
+            or returned_base != base or data.get("module_base") != module.get("base")
+            or not isinstance(returned_name, str)
+            or returned_name.casefold() != module_name.casefold()
+            or isinstance(count, bool) or not isinstance(count, int) or count < 0
+            or not isinstance(values, list) or count != len(values)):
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: response envelope is malformed or unbound",
+            requested_module_base=module.get("base"),
+        )
+
+    validated: list[dict[str, Any]] = []
+    for index, item in enumerate(values):
+        if not isinstance(item, dict):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: {key} entry {index} is not an object"
+            )
+        if key == "imports":
+            iat_rva = _canonical_hex_to_int(item.get("iat_rva"))
+            iat_va = _canonical_hex_to_int(item.get("iat_va"))
+            ordinal = _canonical_hex_to_int(item.get("ordinal"))
+            malformed = (
+                iat_rva is None or iat_va is None or ordinal is None
+                or not (base <= iat_va < base + size) or iat_va - base != iat_rva
+                or not isinstance(item.get("name"), str)
+                or not isinstance(item.get("undecorated_name"), str)
+            )
+        elif key == "exports":
+            rva = _canonical_hex_to_int(item.get("rva"))
+            va = _canonical_hex_to_int(item.get("va"))
+            ordinal = _canonical_hex_to_int(item.get("ordinal"))
+            malformed = (
+                rva is None or va is None or ordinal is None
+                or not (base <= va < base + size) or va - base != rva
+                or not isinstance(item.get("forwarded"), bool)
+                or not isinstance(item.get("forward_name"), str)
+                or not isinstance(item.get("name"), str)
+                or not isinstance(item.get("undecorated_name"), str)
+            )
+        else:
+            return None, _error("INVALID_RESPONSE", f"{operation}: unknown module collection {key}")
+        if malformed:
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: {key} entry {index} is malformed or out of module scope"
+            )
+        validated.append(item)
+    return validated, None
+
+
+def _symbols_response_checked(
+        result: dict[str, Any], module: dict[str, Any], operation: str,
+        ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    symbols = data.get("symbols") if isinstance(data, dict) else None
+    base = _canonical_hex_to_int(module.get("base"))
+    size = _canonical_hex_to_int(module.get("size"))
+    returned_base = _canonical_hex_to_int(data.get("module_base")) if isinstance(data, dict) else None
+    if (base is None or size is None or size <= 0
+            or returned_base != base or data.get("module_base") != module.get("base")
+            or not isinstance(symbols, list)):
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: symbol response is malformed or unbound",
+            requested_module_base=module.get("base"),
+        )
+    validated: list[dict[str, Any]] = []
+    for index, symbol in enumerate(symbols):
+        address = _canonical_hex_to_int(symbol.get("address")) if isinstance(symbol, dict) else None
+        if (not isinstance(symbol, dict) or address is None
+                or not (base <= address < base + size)
+                or symbol.get("type") not in {"import", "export", "symbol"}
+                or not set(symbol).issubset({"address", "undecorated", "decorated", "type"})
+                or any(field in symbol and not isinstance(symbol.get(field), str)
+                       for field in ("undecorated", "decorated"))):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: symbol entry {index} is malformed or out of module scope"
+            )
+        validated.append(symbol)
+    return validated, None
+
+
+def _registers_response_checked(
+        result: dict[str, Any], operation: str, *, require_ip: bool = False,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    if not isinstance(data, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no register object")
+    scalar_fields = {
+        "rax", "rbx", "rcx", "rdx", "rsp", "rbp", "rsi", "rdi",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
+        "eax", "ebx", "ecx", "edx", "esp", "ebp", "esi", "edi", "eip", "eflags", "mxcsr",
+    }
+    malformed = [field for field in scalar_fields
+                 if field in data and _canonical_hex_to_int(data.get(field)) is None]
+    for group in ("segments", "debug_regs"):
+        nested = data.get(group)
+        if nested is not None and (not isinstance(nested, dict)
+                                   or any(_canonical_hex_to_int(value) is None
+                                          for value in nested.values())):
+            malformed.append(group)
+    xmm = data.get("xmm")
+    if xmm is not None and (not isinstance(xmm, dict) or any(
+            not isinstance(value, str) or re.fullmatch(r"0x[0-9A-F]{32}", value) is None
+            for value in xmm.values())):
+        malformed.append("xmm")
+    flags = data.get("flags")
+    if flags is not None and (not isinstance(flags, dict)
+                              or any(not isinstance(value, bool) for value in flags.values())):
+        malformed.append("flags")
+    ip = data.get("rip") or data.get("eip")
+    if "rip" in data and "eip" in data:
+        malformed.append("rip/eip")
+    if require_ip and _canonical_hex_to_int(ip) is None:
+        malformed.append("rip/eip")
+    if malformed:
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: register fields are missing or malformed",
+            fields=list(dict.fromkeys(malformed)),
+        )
+    return data, None
+
+
+def _memory_map_pages_checked(result: dict[str, Any], operation: str) -> tuple[
+        list[dict[str, Any]] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    pages = data.get("pages") if isinstance(data, dict) else None
+    if not isinstance(pages, list):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no page list")
+    for index, page in enumerate(pages):
+        if not isinstance(page, dict):
+            return None, _error("INVALID_RESPONSE", f"{operation}: page {index} is not an object")
+        base = _canonical_hex_to_int(page.get("base"))
+        size = _canonical_hex_to_int(page.get("size"))
+        if (base is None or size is None or size <= 0
+                or base > MAX_X64_ADDRESS - (size - 1)
+                or _canonical_hex_to_int(page.get("state")) is None
+                or _canonical_hex_to_int(page.get("protect")) is None
+                or _canonical_hex_to_int(page.get("type")) is None
+                or not isinstance(page.get("info"), str)):
+            return None, _error("INVALID_RESPONSE", f"{operation}: page {index} is malformed")
+    return pages, None
+
+
+def _threads_response_checked(result: dict[str, Any], operation: str) -> tuple[
+        dict[str, Any] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    threads = data.get("threads") if isinstance(data, dict) else None
+    if (not isinstance(threads, list)
+            or _canonical_hex_to_int(data.get("current_thread")) is None):
+        return None, _error("INVALID_RESPONSE", f"{operation}: thread response is malformed")
+    address_fields = (
+        "number", "thread_id", "handle", "start_addr", "local_base", "cip",
+        "suspend_count", "priority", "wait_reason",
+    )
+    for index, thread in enumerate(threads):
+        if (not isinstance(thread, dict) or not isinstance(thread.get("name"), str)
+                or any(_canonical_hex_to_int(thread.get(field)) is None
+                       for field in address_fields)):
+            return None, _error("INVALID_RESPONSE", f"{operation}: thread entry {index} is malformed")
+    return data, None
+
+
+def _breakpoints_response_checked(result: dict[str, Any], operation: str) -> tuple[
+        list[dict[str, Any]] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    items = _raw_data(result)
+    if not isinstance(items, list):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no breakpoint list")
+    address_fields = ("address", "slot", "type_ex", "hw_size", "hit_count")
+    bool_fields = ("enabled", "active", "singleshoot", "fast_resume", "silent")
+    text_fields = (
+        "name", "module", "break_condition", "log_text", "log_condition",
+        "command_text", "command_condition",
+    )
+    for index, item in enumerate(items):
+        if (not isinstance(item, dict)
+                or any(_canonical_hex_to_int(item.get(field)) is None for field in address_fields)
+                or any(not isinstance(item.get(field), bool) for field in bool_fields)
+                or any(not isinstance(item.get(field), str) for field in text_fields)
+                or item.get("type") not in {
+                    "normal", "hardware", "memory", "dll", "exception", "unknown",
+                }):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: breakpoint entry {index} is malformed"
+            )
+    return items, None
 
 
 def _addresses_equal(left: Any, right: Any) -> bool:
@@ -742,12 +1062,10 @@ def _readable_ranges_checked(
         requested: list[tuple[int, int, str]] | None = None,
         ) -> tuple[list[tuple[int, int, str]], dict[str, Any], dict[str, Any] | None]:
     mm = get_memory_map(bridge)
-    if not mm.get("ok"):
-        return [], {}, _remap_bridge_error(mm, "enumerate readable memory ranges")
-    pages_data = _raw_data(mm)
-    if not isinstance(pages_data, dict) or not isinstance(pages_data.get("pages"), list):
-        return [], {}, _error("INVALID_RESPONSE", "enumerate readable memory ranges: missing page list")
-    pages = pages_data["pages"]
+    pages, pages_error = _memory_map_pages_checked(mm, "enumerate readable memory ranges")
+    if pages_error:
+        return [], {}, pages_error
+    assert pages is not None
     if len(pages) > MAX_SCAN_MAP_ENTRIES:
         return [], {}, _error(
             "RESOURCE_LIMIT",
@@ -758,18 +1076,9 @@ def _readable_ranges_checked(
     for index, page in enumerate(pages):
         if not isinstance(page, dict):
             return [], {}, _error("INVALID_RESPONSE", "memory map contains a non-object page", page_index=index)
-        base = _addr_to_int(page.get("base"))
-        size = _addr_to_int(page.get("size"))
-        state = _addr_to_int(page.get("state"))
-        protect = _addr_to_int(page.get("protect"))
-        if base is None or size is None or size <= 0 or state is None or protect is None:
-            return [], {}, _error(
-                "INVALID_RESPONSE",
-                "memory map contains malformed page metadata",
-                page_index=index,
-            )
-        if base > MAX_X64_ADDRESS - (size - 1):
-            return [], {}, _error("INVALID_RESPONSE", "memory map page exceeds the x64 address range", page_index=index)
+        base = _canonical_hex_to_int(page.get("base"))
+        size = _canonical_hex_to_int(page.get("size"))
+        assert base is not None and size is not None
         if not _is_readable_page(page):
             continue
         ranges.append((base, size, str(page.get("info") or "")))
@@ -2201,13 +2510,14 @@ def _wait_while_running(bridge: BridgeCall, timeout_ms: int = 30000, poll_ms: in
 
 def _regs_data(bridge: BridgeCall) -> dict[str, Any]:
     regs_r = get_registers(bridge)
-    regs_d = _raw_data(regs_r)
-    return regs_d if isinstance(regs_d, dict) else {}
+    regs_d, regs_error = _registers_response_checked(regs_r, "read registers")
+    return regs_d if regs_error is None and regs_d is not None else {}
 
 
 def _ip_from_regs(regs: dict[str, Any]) -> str | None:
     ip = regs.get("rip") or regs.get("eip")
-    return str(ip) if ip else None
+    parsed = _canonical_hex_to_int(ip)
+    return _hex(parsed) if parsed is not None else None
 
 
 def _wait_after_debug_command(bridge: BridgeCall, old_ip: str | None = None,
@@ -2266,14 +2576,17 @@ def _wait_after_debug_command(bridge: BridgeCall, old_ip: str | None = None,
 
         if last_state == "paused":
             regs_result = get_registers(bridge)
-            regs_data = _raw_data(regs_result)
-            if not regs_result.get("ok") or not isinstance(regs_data, dict):
+            regs_data, regs_error = _registers_response_checked(
+                regs_result, "read post-command registers", require_ip=True,
+            )
+            if regs_error:
                 return {
                     "state": last_state, "regs": {}, "ip": None, "saw_running": saw_running,
                     "polls": polls, "timed_out": False, "did_not_advance": False,
                     "failed_sources": ["get_registers:post_step"],
-                    "source_errors": [regs_result.get("error")],
+                    "source_errors": [regs_error.get("error")],
                 }
+            assert regs_data is not None
             last_regs = regs_data
             last_ip = _ip_from_regs(last_regs)
             if last_ip is None:
@@ -2367,86 +2680,45 @@ def _resolve_module_for_evidence_checked(bridge: BridgeCall, addr: str) -> tuple
         dict[str, Any] | None, list[dict[str, str]]]:
     source = f"get_modules:{addr}"
     modules_result = get_modules(bridge)
-    if not modules_result.get("ok"):
-        return None, [_resolver_failure(source, modules_result)]
-    modules_data = _raw_data(modules_result)
-    modules = modules_data.get("modules") if isinstance(modules_data, dict) else None
-    address = _addr_to_int(addr)
-    if not isinstance(modules, list) or address is None:
+    modules, modules_error = _module_list_checked(modules_result, source)
+    if modules_error:
+        return None, [_resolver_failure(source, modules_error)]
+    address = _canonical_hex_to_int(addr)
+    if modules is None or address is None:
         return None, [{
             "source": source,
             "code": "INVALID_RESPONSE",
             "message": "module resolver returned no valid module list",
         }]
-    for index, module in enumerate(modules):
-        if not isinstance(module, dict):
-            return None, [{
-                "source": source,
-                "code": "INVALID_RESPONSE",
-                "message": f"module resolver entry {index} is not an object",
-            }]
-        base = _addr_to_int(module.get("base"))
-        size = _addr_to_int(module.get("size"))
-        if base is None or size is None or size <= 0 or base > MAX_X64_ADDRESS - (size - 1):
-            return None, [{
-                "source": source,
-                "code": "INVALID_RESPONSE",
-                "message": f"module resolver entry {index} has invalid base/size",
-            }]
-        if not (base <= address < base + size):
-            continue
-        selected = dict(module)
+    candidates = [module for module in modules
+                  if (_canonical_hex_to_int(module.get("base")) or 0) <= address
+                  < (_canonical_hex_to_int(module.get("base")) or 0)
+                  + (_canonical_hex_to_int(module.get("size")) or 0)]
+    if len(candidates) > 1:
+        return None, [_invalid_resolver_failure(
+            source, "module resolver returned overlapping identities for the address",
+        )]
+    if candidates:
+        selected = dict(candidates[0])
+        base = _canonical_hex_to_int(selected.get("base"))
+        assert base is not None
         selected["rva"] = _hex(address - base)
         info_source = f"get_module_info:{_hex(base)}"
-        info_result = get_module_info(bridge, addr=_hex(base))
-        if not info_result.get("ok"):
-            return selected, [_resolver_failure(info_source, info_result)]
-        info_data = _raw_data(info_result)
-        if (not isinstance(info_data, dict) or _addr_to_int(info_data.get("base")) != base
-                or (_addr_to_int(info_data.get("size")) or 0) <= 0
-                or not isinstance(info_data.get("name"), str) or not info_data.get("name")):
-            return selected, [{
-                "source": info_source,
-                "code": "INVALID_RESPONSE",
-                "message": "module metadata resolver returned malformed data",
-            }]
-        selected.update(info_data)
-        selected["rva"] = _hex(address - base)
+        info_data, info_error = _module_info_data_checked(
+            get_module_info(bridge, addr=_hex(base)), info_source,
+            requested_addr=_hex(base), selected=selected, require_base_equal=True,
+        )
+        if info_error:
+            return selected, [_resolver_failure(info_source, info_error)]
+        assert info_data is not None
+        selected["path"] = info_data["path"]
         return selected, []
     return None, []
 
 
 def _resolve_module_for_checked(bridge: BridgeCall, addr: str) -> tuple[dict | None, list[str]]:
-    modules_result = get_modules(bridge)
-    modules_list = _raw_data(modules_result)
-    addr_int = _addr_to_int(addr)
-    if not modules_result.get("ok"):
-        return None, ["get_modules"]
-    if not isinstance(modules_list, dict) or addr_int is None:
-        return None, ["get_modules:invalid_response"]
-    mods = modules_list.get("modules")
-    if not isinstance(mods, list):
-        return None, ["get_modules:invalid_response"]
-    for mod in mods:
-        if not isinstance(mod, dict):
-            continue
-        base = _addr_to_int(mod.get("base"))
-        size = _addr_to_int(mod.get("size"))
-        if base is not None and size is not None and base <= addr_int < base + size:
-            selected = dict(mod)
-            selected["rva"] = _hex(addr_int - base)
-            info = get_module_info(bridge, addr=selected.get("base"))
-            info_data = _raw_data(info)
-            if isinstance(info_data, dict):
-                if info_data.get("name"):
-                    selected["name"] = info_data["name"]
-                if info_data.get("path"):
-                    selected["path"] = info_data["path"]
-                return selected, []
-            if not info.get("ok"):
-                return selected, ["get_module_info"]
-            return selected, ["get_module_info:invalid_response"]
-    return None, []
+    module, failures = _resolve_module_for_evidence_checked(bridge, addr)
+    return module, [f"{failure['source']}:{failure['code']}" for failure in failures]
 
 
 def _resolve_page_for(bridge: BridgeCall, addr: str) -> dict | None:
@@ -2458,12 +2730,11 @@ def _resolve_page_for_evidence_checked(bridge: BridgeCall, addr: str) -> tuple[
         dict[str, Any] | None, list[dict[str, str]]]:
     source = f"get_memory_map:{addr}"
     memory_map = get_memory_map(bridge)
-    if not memory_map.get("ok"):
-        return None, [_resolver_failure(source, memory_map)]
-    pages_data = _raw_data(memory_map)
-    pages = pages_data.get("pages") if isinstance(pages_data, dict) else None
-    address = _addr_to_int(addr)
-    if not isinstance(pages, list) or address is None:
+    pages, pages_error = _memory_map_pages_checked(memory_map, source)
+    if pages_error:
+        return None, [_resolver_failure(source, pages_error)]
+    address = _canonical_hex_to_int(addr)
+    if pages is None or address is None:
         return None, [{
             "source": source,
             "code": "INVALID_RESPONSE",
@@ -2476,17 +2747,11 @@ def _resolve_page_for_evidence_checked(bridge: BridgeCall, addr: str) -> tuple[
                 "code": "INVALID_RESPONSE",
                 "message": f"page resolver entry {index} is not an object",
             }]
-        base = _addr_to_int(page.get("base"))
-        size = _addr_to_int(page.get("size"))
-        protect = _addr_to_int(page.get("protect"))
-        state = _addr_to_int(page.get("state"))
-        if (base is None or size is None or size <= 0 or protect is None or state is None
-                or base > MAX_X64_ADDRESS - (size - 1)):
-            return None, [{
-                "source": source,
-                "code": "INVALID_RESPONSE",
-                "message": f"page resolver entry {index} has invalid metadata",
-            }]
+        base = _canonical_hex_to_int(page.get("base"))
+        size = _canonical_hex_to_int(page.get("size"))
+        protect = _canonical_hex_to_int(page.get("protect"))
+        state = _canonical_hex_to_int(page.get("state"))
+        assert base is not None and size is not None and protect is not None and state is not None
         if base <= address < base + size:
             return {
                 "base": _hex(base),
@@ -2501,20 +2766,16 @@ def _resolve_page_for_evidence_checked(bridge: BridgeCall, addr: str) -> tuple[
 
 def _resolve_page_for_checked(bridge: BridgeCall, addr: str) -> tuple[dict | None, list[str]]:
     mm = get_memory_map(bridge)
-    pages_data = _raw_data(mm)
-    addr_int = _addr_to_int(addr)
-    if not mm.get("ok"):
-        return None, ["get_memory_map"]
-    if not isinstance(pages_data, dict) or addr_int is None:
-        return None, ["get_memory_map:invalid_response"]
-    pages = pages_data.get("pages")
-    if not isinstance(pages, list):
+    pages, pages_error = _memory_map_pages_checked(mm, f"resolve memory page for {addr}")
+    addr_int = _canonical_hex_to_int(addr)
+    if pages_error:
+        code = pages_error.get("error", {}).get("code") if isinstance(pages_error.get("error"), dict) else None
+        return None, [f"get_memory_map:{code or 'invalid_response'}"]
+    if pages is None or addr_int is None:
         return None, ["get_memory_map:invalid_response"]
     for page in pages:
-        if not isinstance(page, dict):
-            continue
-        base = _addr_to_int(page.get("base"))
-        size = _addr_to_int(page.get("size"))
+        base = _canonical_hex_to_int(page.get("base"))
+        size = _canonical_hex_to_int(page.get("size"))
         if base is not None and size is not None and base <= addr_int < base + size:
             return ({"base": str(page.get("base")), "size": str(page.get("size")),
                      "protect": str(page.get("protect")), "type": str(page.get("type")),
@@ -2561,35 +2822,21 @@ def _protect_text(protect_value: Any) -> str:
     return "|".join([name, *suffix]) if suffix else name
 
 
-def _validated_module_info(result: dict[str, Any], operation: str) -> tuple[
-        dict[str, Any] | None, dict[str, Any] | None]:
-    if not result.get("ok"):
-        return None, _remap_bridge_error(result, operation)
-    data = _raw_data(result)
-    if not isinstance(data, dict):
-        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no module object")
-    base = _addr_to_int(data.get("base"))
-    size = _addr_to_int(data.get("size"))
-    if base is None or size is None or size <= 0 or base > MAX_X64_ADDRESS - (size - 1):
-        return None, _error("INVALID_RESPONSE", f"{operation}: module base/size is malformed")
-    if not isinstance(data.get("name"), str) or not data.get("name"):
-        return None, _error("INVALID_RESPONSE", f"{operation}: module name is missing")
-    return {**data, "base": _hex(base), "size": _hex(size)}, None
-
-
 def _resolve_module_arg_checked(bridge: BridgeCall, module_arg: str = "",
                                 require_base_match: bool = False) -> tuple[
                                     dict[str, Any] | None, str | None, dict[str, Any] | None]:
     if not module_arg:
         registers = get_registers(bridge)
-        if not registers.get("ok"):
-            return None, None, _remap_bridge_error(registers, "resolve current module registers")
-        register_data = _raw_data(registers)
-        ip = register_data.get("rip") or register_data.get("eip") if isinstance(register_data, dict) else None
-        if _addr_to_int(ip) is None:
-            return None, None, _error("INVALID_RESPONSE", "resolve current module: instruction pointer is missing")
-        info, error = _validated_module_info(
-            get_module_info(bridge, addr=str(ip)), "resolve current module metadata"
+        register_data, register_error = _registers_response_checked(
+            registers, "resolve current module registers", require_ip=True,
+        )
+        if register_error:
+            return None, None, register_error
+        assert register_data is not None
+        ip = str(register_data.get("rip") or register_data.get("eip"))
+        info, error = _module_info_data_checked(
+            get_module_info(bridge, addr=ip), "resolve current module metadata",
+            requested_addr=ip,
         )
         return info, "current_ip", error
 
@@ -2599,8 +2846,9 @@ def _resolve_module_arg_checked(bridge: BridgeCall, module_arg: str = "",
             requested_base = _parse_address(value, "module")
         except AgentToolError as exc:
             return None, None, _error(exc.code, exc.message, **exc.details)
-        info, error = _validated_module_info(
-            get_module_info(bridge, addr=requested_base), "resolve module base metadata"
+        info, error = _module_info_data_checked(
+            get_module_info(bridge, addr=requested_base), "resolve module base metadata",
+            requested_addr=requested_base, require_base_equal=require_base_match,
         )
         if error:
             return None, None, error
@@ -2615,12 +2863,10 @@ def _resolve_module_arg_checked(bridge: BridgeCall, module_arg: str = "",
         return info, "module_base", None
 
     modules_result = get_modules(bridge)
-    if not modules_result.get("ok"):
-        return None, None, _remap_bridge_error(modules_result, "resolve module name")
-    modules_data = _raw_data(modules_result)
-    modules = modules_data.get("modules") if isinstance(modules_data, dict) else None
-    if not isinstance(modules, list):
-        return None, None, _error("INVALID_RESPONSE", "resolve module name: bridge returned no module list")
+    modules, modules_error = _module_list_checked(modules_result, "resolve module name")
+    if modules_error:
+        return None, None, modules_error
+    assert modules is not None
     needle = value.casefold()
     matches = [
         module for module in modules
@@ -2635,29 +2881,31 @@ def _resolve_module_arg_checked(bridge: BridgeCall, module_arg: str = "",
             f"Module name is ambiguous: {value}",
             matches=[str(module.get("base")) for module in matches],
         )
-    base = matches[0].get("base")
-    if _addr_to_int(base) is None:
-        return None, None, _error("INVALID_RESPONSE", "resolve module name: matched module has invalid base")
-    info, error = _validated_module_info(
-        get_module_info(bridge, addr=str(base)), "resolve module name metadata"
+    selected = dict(matches[0])
+    base = str(selected["base"])
+    info, error = _module_info_data_checked(
+        get_module_info(bridge, addr=base), "resolve module name metadata",
+        requested_addr=base, selected=selected, require_base_equal=True,
     )
-    return info, "module_name", error
+    if error:
+        return None, None, error
+    assert info is not None
+    selected["path"] = info["path"]
+    return selected, "module_name", None
 
 
 def _module_pages_checked(bridge: BridgeCall, module: dict[str, Any], limit: int) -> tuple[
         list[dict[str, Any]], int, int, dict[str, Any] | None]:
-    base = _addr_to_int(module.get("base"))
-    size = _addr_to_int(module.get("size"))
+    base = _canonical_hex_to_int(module.get("base"))
+    size = _canonical_hex_to_int(module.get("size"))
     if base is None or size is None:
         return [], 0, 0, _error("INVALID_RESPONSE", "module page scan requires valid module base and size")
 
     mm_r = get_memory_map(bridge)
-    if not mm_r.get("ok"):
-        return [], 0, 0, _remap_bridge_error(mm_r, "enumerate module memory pages")
-    mm_d = _raw_data(mm_r)
-    raw_pages = mm_d.get("pages") if isinstance(mm_d, dict) else None
-    if not isinstance(raw_pages, list):
-        return [], 0, 0, _error("INVALID_RESPONSE", "enumerate module memory pages: missing page list")
+    raw_pages, pages_error = _memory_map_pages_checked(mm_r, "enumerate module memory pages")
+    if pages_error:
+        return [], 0, 0, pages_error
+    assert raw_pages is not None
 
     pages: list[dict[str, Any]] = []
     exec_count = 0
@@ -2665,12 +2913,9 @@ def _module_pages_checked(bridge: BridgeCall, module: dict[str, Any], limit: int
     for index, page in enumerate(raw_pages):
         if not isinstance(page, dict):
             return [], 0, 0, _error("INVALID_RESPONSE", "module memory map contains non-object page", page_index=index)
-        page_base = _addr_to_int(page.get("base"))
-        page_size = _addr_to_int(page.get("size"))
-        if (page_base is None or page_size is None or page_size <= 0
-                or _addr_to_int(page.get("state")) is None
-                or _addr_to_int(page.get("protect")) is None):
-            return [], 0, 0, _error("INVALID_RESPONSE", "module memory map contains malformed page", page_index=index)
+        page_base = _canonical_hex_to_int(page.get("base"))
+        page_size = _canonical_hex_to_int(page.get("size"))
+        assert page_base is not None and page_size is not None
         if page_base + page_size <= base or page_base >= base + size:
             continue
         entry = {
@@ -3079,6 +3324,227 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
     return None
 
 
+def _function_info_response_checked(
+        result: dict[str, Any], requested_addr: str, operation: str,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    data = result.get("data")
+    if not isinstance(data, dict):
+        if result.get("ok") is not True:
+            return None, _remap_bridge_error(result, operation)
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no function object")
+    inner_ok = data.get("ok")
+    if not isinstance(inner_ok, bool):
+        return None, _error("INVALID_RESPONSE", f"{operation}: function availability is malformed")
+    if inner_ok is False:
+        if any(field in data for field in ("start", "end", "size")):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: unavailable function contains boundary fields"
+            )
+        if result.get("ok") is True:
+            return None, None
+        error = result.get("error") if isinstance(result.get("error"), dict) else {}
+        if str(error.get("code") or "") == "COMMAND_FAILED":
+            return None, None
+        return None, _remap_bridge_error(result, operation)
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+
+    requested = _canonical_hex_to_int(requested_addr)
+    start = _canonical_hex_to_int(data.get("start"))
+    end = _canonical_hex_to_int(data.get("end"))
+    size = _canonical_hex_to_int(data.get("size"))
+    if (requested is None or start is None or end is None or size is None
+            or start >= end or size != end - start or not (start <= requested < end)):
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: function bounds are malformed or unbound",
+            requested_addr=requested_addr, start=data.get("start"), end=data.get("end"),
+            size=data.get("size"),
+        )
+    return dict(data), None
+
+
+def _disassembly_response_checked(
+        result: dict[str, Any], requested_start: str, requested_count: int, operation: str,
+        *, requested_end: str | None = None, require_nonempty: bool = True,
+        ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    instructions = data.get("instructions") if isinstance(data, dict) else None
+    start = _canonical_hex_to_int(requested_start)
+    returned_start = _canonical_hex_to_int(data.get("address")) if isinstance(data, dict) else None
+    returned_count = _canonical_hex_to_int(data.get("count")) if isinstance(data, dict) else None
+    if (start is None or requested_count < 1 or requested_count > 256
+            or returned_start != start or data.get("address") != requested_start
+            or returned_count != requested_count or data.get("count") != _hex(requested_count)
+            or not isinstance(instructions, list) or len(instructions) > requested_count
+            or (require_nonempty and not instructions)):
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: disassembly envelope is malformed or unbound",
+            requested_start=requested_start, requested_count=_hex(requested_count),
+            returned_start=data.get("address") if isinstance(data, dict) else None,
+            returned_count=data.get("count") if isinstance(data, dict) else None,
+        )
+    effective_end = None
+    if requested_end is not None:
+        parsed_end = _canonical_hex_to_int(requested_end)
+        if parsed_end is None:
+            return None, _error("INVALID_RESPONSE", f"{operation}: requested end is not canonical")
+        if parsed_end > start:
+            effective_end = parsed_end
+
+    previous_address = None
+    previous_size = None
+    for index, instruction in enumerate(instructions):
+        fact_error = _instruction_fact_error(instruction, f"{operation} instruction {index}")
+        if fact_error:
+            return None, fact_error
+        assert isinstance(instruction, dict)
+        address = _canonical_hex_to_int(instruction.get("address"))
+        size = _canonical_hex_to_int(instruction.get("size"))
+        assert address is not None and size is not None
+        expected = start if index == 0 else previous_address + previous_size
+        if (address != expected or (effective_end is not None and address >= effective_end)
+                or (size > 0 and address > MAX_X64_ADDRESS - size)):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: instruction sequence is unbound or noncontiguous",
+                instruction_index=index, expected_address=_hex(expected),
+                returned_address=instruction.get("address"),
+            )
+        if index + 1 < len(instructions) and size <= 0:
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: zero-sized instruction is not terminal",
+                instruction_index=index,
+            )
+        previous_address = address
+        previous_size = size
+    return instructions, None
+
+
+def _xrefs_response_checked(
+        result: dict[str, Any], requested_addr: str, operation: str,
+        ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    xrefs = data.get("xrefs") if isinstance(data, dict) else None
+    requested = _canonical_hex_to_int(requested_addr)
+    returned = _canonical_hex_to_int(data.get("addr")) if isinstance(data, dict) else None
+    count = _canonical_hex_to_int(data.get("count")) if isinstance(data, dict) else None
+    if (requested is None or returned != requested or data.get("addr") != requested_addr
+            or not isinstance(xrefs, list) or count != len(xrefs)):
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: xref response is malformed or unbound",
+            requested_addr=requested_addr,
+        )
+    for index, xref in enumerate(xrefs):
+        if (not isinstance(xref, dict) or _canonical_hex_to_int(xref.get("addr")) is None
+                or xref.get("type") not in {"unknown", "data", "jump", "call"}):
+            return None, _error("INVALID_RESPONSE", f"{operation}: xref entry {index} is malformed")
+    return xrefs, None
+
+
+def _record_empty_xref_uncertainty(
+        requested_addr: str, failed_sources: list[str], warnings: list[str],
+        ) -> None:
+    failed_sources.append(f"get_xrefs:{requested_addr}:EMPTY_UNVERIFIED")
+    warnings.append(
+        "x64dbg returned an empty xref set, but the SDK cannot distinguish no records "
+        "from an xref query failure; do not conclude that the address has no references."
+    )
+
+
+def _stack_address_details_error(details: Any, expected: str, operation: str) -> dict[str, Any] | None:
+    if (not isinstance(details, dict) or details.get("address") != expected
+            or _canonical_hex_to_int(details.get("address")) is None
+            or not isinstance(details.get("display"), str)
+            or any(field in details and not isinstance(details.get(field), str)
+                   for field in ("module", "label", "comment"))):
+        return _error("INVALID_RESPONSE", f"{operation}: stack address details are malformed or unbound")
+    if "module_base" in details or "rva" in details:
+        base = _canonical_hex_to_int(details.get("module_base"))
+        rva = _canonical_hex_to_int(details.get("rva"))
+        address = _canonical_hex_to_int(expected)
+        if base is None or rva is None or address is None or base + rva != address:
+            return _error("INVALID_RESPONSE", f"{operation}: stack module details are inconsistent")
+    return None
+
+
+def _call_stack_response_checked(
+        result: dict[str, Any], requested_stack_words: int, operation: str,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    frames = data.get("callstack") if isinstance(data, dict) else None
+    total = data.get("total") if isinstance(data, dict) else None
+    stack_words = _canonical_hex_to_int(data.get("stack_words")) if isinstance(data, dict) else None
+    expected_words = min(max(requested_stack_words, 0), 16)
+    if (not isinstance(frames, list) or isinstance(total, bool) or not isinstance(total, int)
+            or total < 0 or total != len(frames) or stack_words != expected_words
+            or data.get("stack_words") != _hex(expected_words)):
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: call-stack envelope is malformed or unbound"
+        )
+    for index, frame in enumerate(frames):
+        if not isinstance(frame, dict):
+            return None, _error("INVALID_RESPONSE", f"{operation}: frame {index} is not an object")
+        addr = _canonical_hex_to_int(frame.get("addr"))
+        from_addr = _canonical_hex_to_int(frame.get("from"))
+        to_addr = _canonical_hex_to_int(frame.get("to"))
+        words = frame.get("stack_words")
+        if (addr is None or from_addr is None or to_addr is None
+                or frame.get("stack_addr") != frame.get("addr")
+                or frame.get("return_to") != frame.get("to")
+                or isinstance(frame.get("index"), bool) or frame.get("index") != index
+                or frame.get("current") is not (index == 0)
+                or not isinstance(words, list) or len(words) != expected_words
+                or ("comment" in frame and not isinstance(frame.get("comment"), str))):
+            return None, _error("INVALID_RESPONSE", f"{operation}: frame {index} is malformed")
+        if (detail_error := _stack_address_details_error(
+                frame.get("from_details"), str(frame.get("from")), f"{operation} frame {index} from")):
+            return None, detail_error
+        if (detail_error := _stack_address_details_error(
+                frame.get("to_details"), str(frame.get("to")), f"{operation} frame {index} to")):
+            return None, detail_error
+        if "next_stack_addr" in frame or "frame_size" in frame:
+            next_addr = _canonical_hex_to_int(frame.get("next_stack_addr"))
+            frame_size = _canonical_hex_to_int(frame.get("frame_size"))
+            if (next_addr is None or frame_size is None or next_addr <= addr
+                    or next_addr - addr != frame_size):
+                return None, _error(
+                    "INVALID_RESPONSE", f"{operation}: frame {index} size metadata is inconsistent"
+                )
+        for word_index, word in enumerate(words):
+            expected_addr = addr + word_index * 8
+            if (not isinstance(word, dict) or expected_addr > MAX_X64_ADDRESS
+                    or word.get("addr") != _hex(expected_addr)
+                    or _canonical_hex_to_int(word.get("value")) is None
+                    or not isinstance(word.get("ok"), bool)):
+                return None, _error(
+                    "INVALID_RESPONSE", f"{operation}: frame {index} stack word {word_index} is malformed"
+                )
+            if word["ok"] is True:
+                if (detail_error := _stack_address_details_error(
+                        word.get("details"), str(word.get("value")),
+                        f"{operation} frame {index} stack word {word_index}")):
+                    return None, detail_error
+            elif "details" in word:
+                return None, _error(
+                    "INVALID_RESPONSE",
+                    f"{operation}: failed frame {index} stack word {word_index} contains details",
+                )
+    return data, None
+
+
 def _instruction_is_return(instruction: dict[str, Any]) -> bool:
     return instruction.get("decoded") is True \
         and str(instruction.get("mnemonic") or "").casefold() in {"ret", "retn", "retf"}
@@ -3210,17 +3676,28 @@ def _invalid_resolver_failure(source: str, message: str) -> dict[str, str]:
 
 def _exact_label_checked(result: dict[str, Any], target: str) -> tuple[
         str | None, dict[str, str] | None]:
-    source = f"get_label:{target}"
+    return _exact_metadata_text_checked(result, target, "label", "get_label")
+
+
+def _exact_comment_checked(result: dict[str, Any], target: str) -> tuple[
+        str | None, dict[str, str] | None]:
+    return _exact_metadata_text_checked(result, target, "comment", "get_comment")
+
+
+def _exact_metadata_text_checked(
+        result: dict[str, Any], target: str, field: str, command: str,
+        ) -> tuple[str | None, dict[str, str] | None]:
+    source = f"{command}:{target}"
     data = result.get("data") if isinstance(result, dict) else None
     if isinstance(data, dict):
         address = _canonical_hex_to_int(data.get("addr"))
-        label = data.get("label")
+        value = data.get(field)
         inner_ok = data.get("ok")
         if (address != _canonical_hex_to_int(target) or data.get("addr") != target
-                or not isinstance(label, str) or not isinstance(inner_ok, bool)
-                or inner_ok != bool(label)):
+                or not isinstance(value, str) or not isinstance(inner_ok, bool)
+                or inner_ok != bool(value)):
             return None, _invalid_resolver_failure(
-                source, "label resolver returned malformed or unbound data",
+                source, f"{field} resolver returned malformed or unbound data",
             )
         if inner_ok is False:
             if result.get("ok") is True:
@@ -3232,10 +3709,10 @@ def _exact_label_checked(result: dict[str, Any], target: str) -> tuple[
             return None, _resolver_failure(source, result)
         if result.get("ok") is not True:
             return None, _resolver_failure(source, result)
-        return label, None
+        return value, None
     if result.get("ok") is not True:
         return None, _resolver_failure(source, result)
-    return None, _invalid_resolver_failure(source, "label resolver returned no data object")
+    return None, _invalid_resolver_failure(source, f"{field} resolver returned no data object")
 
 
 def _exact_module_checked(result: dict[str, Any], target: str) -> tuple[
@@ -3246,47 +3723,26 @@ def _exact_module_checked(result: dict[str, Any], target: str) -> tuple[
         if str(error.get("code")) == "NOT_FOUND":
             return None, None
         return None, _resolver_failure(source, result)
-    data = _raw_data(result)
-    target_value = _canonical_hex_to_int(target)
-    base = _canonical_hex_to_int(data.get("base")) if isinstance(data, dict) else None
-    size = _canonical_hex_to_int(data.get("size")) if isinstance(data, dict) else None
-    if (target_value is None or base is None or base == 0 or size is None or size <= 0
-            or base > MAX_X64_ADDRESS - (size - 1)
-            or not (base <= target_value < base + size)
-            or not isinstance(data.get("name"), str) or not data.get("name")
-            or not isinstance(data.get("path"), str) or not data.get("path")):
+    data, data_error = _module_info_data_checked(result, source, requested_addr=target)
+    if data_error:
         return None, _invalid_resolver_failure(
             source, "module resolver returned malformed or unbound metadata",
         )
     return data, None
 
 
-def _exact_symbols_checked(result: dict[str, Any], module_base: str) -> tuple[
+def _exact_symbols_checked(result: dict[str, Any], module: dict[str, Any]) -> tuple[
         list[dict[str, Any]] | None, dict[str, str] | None]:
+    module_base = str(module.get("base"))
     source = f"get_symbols:{module_base}"
-    if result.get("ok") is not True:
-        return None, _resolver_failure(source, result)
-    data = _raw_data(result)
-    returned_base = _canonical_hex_to_int(data.get("module_base")) \
-        if isinstance(data, dict) else None
-    symbols = data.get("symbols") if isinstance(data, dict) else None
-    if (returned_base != _canonical_hex_to_int(module_base)
-            or data.get("module_base") != module_base or not isinstance(symbols, list)):
+    symbols, symbols_error = _symbols_response_checked(result, module, source)
+    if symbols_error:
+        if result.get("ok") is not True:
+            return None, _resolver_failure(source, result)
         return None, _invalid_resolver_failure(
             source, "symbol resolver returned malformed or unbound metadata",
         )
-    validated: list[dict[str, Any]] = []
-    for index, symbol in enumerate(symbols):
-        if (not isinstance(symbol, dict)
-                or _canonical_hex_to_int(symbol.get("address")) is None
-                or symbol.get("type") not in {"import", "export", "symbol"}
-                or any(field in symbol and not isinstance(symbol.get(field), str)
-                       for field in ("name", "undecorated_name", "undecorated", "decorated"))):
-            return None, _invalid_resolver_failure(
-                source, f"symbol resolver entry {index} is malformed",
-            )
-        validated.append(symbol)
-    return validated, None
+    return symbols, None
 
 
 def _resolve_exact_target_name(bridge: BridgeCall, target: str,
@@ -3326,7 +3782,7 @@ def _resolve_exact_target_name(bridge: BridgeCall, target: str,
     symbol_cache = cache.setdefault("symbols", {})
     if module_base not in symbol_cache:
         symbols_result = get_symbols(bridge, module_base)
-        symbols, symbol_failure = _exact_symbols_checked(symbols_result, module_base)
+        symbols, symbol_failure = _exact_symbols_checked(symbols_result, module_data)
         symbol_cache[module_base] = {
             "symbols": symbols,
             "failures": [symbol_failure] if symbol_failure else [],
@@ -3423,29 +3879,25 @@ def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[
             )
 
     regs_r = get_registers(bridge)
-    if not regs_r.get("ok"):
-        return None, _remap_bridge_error(regs_r, "current call arguments registers"), [], []
-    regs_d = _raw_data(regs_r)
-    if not isinstance(regs_d, dict):
-        return None, _error("INVALID_RESPONSE", "current call arguments: register object is missing"), [], []
+    regs_d, regs_error = _registers_response_checked(
+        regs_r, "current call arguments registers", require_ip=True,
+    )
+    if regs_error:
+        return None, regs_error, [], []
+    assert regs_d is not None
 
-    ip = regs_d.get("rip") or regs_d.get("eip")
-    if _addr_to_int(ip) is None:
-        return None, _error("INVALID_RESPONSE", "current call arguments: instruction pointer is missing"), [], []
+    ip = str(regs_d.get("rip") or regs_d.get("eip"))
     instruction: dict[str, Any] | None = None
     target = None
     is_call_site = False
     disasm_r = disassemble(bridge, str(ip), count=1)
-    if not disasm_r.get("ok"):
-        return None, _remap_bridge_error(disasm_r, "current call arguments disassembly"), [], []
-    disasm_d = _raw_data(disasm_r)
-    instrs = disasm_d.get("instructions") if isinstance(disasm_d, dict) else None
-    if not isinstance(instrs, list) or not instrs:
-        return None, _error("INVALID_RESPONSE", "current call arguments: disassembly returned no instruction"), [], []
+    instrs, disasm_error = _disassembly_response_checked(
+        disasm_r, ip, 1, "current call arguments disassembly",
+    )
+    if disasm_error:
+        return None, disasm_error, [], []
+    assert instrs is not None
     ins = instrs[0]
-    fact_error = _instruction_fact_error(ins, "current call arguments")
-    if fact_error:
-        return None, fact_error, [], []
     assert isinstance(ins, dict)
     instruction = _slim_instruction_fact(ins)
     is_call_site = ins["decoded"] is True and ins["call"] is True
@@ -3546,7 +3998,7 @@ def _xref_summary(bridge: BridgeCall, raw_xrefs: list[Any], limit: int) -> tuple
 
 def _symbol_bounds_for_addr_checked(bridge: BridgeCall, addr: str) -> tuple[
         dict[str, Any] | None, list[dict[str, str]]]:
-    target = _addr_to_int(addr)
+    target = _canonical_hex_to_int(addr)
     module, module_failures = _resolve_module_for_checked(bridge, addr)
     failures = [{"source": source, "code": "SOURCE_FAILED", "message": "module resolver source failed"}
                 for source in module_failures]
@@ -3554,21 +4006,18 @@ def _symbol_bounds_for_addr_checked(bridge: BridgeCall, addr: str) -> tuple[
         return None, failures
 
     syms_r = get_symbols(bridge, str(module["base"]))
-    if not syms_r.get("ok"):
-        failures.append(_resolver_failure(f"get_symbols:{module['base']}", syms_r))
+    source = f"get_symbols:{module['base']}"
+    raw_symbols, symbols_error = _symbols_response_checked(syms_r, module, source)
+    if symbols_error:
+        failures.append(_resolver_failure(source, symbols_error))
         return None, failures
-    syms_d = _raw_data(syms_r)
-    raw_symbols = syms_d.get("symbols") if isinstance(syms_d, dict) else None
-    if not isinstance(raw_symbols, list):
-        failures.append({"source": f"get_symbols:{module['base']}", "code": "INVALID_RESPONSE",
-                         "message": "symbol resolver returned no symbol list"})
-        return None, failures
+    assert raw_symbols is not None
 
     symbols: list[tuple[int, dict[str, Any]]] = []
     for sym in raw_symbols:
         if not isinstance(sym, dict):
             continue
-        sym_addr = _addr_to_int(sym.get("address"))
+        sym_addr = _canonical_hex_to_int(sym.get("address"))
         name = _pick_name(sym)
         if sym_addr is None or not name:
             continue
@@ -3618,14 +4067,16 @@ def _snapshot_memory(bridge: BridgeCall, addrs: list[str],
     snap: dict[str, str | None] = {}
     failed_sources: list[str] = []
     for addr in addrs:
-        r = read_memory(bridge, addr, size=8)
-        d = _raw_data(r)
-        raw = _hex_to_bytes(str(d.get("data", ""))) if isinstance(d, dict) else None
-        if raw is not None and len(raw) == 8:
-            snap[addr] = str(d["data"])
+        raw, read_error = _read_memory_bytes_checked(
+            bridge, addr, 8, f"{phase} watched memory at {addr}",
+        )
+        if read_error is None and raw is not None:
+            snap[addr] = _bytes_to_hex(raw)
         else:
             snap[addr] = None
-            failed_sources.append(f"read_memory:{phase}:{addr}")
+            code = read_error.get("error", {}).get("code") \
+                if isinstance(read_error, dict) and isinstance(read_error.get("error"), dict) else "UNKNOWN_ERROR"
+            failed_sources.append(f"read_memory:{phase}:{addr}:{code}")
     return snap, failed_sources
 
 
@@ -3655,11 +4106,12 @@ def _check_breakpoint_hit_checked(bridge: BridgeCall,
         return None, []
     ip_int = _addr_to_int(ip)
     bp_r = get_breakpoints(bridge)
-    bp_data = _raw_data(bp_r)
-    if not bp_r.get("ok"):
-        return None, ["get_breakpoints:stop_reason"]
-    if not isinstance(bp_data, list):
-        return None, ["get_breakpoints:invalid_response"]
+    bp_data, bp_error = _breakpoints_response_checked(bp_r, "read stop-reason breakpoints")
+    if bp_error:
+        code = bp_error.get("error", {}).get("code") \
+            if isinstance(bp_error.get("error"), dict) else "INVALID_RESPONSE"
+        return None, [f"get_breakpoints:stop_reason:{code}"]
+    assert bp_data is not None
     for b in bp_data:
         if not isinstance(b, dict):
             continue
@@ -3672,10 +4124,8 @@ def _check_breakpoint_hit_checked(bridge: BridgeCall,
 
 def _breakpoint_list(bridge: BridgeCall) -> list[dict[str, Any]]:
     bp_r = get_breakpoints(bridge)
-    bp_data = _raw_data(bp_r)
-    if not isinstance(bp_data, list):
-        return []
-    return [b for b in bp_data if isinstance(b, dict)]
+    bp_data, bp_error = _breakpoints_response_checked(bp_r, "list breakpoints")
+    return bp_data if bp_error is None and bp_data is not None else []
 
 
 def _breakpoint_summary_items(bridge: BridgeCall) -> list[dict[str, Any]]:
@@ -3704,13 +4154,12 @@ def _stop_reason(bridge: BridgeCall, state: str, ip: str | None,
     instruction = None
     if ip:
         disasm_r = disassemble(bridge, ip, count=1)
-        disasm_d = _raw_data(disasm_r)
-        if isinstance(disasm_d, dict):
-            instrs = disasm_d.get("instructions", [])
-            if isinstance(instrs, list) and instrs and isinstance(instrs[0], dict):
-                instruction = instrs[0]
-    if isinstance(instruction, dict) and not _instruction_fact_error(instruction, "stop reason") \
-            and instruction.get("decoded") is True \
+        instrs, disasm_error = _disassembly_response_checked(
+            disasm_r, ip, 1, "stop reason disassembly",
+        )
+        if disasm_error is None and instrs:
+            instruction = instrs[0]
+    if isinstance(instruction, dict) and instruction.get("decoded") is True \
             and str(instruction.get("mnemonic") or "").casefold() == "int3":
         return {
             "type": "trap_or_exception",
@@ -3726,8 +4175,8 @@ def _find_breakpoint(bridge: BridgeCall, addr: str, bp_type: str | None = None) 
     if target is None:
         return None
     bp_r = get_breakpoints(bridge)
-    bp_data = _raw_data(bp_r)
-    if not isinstance(bp_data, list):
+    bp_data, bp_error = _breakpoints_response_checked(bp_r, "find breakpoint")
+    if bp_error or bp_data is None:
         return None
     for bp in bp_data:
         if not isinstance(bp, dict):

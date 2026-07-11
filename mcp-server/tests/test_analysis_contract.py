@@ -65,6 +65,29 @@ def instruction(address: int, mnemonic: str, *, display: str = "", call: bool = 
     }
 
 
+def import_record(module_base: int, iat_rva: int, name: str, *, ordinal: int = 0):
+    return {
+        "iat_rva": f"0x{iat_rva:X}",
+        "iat_va": f"0x{module_base + iat_rva:X}",
+        "ordinal": f"0x{ordinal:X}",
+        "name": name,
+        "undecorated_name": name,
+    }
+
+
+def export_record(module_base: int, rva: int, name: str, *, ordinal: int = 0,
+                  forwarded: bool = False, forward_name: str = ""):
+    return {
+        "ordinal": f"0x{ordinal:X}",
+        "rva": f"0x{rva:X}",
+        "va": f"0x{module_base + rva:X}",
+        "forwarded": forwarded,
+        "forward_name": forward_name,
+        "name": name,
+        "undecorated_name": name,
+    }
+
+
 class AnalysisBridge:
     def __init__(self):
         self.calls: list[tuple[str, dict | None]] = []
@@ -197,17 +220,23 @@ class AnalysisBridge:
                                "data": bytes(region[offset:offset + size]).hex().upper()})
             return failure("READ_FAILED", "unmapped memory")
         if command == "disassemble":
-            return ok({"instructions": copy.deepcopy(self.instructions)})
+            return ok({
+                "address": str(params["addr"]),
+                "count": f"0x{int(str(params['count']), 0):X}",
+                "text": "",
+                "instructions": copy.deepcopy(self.instructions),
+            })
         if command == "get_function_info":
             return ok(copy.deepcopy(self.function))
         if command == "get_xrefs":
-            return ok({"xrefs": copy.deepcopy(self.xrefs)})
+            return ok({"addr": str(params["addr"]), "count": f"0x{len(self.xrefs):X}",
+                       "xrefs": copy.deepcopy(self.xrefs)})
         if command == "get_label":
             address = str(params["addr"])
             return ok({"addr": address, "label": self.labels.get(address, ""),
                        "ok": address in self.labels})
         if command == "get_comment":
-            return ok({"addr": params["addr"], "comment": "", "ok": False})
+            return ok({"addr": str(params["addr"]), "comment": "", "ok": False})
         if command == "get_symbols":
             module_base = str(params["module_base"])
             return ok({"module_base": module_base,
@@ -215,17 +244,22 @@ class AnalysisBridge:
         if command == "enum_imports":
             base = str(params.get("addr"))
             values = copy.deepcopy(self.imports.get(base, []))
-            return ok({"module_base": base, "count": len(values), "imports": values})
+            module = self._module_for(int(base, 16))
+            return ok({"module": module["name"] if module else "", "module_base": base,
+                       "count": len(values), "imports": values})
         if command == "enum_exports":
             base = str(params.get("addr"))
             values = copy.deepcopy(self.exports.get(base, []))
-            return ok({"module_base": base, "count": len(values), "exports": values})
+            module = self._module_for(int(base, 16))
+            return ok({"module": module["name"] if module else "", "module_base": base,
+                       "count": len(values), "exports": values})
         if command == "get_threads":
-            return ok({"threads": [], "current_thread": "9"})
+            return ok({"threads": [], "current_thread": "0x9"})
         if command == "get_breakpoints":
             return ok([])
         if command == "get_call_stack":
-            return ok({"callstack": [], "total": 0})
+            words = min(int(str(params.get("stack_words", "4")), 0), 16)
+            return ok({"callstack": [], "total": 0, "stack_words": f"0x{words:X}"})
         return failure("UNKNOWN_METHOD", command)
 
 
@@ -370,7 +404,11 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
                 result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
 
                 self.assertTrue(result["ok"], result)
-                self.assertFalse(result["limitations"]["partial"])
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertIn(
+                    "get_xrefs:0x100000:EMPTY_UNVERIFIED",
+                    result["limitations"]["failed_sources"],
+                )
                 self.assertEqual(result["data"]["calls"][0]["target"]["name"], "send")
                 self.assertTrue(any(signal["rule_id"] == "api.network.socket"
                                     for signal in result["signals"]))
@@ -855,6 +893,8 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertFalse(_instruction_is_return(undecoded_ret))
 
         bridge.instructions = [undecoded_call]
+        bridge.current_ip = "0x100000"
+        bridge.regs["rip"] = bridge.current_ip
         current = execute_agent_tool("current_call_args", {"stack_args": "0"}, bridge)
         self.assertTrue(current["ok"], current)
         self.assertFalse(current["data"]["is_call_site"])
@@ -897,7 +937,8 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
                     self.calls.append((command, copy.deepcopy(params)))
                     self.xref_calls += 1
                     if self.xref_calls == 1:
-                        return ok({"xrefs": [{"addr": "0x100010", "type": "call"}]})
+                        return ok({"addr": str(params["addr"]), "count": "0x1",
+                                   "xrefs": [{"addr": "0x100010", "type": "call"}]})
                     return failure("TRANSIENT_FAILURE", "second xref call must not happen")
                 return super().__call__(command, params)
 
@@ -931,7 +972,7 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertTrue(any(item.startswith("read_memory:string_probe:0x110000:READ_FAILED")
                             for item in result["limitations"]["failed_sources"]))
         warning_text = " ".join(result["limitations"]["warnings"])
-        self.assertIn("missing xrefs list", warning_text)
+        self.assertIn("xref response is malformed or unbound", warning_text)
         self.assertIn("simulated read failure", warning_text)
 
     def test_current_call_args_uses_structured_call_and_target(self):
@@ -1085,10 +1126,10 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
     def test_exact_api_and_rwx_rules_are_limited_signals(self):
         bridge = AnalysisBridge()
         bridge.imports["0x100000"] = [
-            {"name": "SendMessageW", "iat_va": "0x101000"},
-            {"name": "send", "iat_va": "0x101008"},
-            {"name": "__imp__send@16", "iat_va": "0x101010"},
-            {"name": "widget.send", "iat_va": "0x101018"},
+            import_record(0x100000, 0x1000, "SendMessageW"),
+            import_record(0x100000, 0x1008, "send"),
+            import_record(0x100000, 0x1010, "__imp__send@16"),
+            import_record(0x100000, 0x1018, "widget.send"),
         ]
         bridge.pages[0]["protect"] = "0x40"
 
@@ -2401,6 +2442,441 @@ class CursorAndPaginationTests(unittest.TestCase):
                 result = execute_agent_tool("strings", {**args, "cursor": damaged}, bridge)
                 self.assertFalse(result["ok"], result)
                 self.assertEqual(result["error"]["code"], "INVALID_CURSOR")
+
+
+class SourceBindingClosureTests(unittest.TestCase):
+    @staticmethod
+    def _replace_data(payload):
+        def mutate(result, params):
+            _ = result, params
+            return ok(copy.deepcopy(payload))
+        return mutate
+
+    def test_module_bound_collection_matrix_and_legal_controls(self):
+        legal_import = import_record(0x100000, 0x1000, "send")
+        legal_export = export_record(0x100000, 0x1100, "Exported")
+        legal_symbol = {"address": "0x101200", "undecorated": "send", "type": "import"}
+
+        control = AnalysisBridge()
+        control.imports["0x100000"] = [legal_import]
+        control.exports["0x100000"] = [legal_export]
+        control.symbols["0x100000"] = [legal_symbol]
+        accepted = execute_agent_tool("module_summary", {"module": "notepad.exe"}, control)
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertFalse(accepted["limitations"]["partial"])
+        self.assertEqual(accepted["data"]["imports"]["count"], 1)
+        self.assertEqual(accepted["data"]["exports"]["count"], 1)
+        self.assertEqual(accepted["data"]["symbols"]["count"], 1)
+        self.assertTrue(any(signal["rule_id"] == "api.network.socket"
+                            for signal in accepted["signals"]))
+
+        cases = [
+            ("enum_imports", {
+                "module": "notepad.exe", "module_base": "0x200000", "count": 1,
+                "imports": [legal_import],
+            }),
+            ("enum_imports", {
+                "module": "notepad.exe", "module_base": "0x100000", "count": 1,
+                "imports": [{**legal_import, "iat_va": "0X101000"}],
+            }),
+            ("enum_imports", {
+                "module": "notepad.exe", "module_base": "0x100000",
+                "imports": [legal_import],
+            }),
+            ("enum_exports", {
+                "module": "user32.dll", "module_base": "0x100000", "count": 1,
+                "exports": [legal_export],
+            }),
+            ("enum_exports", {
+                "module": "notepad.exe", "module_base": "0x100000", "count": 1,
+                "exports": [{key: value for key, value in legal_export.items() if key != "forwarded"}],
+            }),
+            ("enum_exports", {
+                "module": "notepad.exe", "module_base": "0x100000", "count": 1,
+                "exports": [{**legal_export, "va": "0X101100"}],
+            }),
+            ("get_symbols", {"module_base": "0x200000", "symbols": [legal_symbol]}),
+            ("get_symbols", {
+                "module_base": "0x100000",
+                "symbols": [{**legal_symbol, "address": "0X101200"}],
+            }),
+            ("get_symbols", {
+                "module_base": "0x100000",
+                "symbols": [{key: value for key, value in legal_symbol.items() if key != "type"}],
+            }),
+            ("get_symbols", {
+                "module_base": "0x100000",
+                "symbols": [{**legal_symbol, "name": "forged-alias"}],
+            }),
+        ]
+        for command, payload in cases:
+            with self.subTest(command=command, payload=payload):
+                bridge = MutatingAnalysisBridge({command: self._replace_data(payload)})
+                result = execute_agent_tool("module_summary", {"module": "notepad.exe"}, bridge)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertTrue(any(source.startswith(f"{command}:0x100000:INVALID_RESPONSE")
+                                    for source in result["limitations"]["failed_sources"]))
+                self.assertFalse(any(signal["rule_id"].startswith("api.")
+                                     for signal in result["signals"]))
+
+    def test_selected_module_identity_cannot_redirect_or_resize_scans(self):
+        foreign = {
+            "base": "0x200000", "size": "0x10000", "name": "user32.dll",
+            "path": r"C:\Windows\System32\user32.dll",
+        }
+        cases = [
+            ("foreign-base", {"get_module_info": self._replace_data(foreign)}),
+            ("wrong-name", {"get_module_info": self._replace_data({
+                "base": "0x100000", "size": "0x20020", "name": "renamed.exe",
+                "path": r"C:\Windows\System32\notepad.exe",
+            })}),
+            ("wrong-size", {"get_module_info": self._replace_data({
+                "base": "0x100000", "size": "0x20000", "name": "notepad.exe",
+                "path": r"C:\Windows\System32\notepad.exe",
+            })}),
+        ]
+        for case, mutators in cases:
+            with self.subTest(case=case):
+                bridge = MutatingAnalysisBridge(mutators)
+                result = execute_agent_tool("strings", {"module": "notepad.exe"}, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertFalse(any(command == "read_memory" for command, _ in bridge.calls))
+
+        for module_arg in ("0x100000", ""):
+            with self.subTest(selection="base" if module_arg else "current-ip"):
+                bridge = MutatingAnalysisBridge({"get_module_info": self._replace_data(foreign)})
+                args = {"module": module_arg} if module_arg else {}
+                result = execute_agent_tool("module_summary", args, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertFalse(any(command == "read_memory" for command, _ in bridge.calls))
+
+        def selected_with_path(result, params):
+            _ = params
+            data = copy.deepcopy(result["data"])
+            data["modules"][0]["path"] = r"C:\Windows\System32\notepad.exe"
+            return ok(data)
+
+        bridge = MutatingAnalysisBridge({
+            "get_modules": selected_with_path,
+            "get_module_info": self._replace_data({
+                "base": "0x100000", "size": "0x20020", "name": "notepad.exe",
+                "path": r"C:\Temp\redirected.exe",
+            }),
+        })
+        result = execute_agent_tool("strings", {"module": "notepad.exe"}, bridge)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+        self.assertFalse(any(command == "read_memory" for command, _ in bridge.calls))
+
+        control = AnalysisBridge()
+        accepted = execute_agent_tool("strings", {"module": "notepad.exe", "count": "1"}, control)
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertEqual(accepted["data"]["coverage"]["scope"]["base"], "0x100000")
+        self.assertEqual(accepted["data"]["coverage"]["scope"]["size"], "0x20020")
+
+    def test_function_info_is_bound_to_requested_address_and_exclusive_end(self):
+        valid = AnalysisBridge()
+        accepted = execute_agent_tool("analyze_function", {"addr": "0x100000"}, valid)
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertEqual(accepted["data"]["function"]["source"], "x64dbg")
+
+        cases = [
+            {"ok": True, "start": "0x200000", "end": "0x200100", "size": "0x100"},
+            {"ok": True, "start": "0X100000", "end": "0x100100", "size": "0x100"},
+            {"ok": True, "start": "0x100000", "end": "0x100100"},
+            {"ok": True, "start": "0x100000", "end": "0x100100", "size": "0xFF"},
+            {"ok": True, "start": "0x100001", "end": "0x100100", "size": "0xFF"},
+            {"ok": False, "start": "0x100000", "end": "0x100100", "size": "0x100"},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                bridge = MutatingAnalysisBridge({
+                    "get_function_info": self._replace_data(payload),
+                })
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertEqual(result["data"]["function"]["source"], "forward_window")
+                self.assertTrue(any(source == "get_function_info:0x100000:INVALID_RESPONSE"
+                                    for source in result["limitations"]["failed_sources"]))
+                self.assertEqual(result["signals"], [])
+
+    def test_required_disassembly_envelope_and_sequence_matrix(self):
+        def mutation(case):
+            def mutate(result, params):
+                data = copy.deepcopy(result["data"])
+                if case == "wrong-address":
+                    data["address"] = "0x200000"
+                elif case == "noncanonical-address":
+                    data["address"] = "0X100000"
+                elif case == "missing-count":
+                    data.pop("count")
+                elif case == "wrong-count":
+                    data["count"] = "0x1"
+                elif case == "foreign-first":
+                    data["instructions"][0]["address"] = "0x200000"
+                elif case == "noncanonical-first":
+                    data["instructions"][0]["address"] = "0X100000"
+                elif case == "gap":
+                    data["instructions"] = [
+                        instruction(0x100000, "nop"), instruction(0x100002, "nop"),
+                    ]
+                return ok(data)
+            return mutate
+
+        for case in ("wrong-address", "noncanonical-address", "missing-count", "wrong-count",
+                     "foreign-first", "noncanonical-first", "gap"):
+            with self.subTest(case=case):
+                bridge = MutatingAnalysisBridge({"disassemble": mutation(case)})
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertEqual(result["signals"], [])
+
+        bridge = AnalysisBridge()
+        bridge.function = {"ok": True, "start": "0x100000", "end": "0x100001", "size": "0x1"}
+        bridge.instructions = [instruction(0x100000, "nop"), instruction(0x100001, "nop")]
+        out_of_range = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+        self.assertFalse(out_of_range["ok"], out_of_range)
+        self.assertEqual(out_of_range["error"]["code"], "INVALID_RESPONSE")
+
+        current = AnalysisBridge()
+        current.current_ip = "0x100000"
+        current.regs["rip"] = current.current_ip
+        current.instructions = [instruction(0x100100, "call", call=True, target=0x200100)]
+        wrong_current = execute_agent_tool("current_call_args", {"stack_args": "0"}, current)
+        self.assertFalse(wrong_current["ok"], wrong_current)
+        self.assertEqual(wrong_current["error"]["code"], "INVALID_RESPONSE")
+        self.assertEqual(wrong_current["signals"], [])
+
+    def test_xref_metadata_callstack_register_and_map_matrix(self):
+        xref_cases = [
+            {"addr": "0x200000", "count": "0x0", "xrefs": []},
+            {"addr": "0x100000", "xrefs": []},
+            {"addr": "0x100000", "count": "0x1",
+             "xrefs": [{"addr": "0X100010", "type": "call"}]},
+        ]
+        for payload in xref_cases:
+            with self.subTest(endpoint="get_xrefs", payload=payload):
+                bridge = MutatingAnalysisBridge({"get_xrefs": self._replace_data(payload)})
+                result = execute_agent_tool("xrefs", {"addr": "0x100000"}, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+
+        for command, field in (("get_label", "label"), ("get_comment", "comment")):
+            with self.subTest(endpoint=command):
+                bridge = MutatingAnalysisBridge({command: self._replace_data({
+                    "addr": "0x200000", field: "forged", "ok": True,
+                })})
+                result = execute_agent_tool("examine", {"addr": "0x100000", "size": "16"}, bridge)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertIsNone(result["data"][field])
+                self.assertTrue(any(source.startswith(f"{command}:0x100000:INVALID_RESPONSE")
+                                    for source in result["limitations"]["failed_sources"]))
+
+        def normalized_miss(field):
+            def mutate(result, params):
+                _ = result
+                return failure("COMMAND_FAILED", "Bridge command failed", {
+                    "addr": str(params["addr"]), field: "", "ok": False,
+                })
+            return mutate
+
+        misses = MutatingAnalysisBridge({
+            "get_label": normalized_miss("label"),
+            "get_comment": normalized_miss("comment"),
+        })
+        no_metadata = execute_agent_tool("examine", {"addr": "0x100000", "size": "16"}, misses)
+        self.assertTrue(no_metadata["ok"], no_metadata)
+        self.assertFalse(no_metadata["limitations"]["partial"])
+
+        valid_frame = {
+            "addr": "0x800000", "from": "0x100000", "to": "0x100001",
+            "index": 0, "current": True, "stack_addr": "0x800000",
+            "return_to": "0x100001",
+            "from_details": {"address": "0x100000", "display": "notepad.exe+0x0"},
+            "to_details": {"address": "0x100001", "display": "notepad.exe+0x1"},
+            "stack_words": [],
+        }
+        callstack_control = MutatingAnalysisBridge({
+            "get_call_stack": self._replace_data({
+                "total": 1, "stack_words": "0x0", "callstack": [valid_frame],
+            }),
+        })
+        accepted_stack = execute_agent_tool("stack", {"count": "1"}, callstack_control)
+        self.assertTrue(accepted_stack["ok"], accepted_stack)
+        self.assertEqual(accepted_stack["data"]["frames"][0]["ret"], "0x100001")
+
+        for payload in (
+                {"total": 0, "stack_words": "0x1", "callstack": []},
+                {"stack_words": "0x0", "callstack": []},
+                {"total": 1, "stack_words": "0x0",
+                 "callstack": [{key: value for key, value in valid_frame.items()
+                                if key != "return_to"}]},
+        ):
+            with self.subTest(endpoint="get_call_stack", payload=payload):
+                bridge = MutatingAnalysisBridge({
+                    "get_call_stack": self._replace_data(payload),
+                })
+                result = execute_agent_tool("stack", {}, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+
+        for register_mutation in (
+                {"rip": "0X100000"},
+                {"rip": "0x100000", "rcx": "0X1"},
+                {"rip": "0x100000", "eip": "0x200000"},
+                {"rcx": "0x1"},
+        ):
+            with self.subTest(endpoint="get_registers", payload=register_mutation):
+                bridge = MutatingAnalysisBridge({
+                    "get_registers": self._replace_data(register_mutation),
+                })
+                result = execute_agent_tool("current_call_args", {"stack_args": "0"}, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+
+        def noncanonical_page(result, params):
+            _ = params
+            data = copy.deepcopy(result["data"])
+            data["pages"][0]["base"] = "0X100000"
+            return ok(data)
+
+        bad_map = MutatingAnalysisBridge({"get_memory_map": noncanonical_page})
+        map_result = execute_agent_tool("search", {"find": "bytes", "pattern": "90"}, bad_map)
+        self.assertFalse(map_result["ok"], map_result)
+        self.assertEqual(map_result["error"]["code"], "INVALID_RESPONSE")
+
+        def noncanonical_module(result, params):
+            _ = params
+            data = copy.deepcopy(result["data"])
+            data["modules"][0]["base"] = "0X100000"
+            return ok(data)
+
+        bad_modules = MutatingAnalysisBridge({"get_modules": noncanonical_module})
+        module_result = execute_agent_tool("symbols", {"query": "send"}, bad_modules)
+        self.assertFalse(module_result["ok"], module_result)
+        self.assertEqual(module_result["error"]["code"], "INVALID_RESPONSE")
+
+    def test_optional_disassembly_is_partial_and_context_changes_discard_results(self):
+        bridge = AnalysisBridge()
+        bridge.xrefs = [{"addr": "0x100010", "type": "call"}]
+        bridge.instructions = [instruction(0x200000, "call", call=True, target=0x200100)]
+        enriched = execute_agent_tool("xrefs", {"addr": "0x100000"}, bridge)
+        self.assertTrue(enriched["ok"], enriched)
+        self.assertTrue(enriched["limitations"]["partial"])
+        self.assertIsNone(enriched["data"]["xrefs"][0]["instruction"])
+        self.assertFalse(any(signal["rule_id"].startswith("api.") for signal in enriched["signals"]))
+
+        changed = AnalysisBridge()
+        changed.change_on_read = "event"
+        result = execute_agent_tool("examine", {"addr": "0x100000", "size": "16"}, changed)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], "CONTEXT_CHANGED")
+
+    def test_thread_breakpoint_and_movement_watch_sources_are_checked(self):
+        thread = {
+            "number": "0x1", "thread_id": "0x9", "handle": "0x44",
+            "start_addr": "0x100000", "local_base": "0x800000", "name": "main",
+            "cip": "0x700123", "suspend_count": "0x0", "priority": "0x8",
+            "wait_reason": "0x0",
+        }
+        breakpoint = {
+            "address": "0x700123", "enabled": True, "active": True,
+            "singleshoot": False, "name": "entry", "module": "ntdll.dll",
+            "slot": "0x0", "type_ex": "0x0", "hw_size": "0x0", "hit_count": "0x0",
+            "fast_resume": False, "silent": False, "break_condition": "",
+            "log_text": "", "log_condition": "", "command_text": "",
+            "command_condition": "", "type": "normal",
+        }
+        control = MutatingAnalysisBridge({
+            "get_threads": self._replace_data({"threads": [thread], "current_thread": "0x1"}),
+            "get_breakpoints": self._replace_data([breakpoint]),
+        })
+        control.instructions = [instruction(0x700123, "nop")]
+        accepted = execute_agent_tool("state", {}, control)
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertEqual(accepted["data"]["threads"]["list"][0]["id"], "0x9")
+        self.assertEqual(accepted["data"]["breakpoints"][0]["addr"], "0x700123")
+
+        bad_thread = MutatingAnalysisBridge({
+            "get_threads": self._replace_data({
+                "threads": [{**thread, "cip": "0X700123"}], "current_thread": "0x1",
+            }),
+        })
+        bad_thread.instructions = [instruction(0x700123, "nop")]
+        thread_result = execute_agent_tool("state", {"include_breakpoints": False}, bad_thread)
+        self.assertTrue(thread_result["ok"], thread_result)
+        self.assertTrue(thread_result["limitations"]["partial"])
+        self.assertIsNone(thread_result["data"]["threads"])
+        self.assertIn("get_threads", thread_result["limitations"]["failed_sources"])
+
+        bad_breakpoint = MutatingAnalysisBridge({
+            "get_breakpoints": self._replace_data([{**breakpoint, "address": "0X700123"}]),
+        })
+        bad_breakpoint.instructions = [instruction(0x700123, "nop")]
+        breakpoint_result = execute_agent_tool("state", {"include_threads": False}, bad_breakpoint)
+        self.assertTrue(breakpoint_result["ok"], breakpoint_result)
+        self.assertTrue(breakpoint_result["limitations"]["partial"])
+        self.assertIsNone(breakpoint_result["data"]["breakpoints"])
+        self.assertIn("get_breakpoints", breakpoint_result["limitations"]["failed_sources"])
+
+        def foreign_read(result, params):
+            data = copy.deepcopy(result["data"])
+            data["addr"] = "0x200000"
+            return ok(data)
+
+        class StepBridge(MutatingAnalysisBridge):
+            def __call__(self, command: str, params: dict | None = None):
+                if command == "step_in":
+                    self.calls.append((command, copy.deepcopy(params)))
+                    self.current_ip = "0x100001"
+                    self.regs["rip"] = self.current_ip
+                    self.instructions = [instruction(0x100001, "nop")]
+                    return ok({"state": "paused"})
+                return super().__call__(command, params)
+
+        movement = StepBridge({"read_memory": foreign_read})
+        movement.current_ip = "0x100000"
+        movement.regs["rip"] = movement.current_ip
+        watched = execute_agent_tool(
+            "step_into", {"watch_addrs": ["0x100000"], "include_disasm": False}, movement,
+        )
+        self.assertTrue(watched["ok"], watched)
+        self.assertTrue(watched["limitations"]["partial"])
+        self.assertIsNone(watched["data"]["watched_memory"]["0x100000"])
+        self.assertTrue(any(source.endswith(":INVALID_RESPONSE")
+                            for source in watched["limitations"]["failed_sources"]))
+
+    def test_empty_xrefs_are_explicitly_uncertain_and_nonempty_xrefs_are_complete(self):
+        for tool, args in (
+                ("xrefs", {"addr": "0x100000"}),
+                ("analyze_function", {"addr": "0x100000"}),
+                ("info", {"addr": "0x100000", "include_xrefs": True}),
+        ):
+            with self.subTest(tool=tool):
+                bridge = AnalysisBridge()
+                result = execute_agent_tool(tool, args, bridge)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertIn(
+                    "get_xrefs:0x100000:EMPTY_UNVERIFIED",
+                    result["limitations"]["failed_sources"],
+                )
+                warning_text = " ".join(result["limitations"]["warnings"])
+                self.assertIn("cannot distinguish no records", warning_text)
+                self.assertIn("do not conclude", warning_text)
+
+        bridge = AnalysisBridge()
+        bridge.xrefs = [{"addr": "0x100000", "type": "call"}]
+        complete = execute_agent_tool("xrefs", {"addr": "0x100000"}, bridge)
+        self.assertTrue(complete["ok"], complete)
+        self.assertFalse(complete["limitations"]["partial"])
+        self.assertNotIn("EMPTY_UNVERIFIED", json.dumps(complete))
 
 
 if __name__ == "__main__":

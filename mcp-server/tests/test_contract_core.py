@@ -235,21 +235,35 @@ class FakeBridge:
             return ok({"state": "paused"})
         if command == "disassemble":
             addr = str(params["addr"])
-            return ok({"instructions": [{"address": addr, "instruction": "nop", "bytes_text": "90"}]})
+            count = int(str(params.get("count", "1")), 0)
+            return ok({
+                "address": addr,
+                "count": f"0x{count:X}",
+                "text": "",
+                "instructions": [{
+                    "address": addr, "instruction": "nop", "mnemonic": "nop",
+                    "prefixes": [], "instruction_type": "normal", "decoded": True,
+                    "size": "0x1", "branch": False, "call": False,
+                    "branch_kind": "none", "has_branch_target": False,
+                    "operands": [], "bytes_ok": True, "bytes": "90", "bytes_text": "90",
+                }],
+            })
         if command == "get_modules":
             return ok({"modules": [dict(item) for item in self.modules]})
         if command == "get_memory_map":
             return ok({"pages": []})
         if command in {"get_label", "get_comment"}:
-            return ok({})
+            field = "label" if command == "get_label" else "comment"
+            return ok({"addr": str(params["addr"]), field: "", "ok": False})
         if command == "get_call_stack":
-            return ok({"callstack": [], "total": 0})
+            words = min(int(str(params.get("stack_words", "4")), 0), 16)
+            return ok({"callstack": [], "total": 0, "stack_words": f"0x{words:X}"})
         if command == "get_threads":
-            return ok({"threads": [], "current_thread": None})
+            return ok({"threads": [], "current_thread": "0x0"})
         if command == "get_xrefs":
-            return ok({"xrefs": []})
+            return ok({"addr": str(params["addr"]), "count": "0x0", "xrefs": []})
         if command == "get_symbols":
-            return ok({"symbols": []})
+            return ok({"module_base": str(params["module_base"]), "symbols": []})
         if command in {"get_function_info", "get_module_info"}:
             return ok({"ok": False})
         return failure("UNKNOWN_METHOD", command)
@@ -854,9 +868,9 @@ class MovementAndMcpTests(unittest.TestCase):
         self.assertIn("snapshot", data)
 
     def test_step_breakpoint_preserves_movement_envelope(self):
-        self.bridge.breakpoints.append({
-            "address": "0x1001", "enabled": True, "type": "normal", "break_condition": ""
-        })
+        self.bridge.breakpoints.append(self.bridge._breakpoint_record({
+            "addr": "0x1001", "type": "normal",
+        }))
         with patch("agent_tools.movement._state", return_value=self._snapshot("0x1001")):
             result = execute_agent_tool("step_into", {}, self.bridge)
         self._assert_movement(result, "step_into", "0x1000", "0x1001", None)

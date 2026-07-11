@@ -3,18 +3,6 @@ from __future__ import annotations
 from .common import *
 from .discover import _strings
 
-
-def _optional_collection(result: dict[str, Any], key: str, source: str) -> tuple[
-        list[Any], dict[str, str] | None]:
-    if not result.get("ok"):
-        return [], _resolver_failure(source, result)
-    data = _raw_data(result)
-    values = data.get(key) if isinstance(data, dict) else None
-    if not isinstance(values, list):
-        return [], {"source": source, "code": "INVALID_RESPONSE", "message": f"missing {key} list"}
-    return values, None
-
-
 def _record_source_failure(failure: dict[str, str] | None, failed_sources: list[str],
                            warnings: list[str]) -> None:
     if not failure:
@@ -56,15 +44,24 @@ def _module_summary(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     derivations: list[dict[str, Any]] = []
     signals: list[dict[str, Any]] = []
 
-    imports_raw, imports_failure = _optional_collection(
-        enum_imports(bridge, addr=base), "imports", f"enum_imports:{base}"
+    imports_source_name = f"enum_imports:{base}"
+    exports_source_name = f"enum_exports:{base}"
+    symbols_source_name = f"get_symbols:{base}"
+    imports_checked, imports_error = _module_bound_collection_checked(
+        enum_imports(bridge, addr=base), module, "imports", imports_source_name,
     )
-    exports_raw, exports_failure = _optional_collection(
-        enum_exports(bridge, addr=base), "exports", f"enum_exports:{base}"
+    exports_checked, exports_error = _module_bound_collection_checked(
+        enum_exports(bridge, addr=base), module, "exports", exports_source_name,
     )
-    symbols_raw, symbols_failure = _optional_collection(
-        get_symbols(bridge, base), "symbols", f"get_symbols:{base}"
+    symbols_checked, symbols_error = _symbols_response_checked(
+        get_symbols(bridge, base), module, symbols_source_name,
     )
+    imports_raw = imports_checked or []
+    exports_raw = exports_checked or []
+    symbols_raw = symbols_checked or []
+    imports_failure = _resolver_failure(imports_source_name, imports_error) if imports_error else None
+    exports_failure = _resolver_failure(exports_source_name, exports_error) if exports_error else None
+    symbols_failure = _resolver_failure(symbols_source_name, symbols_error) if symbols_error else None
     _record_source_failure(imports_failure, failed_sources, warnings)
     _record_source_failure(exports_failure, failed_sources, warnings)
     _record_source_failure(symbols_failure, failed_sources, warnings)
@@ -214,30 +211,21 @@ def _function_bounds(bridge: BridgeCall, addr: str, failed_sources: list[str],
                      warnings: list[str], derivations: list[dict[str, Any]]) -> tuple[
                          str, str | None, dict[str, Any]]:
     function_result = get_function_info(bridge, addr)
-    function_data = _raw_data(function_result)
-    if function_result.get("ok") and isinstance(function_data, dict):
-        start = function_data.get("start")
-        end = function_data.get("end")
-        start_int = _addr_to_int(start)
-        end_int = _addr_to_int(end)
-        if start_int is not None and end_int is not None and start_int <= end_int:
-            return str(start), str(end), {
-                "start": start, "end": end, "size": function_data.get("size"),
-                "source": "x64dbg", "confidence": "bridge_fact",
-            }
-    error = function_result.get("error") if isinstance(function_result.get("error"), dict) else {}
-    absent = isinstance(function_data, dict) and function_data.get("ok") is False \
-        and str(error.get("code") or "") == "COMMAND_FAILED"
-    if not absent:
-        failure = (
-            _resolver_failure(f"get_function_info:{addr}", function_result)
-            if not function_result.get("ok") else {
-                "source": f"get_function_info:{addr}",
-                "code": "INVALID_RESPONSE",
-                "message": "function resolver returned malformed bounds",
-            }
+    function_data, function_error = _function_info_response_checked(
+        function_result, addr, f"get_function_info:{addr}",
+    )
+    if function_data is not None:
+        start = str(function_data["start"])
+        end = str(function_data["end"])
+        return start, end, {
+            "start": start, "end": end, "size": function_data["size"],
+            "source": "x64dbg", "confidence": "bridge_fact",
+        }
+    if function_error:
+        _record_source_failure(
+            _resolver_failure(f"get_function_info:{addr}", function_error),
+            failed_sources, warnings,
         )
-        _record_source_failure(failure, failed_sources, warnings)
 
     symbol_bounds, symbol_failures = _symbol_bounds_for_addr_checked(bridge, addr)
     for failure in symbol_failures:
@@ -278,11 +266,13 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
     addr = _str_arg(args, "addr")
     if not addr:
         registers = get_registers(bridge)
-        if not registers.get("ok"):
-            return _remap_bridge_error(registers, "function analysis current IP")
-        register_data = _raw_data(registers)
-        addr = str(register_data.get("rip") or register_data.get("eip") or "") \
-            if isinstance(register_data, dict) else ""
+        register_data, register_error = _registers_response_checked(
+            registers, "function analysis current IP", require_ip=True,
+        )
+        if register_error:
+            return register_error
+        assert register_data is not None
+        addr = str(register_data.get("rip") or register_data.get("eip"))
     if _addr_to_int(addr) is None:
         return _error("MISSING_PARAM" if not addr else "INVALID_ADDRESS",
                       "analyze_function requires a valid addr or paused current IP")
@@ -309,16 +299,13 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
         "source": function.get("source"),
     })
     disasm_result = disassemble(bridge, start, count=max_instr, end=end)
-    if not disasm_result.get("ok"):
-        return _remap_bridge_error(disasm_result, f"analyze function disassembly at {start}")
-    disasm_data = _raw_data(disasm_result)
-    instructions = disasm_data.get("instructions") if isinstance(disasm_data, dict) else None
-    if not isinstance(instructions, list) or not instructions:
-        return _error("INVALID_RESPONSE", "analyze function disassembly returned no instructions")
-    for index, instruction in enumerate(instructions):
-        fact_error = _instruction_fact_error(instruction, f"analyze function instruction {index}")
-        if fact_error:
-            return fact_error
+    instructions, disasm_error = _disassembly_response_checked(
+        disasm_result, start, max_instr, f"analyze function disassembly at {start}",
+        requested_end=end,
+    )
+    if disasm_error:
+        return disasm_error
+    assert instructions is not None
 
     disasm_slim: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
@@ -408,14 +395,19 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
                 break
 
     xrefs_result = get_xrefs(bridge, start)
-    raw_xrefs, xrefs_failure = _optional_collection(
-        xrefs_result, "xrefs", f"get_xrefs:{start}",
+    xrefs_source = f"get_xrefs:{start}"
+    raw_xrefs_checked, xrefs_error = _xrefs_response_checked(
+        xrefs_result, start, xrefs_source,
     )
+    raw_xrefs = raw_xrefs_checked or []
+    xrefs_failure = _resolver_failure(xrefs_source, xrefs_error) if xrefs_error else None
     if xrefs_failure:
         failure = xrefs_failure
         _record_source_failure(failure, failed_sources, warnings)
         callers: list[dict[str, Any]] = []
     else:
+        if not raw_xrefs:
+            _record_empty_xref_uncertainty(start, failed_sources, warnings)
         callers, xref_enrichment_failures = _xref_summary(bridge, raw_xrefs, 25)
         for failure in xref_enrichment_failures:
             _record_source_failure(failure, failed_sources, warnings)
@@ -431,24 +423,21 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
 
     current_args = None
     registers = get_registers(bridge)
-    register_data = _raw_data(registers)
-    if not registers.get("ok") or not isinstance(register_data, dict):
-        failure = (
-            _resolver_failure("get_registers:current_call_args_probe", registers)
-            if not registers.get("ok") else {
-                "source": "get_registers:current_call_args_probe",
-                "code": "INVALID_RESPONSE",
-                "message": "register source returned no register object",
-            }
-        )
+    register_data, register_error = _registers_response_checked(
+        registers, "get_registers:current_call_args_probe", require_ip=True,
+    )
+    if register_error:
+        failure = _resolver_failure("get_registers:current_call_args_probe", register_error)
         _record_source_failure(failure, failed_sources, warnings)
         current_ip = None
     else:
+        assert register_data is not None
         current_ip = register_data.get("rip") or register_data.get("eip")
     start_int = _addr_to_int(start)
     end_int = _addr_to_int(end) if end else None
     ip_int = _addr_to_int(current_ip)
-    if ip_int is not None and start_int is not None and (end_int is None or start_int <= ip_int <= end_int):
+    if (ip_int is not None and start_int is not None and start_int <= ip_int
+            and (end_int is None or ip_int < end_int)):
         current_args, args_error, args_failures, args_warnings = _current_call_args_data(bridge, stack_args=4)
         if args_error:
             failure = _resolver_failure("current_call_args", args_error)
