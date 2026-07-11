@@ -2,6 +2,12 @@ from __future__ import annotations
 
 from .common import *
 
+_STRING_CURSOR_WARNING = (
+    "The opaque continuation cursor may contain potentially sensitive target-memory "
+    "read-ahead; do not decode, inspect, log, or modify it."
+)
+
+
 def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
@@ -105,24 +111,11 @@ def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     resume_state: dict[str, Any] | None = None
     if len(raw_matches) > max_results:
         if find == "bytes":
-            assert needle is not None
-            last_address = _addr_to_int(page_matches[-1].get("addr")) if page_matches else None
-            if last_address is None or last_address >= MAX_X64_ADDRESS:
-                return _error("INVALID_RESPONSE", "Byte scanner returned an invalid pagination address")
-            position = _plan_position(ranges, last_address + 1)
-            if position is None:
-                return _error("INVALID_RESPONSE", "Byte scanner reported more results without a resume position")
-            index, next_address = position
-            bytes_before = sum(size for _, size, _ in ranges[:index]) + (next_address - ranges[index][0])
-            coverage_before = {
-                "ranges_completed": str(index),
-                "chunks_completed": str(sum(
-                    (size + MAX_MEMORY_CHUNK - 1) // MAX_MEMORY_CHUNK
-                    for _, size, _ in ranges[:index]
-                ) + ((next_address - ranges[index][0]) // MAX_MEMORY_CHUNK)),
-                "bytes_scanned": str(bytes_before),
-            }
-            resume_state = _byte_stream_resume(ranges, next_address, needle, coverage_before)
+            candidate_resume = outcome.get("resume")
+            if not isinstance(candidate_resume, dict):
+                return _error("INVALID_RESPONSE", "Byte scanner omitted result-limit continuation state")
+            resume_state = deepcopy(candidate_resume)
+            resume_state["pending"] = [str(item["addr"]) for item in raw_matches[max_results:]]
         else:
             candidate_resume = outcome.get("resume")
             if not isinstance(candidate_resume, dict):
@@ -192,6 +185,8 @@ def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             )
     has_more = next_cursor is not None
     retry_required = outcome.get("reason") == "read_failure"
+    if has_more and find == "string":
+        warnings.append(_STRING_CURSOR_WARNING)
     if retry_required:
         warnings.append(
             "Memory coverage failed after earlier results; no cursor was issued. Retry the original query after recovery."
@@ -416,6 +411,8 @@ def _strings(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     observations.append({"type": "string_scan_coverage", **coverage})
     signals = [signal for item in results for signal in _string_signals(item, "strings")]
     warnings: list[str] = []
+    if has_more:
+        warnings.append(_STRING_CURSOR_WARNING)
     if int(plan_metadata.get("excluded_bytes", "0")):
         warnings.append("Non-readable or guarded bytes were excluded from the requested scan scope.")
     if retry_required:
