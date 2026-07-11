@@ -2,6 +2,22 @@ from __future__ import annotations
 
 from .common import *
 
+
+def _status_context_projection(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "state": data.get("state"),
+        "plugin_id": data.get("plugin_id"),
+        "target_active": data.get("target_active"),
+        "target_pid": data.get("target_pid"),
+        "target_image": data.get("target_image"),
+        "target_generation": data.get("target_generation"),
+        "event_seq": data.get("event_seq"),
+        "thread_id": data.get("thread_id"),
+        "last_event": deepcopy(data.get("last_event")) if isinstance(data.get("last_event"), dict) else None,
+        "current": deepcopy(data.get("current")) if isinstance(data.get("current"), dict) else None,
+    }
+
+
 def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     _ = args
     state_r = get_debug_state(bridge)
@@ -109,6 +125,21 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         next_actions.append({"tool": "pause", "args": {}, "reason": "pause the target before analysis"})
     elif st == "stopped":
         warnings.append("No active debug target is loaded.")
+
+    completion_r = get_debug_state(bridge)
+    completion_d, completion_error = _require_debug_state_payload(completion_r, "status completion context")
+    if completion_error:
+        return completion_error
+    assert completion_d is not None
+    before_projection = _status_context_projection(state_d)
+    after_projection = _status_context_projection(completion_d)
+    if before_projection != after_projection:
+        return _error(
+            "CONTEXT_CHANGED",
+            "status target, event, state, or current location changed while status was collected; retry",
+            before=before_projection,
+            after=after_projection,
+        )
 
     summary = f"Debugger {st}"
     if ip:

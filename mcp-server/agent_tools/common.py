@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import bisect
 import hashlib
 import hmac
 import json
@@ -34,7 +33,9 @@ MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
 ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
 QUANTITY_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9A-Fa-f]+)$")
 TARGET_IDENTITY_FIELDS = ("plugin_id", "target_pid", "target_image", "target_generation")
-ANALYSIS_CONTEXT_FIELDS = ("plugin_id", "target_pid", "target_generation", "event_seq")
+ANALYSIS_CONTEXT_FIELDS = (
+    "plugin_id", "target_pid", "target_image", "target_generation", "event_seq", "state",
+)
 DEBUGGER_STATES = frozenset({"paused", "running", "stopped"})
 ANALYSIS_CURSOR_SCHEMA = "x64dbg-analysis-cursor-v1"
 _CURSOR_SECRET = secrets.token_bytes(32)
@@ -337,9 +338,12 @@ def _read_analysis_context(bridge: BridgeCall,
             missing_fields=missing,
         )
     snapshot = {field: str(data[field]) for field in ANALYSIS_CONTEXT_FIELDS}
-    snapshot["state"] = data["state"]
-    if isinstance(data.get("target_image"), str):
-        snapshot["target_image"] = data["target_image"]
+    if snapshot["state"] != "paused":
+        return None, _error(
+            "CONTEXT_CHANGED",
+            f"{operation}: debugger is no longer paused",
+            observed=snapshot,
+        )
     return snapshot, None
 
 
@@ -360,7 +364,7 @@ def _ensure_analysis_context(bridge: BridgeCall, before: dict[str, Any],
     if _analysis_context_key(before) != _analysis_context_key(after):
         return _error(
             "CONTEXT_CHANGED",
-            f"{operation}: target or debugger event changed while data was collected; retry",
+            f"{operation}: paused target identity or debugger event changed while data was collected; retry",
             before=before,
             after=after,
         )
@@ -379,7 +383,7 @@ def _range_plan_hash(ranges: list[tuple[int, int, str]]) -> str:
 _CURSOR_BINDING_FIELDS = (
     "schema", "tool", "mode", "query", "scope", "min_length", "encodings",
     "sort", "count", "range_plan_hash", "plugin_id", "target_pid",
-    "target_generation", "event_seq",
+    "target_image", "target_generation", "event_seq", "state",
 )
 _CURSOR_FIELDS = frozenset((*_CURSOR_BINDING_FIELDS, "resume", "last_key"))
 
@@ -443,8 +447,10 @@ def _cursor_binding(tool: str, mode: str, query: str, scope: dict[str, Any],
         "range_plan_hash": plan_hash,
         "plugin_id": context["plugin_id"],
         "target_pid": context["target_pid"],
+        "target_image": context["target_image"],
         "target_generation": context["target_generation"],
         "event_seq": context["event_seq"],
+        "state": context["state"],
     }
 
 
@@ -608,9 +614,17 @@ def _addresses_equal(left: Any, right: Any) -> bool:
 
 MAX_MEMORY_CHUNK = 64 * 1024
 MAX_FAILED_SOURCES = 128
+MAX_SCAN_PATTERN_BYTES = 256
+MAX_SCAN_QUERY_CHARS = 256
+MAX_SCAN_MAP_ENTRIES = 4096
+MAX_SCAN_PLAN_RANGES = 4096
+MAX_SCAN_READS_PER_CALL = 64
+MAX_SCAN_BYTES_PER_CALL = 4 * 1024 * 1024
+MAX_SCAN_SCOPE_BYTES = 1024 * 1024 * 1024
 MEM_COMMIT = 0x1000
 PAGE_NOACCESS = 0x01
 PAGE_GUARD = 0x100
+READABLE_PAGE_PROTECTIONS = frozenset({0x02, 0x04, 0x08, 0x20, 0x40, 0x80})
 
 
 def _hex_to_bytes(hex_text: str) -> bytes | None:
@@ -664,58 +678,133 @@ def _read_memory_bytes_checked(bridge: BridgeCall, addr: str | int, size: int,
 def _is_readable_page(page: dict) -> bool:
     state = _addr_to_int(page.get("state"))
     protect = _addr_to_int(page.get("protect"))
-    if state is not None and state != MEM_COMMIT:
-        return False
-    if protect is None:
-        return True
-    return not bool(protect & (PAGE_NOACCESS | PAGE_GUARD))
+    return bool(
+        state == MEM_COMMIT
+        and protect is not None
+        and not (protect & PAGE_GUARD)
+        and (protect & 0xFF) in READABLE_PAGE_PROTECTIONS
+    )
 
 
-def _readable_ranges_checked(bridge: BridgeCall) -> tuple[list[tuple[int, int, str]], dict[str, Any] | None]:
+def _readable_ranges_checked(
+        bridge: BridgeCall,
+        requested: list[tuple[int, int, str]] | None = None,
+        ) -> tuple[list[tuple[int, int, str]], dict[str, Any], dict[str, Any] | None]:
     mm = get_memory_map(bridge)
     if not mm.get("ok"):
-        return [], _remap_bridge_error(mm, "enumerate readable memory ranges")
+        return [], {}, _remap_bridge_error(mm, "enumerate readable memory ranges")
     pages_data = _raw_data(mm)
     if not isinstance(pages_data, dict) or not isinstance(pages_data.get("pages"), list):
-        return [], _error("INVALID_RESPONSE", "enumerate readable memory ranges: missing page list")
+        return [], {}, _error("INVALID_RESPONSE", "enumerate readable memory ranges: missing page list")
     pages = pages_data["pages"]
+    if len(pages) > MAX_SCAN_MAP_ENTRIES:
+        return [], {}, _error(
+            "RESOURCE_LIMIT",
+            f"memory map exceeds the {MAX_SCAN_MAP_ENTRIES}-entry scan-plan limit",
+            entries=len(pages),
+        )
     ranges: list[tuple[int, int, str]] = []
     for index, page in enumerate(pages):
         if not isinstance(page, dict):
-            return [], _error("INVALID_RESPONSE", "memory map contains a non-object page", page_index=index)
+            return [], {}, _error("INVALID_RESPONSE", "memory map contains a non-object page", page_index=index)
         base = _addr_to_int(page.get("base"))
         size = _addr_to_int(page.get("size"))
         state = _addr_to_int(page.get("state"))
         protect = _addr_to_int(page.get("protect"))
         if base is None or size is None or size <= 0 or state is None or protect is None:
-            return [], _error(
+            return [], {}, _error(
                 "INVALID_RESPONSE",
                 "memory map contains malformed page metadata",
                 page_index=index,
             )
         if base > MAX_X64_ADDRESS - (size - 1):
-            return [], _error("INVALID_RESPONSE", "memory map page exceeds the x64 address range", page_index=index)
+            return [], {}, _error("INVALID_RESPONSE", "memory map page exceeds the x64 address range", page_index=index)
         if not _is_readable_page(page):
             continue
         ranges.append((base, size, str(page.get("info") or "")))
     ranges.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    normalized: list[tuple[int, int, str]] = []
+    readable: list[tuple[int, int, str]] = []
     for base, size, label in ranges:
         end = base + size
-        if normalized:
-            previous_base, previous_size, previous_label = normalized[-1]
+        if readable:
+            previous_base, previous_size, previous_label = readable[-1]
             previous_end = previous_base + previous_size
-            if base <= previous_end and label == previous_label:
-                normalized[-1] = (previous_base, max(previous_end, end) - previous_base, label)
+            if base <= previous_end:
+                merged_label = previous_label if previous_label == label else ""
+                readable[-1] = (previous_base, max(previous_end, end) - previous_base, merged_label)
                 continue
-            if base < previous_end:
-                base = previous_end
-                size = end - base
-                if size <= 0:
-                    continue
-        normalized.append((base, size, label))
-    return normalized, None
+        readable.append((base, size, label))
+
+    if requested is None:
+        plan = readable
+        requested_bytes = sum(size for _, size, _ in readable)
+        excluded_bytes = 0
+    else:
+        if len(requested) > MAX_SCAN_PLAN_RANGES:
+            return [], {}, _error("RESOURCE_LIMIT", "requested scan range count exceeds the plan limit")
+        requested_bytes = 0
+        intersections: list[tuple[int, int, str]] = []
+        for request_base, request_size, request_label in requested:
+            if request_size <= 0 or request_base > MAX_X64_ADDRESS - (request_size - 1):
+                return [], {}, _error("INVALID_PARAM", "requested scan range is invalid")
+            if request_size > MAX_SCAN_SCOPE_BYTES:
+                return [], {}, _error(
+                    "RESOURCE_LIMIT",
+                    "requested scan range exceeds the 1 GiB scope limit",
+                    requested_bytes=str(request_size),
+                )
+            requested_bytes += request_size
+            if requested_bytes > MAX_SCAN_SCOPE_BYTES:
+                return [], {}, _error(
+                    "RESOURCE_LIMIT",
+                    "requested scan scope exceeds the 1 GiB limit",
+                    requested_bytes=str(requested_bytes),
+                )
+            request_end = request_base + request_size
+            for readable_base, readable_size, readable_label in readable:
+                readable_end = readable_base + readable_size
+                start = max(request_base, readable_base)
+                end = min(request_end, readable_end)
+                if start < end:
+                    label = request_label or readable_label
+                    intersections.append((start, end - start, label))
+        intersections.sort(key=lambda item: (item[0], item[1]))
+        plan = []
+        for base, size, label in intersections:
+            end = base + size
+            if plan and base <= plan[-1][0] + plan[-1][1]:
+                previous_base, previous_size, previous_label = plan[-1]
+                plan[-1] = (
+                    previous_base,
+                    max(previous_base + previous_size, end) - previous_base,
+                    previous_label if previous_label == label else "",
+                )
+            else:
+                plan.append((base, size, label))
+        excluded_bytes = requested_bytes - sum(size for _, size, _ in plan)
+
+    if requested_bytes > MAX_SCAN_SCOPE_BYTES:
+        return [], {}, _error(
+            "RESOURCE_LIMIT",
+            "readable scan scope exceeds the 1 GiB limit",
+            requested_bytes=str(requested_bytes),
+        )
+
+    if len(plan) > MAX_SCAN_PLAN_RANGES:
+        return [], {}, _error(
+            "RESOURCE_LIMIT",
+            f"normalized scan plan exceeds {MAX_SCAN_PLAN_RANGES} ranges",
+            ranges=len(plan),
+        )
+    metadata = {
+        "map_entries": len(pages),
+        "ranges": len(plan),
+        "requested_bytes": str(requested_bytes),
+        "readable_bytes": str(sum(size for _, size, _ in plan)),
+        "excluded_bytes": str(excluded_bytes),
+    }
+    return plan, metadata, None
 
 
 def _is_printable_text(text: str) -> bool:
@@ -823,199 +912,440 @@ def _normalize_search_text(text: str) -> str:
     return "".join(ch.lower() for ch in text if ch not in SEARCH_TEXT_SKIP)
 
 
-def _scan_coverage(ranges: list[tuple[int, int, str]]) -> dict[str, Any]:
+def _scan_coverage(ranges: list[tuple[int, int, str]], plan_metadata: dict[str, Any]) -> dict[str, Any]:
     total_bytes = sum(size for _, size, _ in ranges)
     return {
+        **plan_metadata,
         "ranges_planned": len(ranges),
         "ranges_completed": 0,
         "chunks_planned": sum((size + MAX_MEMORY_CHUNK - 1) // MAX_MEMORY_CHUNK for _, size, _ in ranges),
         "chunks_read": 0,
         "bytes_planned": str(total_bytes),
         "bytes_read": "0",
+        "failed_chunks": 0,
+        "failed_intervals": [],
+        "budget": {"max_reads": MAX_SCAN_READS_PER_CALL, "max_bytes": str(MAX_SCAN_BYTES_PER_CALL)},
         "complete": False,
     }
 
 
-def _scan_bytes_ranges(bridge: BridgeCall, ranges: list[tuple[int, int, str]], needle: bytes,
-                       limit: int, resume_at: int | None = None) -> tuple[
-                           list[dict[str, Any]], list[str], dict[str, Any], bool
-                       ] | dict[str, Any]:
-    if not needle:
-        return _error("INVALID_PARAM", "byte search pattern must be even-length hex")
-    matches: list[dict[str, Any]] = []
-    failed_sources: list[str] = []
-    failed_chunks = 0
-    coverage = _scan_coverage(ranges)
-    bytes_read = 0
-    attempted_chunks = 0
-    read_chunks = 0
-    overlap = len(needle) - 1
-    exhausted = True
-    seen: set[int] = set()
+def _scan_failure(source: str, address: int, size: int,
+                  error_result: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    error = error_result.get("error") if isinstance(error_result.get("error"), dict) else {}
+    code = str(error.get("code") or "UNKNOWN_ERROR")
+    message = str(error.get("message") or "memory read failed")
+    return f"{source}:{_hex(address)}:{code}", {
+        "source": source,
+        "address": _hex(address),
+        "size": _hex(size),
+        "code": code,
+        "message": message,
+    }
 
-    for base, size, label in ranges:
-        range_end = base + size
-        minimum_match = max(base, resume_at or base)
-        if minimum_match >= range_end:
-            continue
-        scan_start = max(base, minimum_match - overlap)
-        cursor = scan_start
+
+def _plan_position(ranges: list[tuple[int, int, str]], address: int) -> tuple[int, int] | None:
+    for index, (base, size, _) in enumerate(ranges):
+        if base <= address < base + size:
+            return index, address
+        if address < base:
+            return index, base
+    return None
+
+
+def _empty_resume_coverage() -> dict[str, str]:
+    return {"ranges_completed": "0", "chunks_completed": "0", "bytes_scanned": "0"}
+
+
+def _resume_coverage(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, dict) or set(value) != {"ranges_completed", "chunks_completed", "bytes_scanned"}:
+        return None
+    if any(not isinstance(item, str) or not item.isdigit() for item in value.values()):
+        return None
+    return dict(value)
+
+
+def _byte_stream_resume(ranges: list[tuple[int, int, str]], address: int,
+                        needle: bytes, coverage: dict[str, str] | None = None) -> dict[str, Any] | None:
+    position = _plan_position(ranges, address)
+    if position is None:
+        return None
+    index, next_address = position
+    return {
+        "strategy": "stream_v2",
+        "plan_index": str(index),
+        "next_address": _hex(next_address),
+        "pending": [],
+        "coverage": coverage or _empty_resume_coverage(),
+        "stream": {
+            "kind": "bytes",
+            "candidate_address": _hex(next_address),
+            "carry_address": _hex(next_address),
+            "carry_hex": "",
+            "overlap": str(max(0, len(needle) - 1)),
+        },
+    }
+
+
+def _validate_byte_resume(resume: Any, ranges: list[tuple[int, int, str]], needle: bytes) -> tuple[
+        tuple[int, int, int, bytes, dict[str, str]] | None, dict[str, Any] | None]:
+    expected_keys = {"strategy", "plan_index", "next_address", "pending", "coverage", "stream"}
+    if not isinstance(resume, dict) or set(resume) != expected_keys or resume.get("strategy") != "stream_v2" \
+            or resume.get("pending") != []:
+        return None, _error("INVALID_CURSOR", "Byte cursor resume envelope is malformed")
+    plan_index_text = resume.get("plan_index")
+    try:
+        plan_index = int(plan_index_text, 10)
+    except (TypeError, ValueError):
+        return None, _error("INVALID_CURSOR", "Byte cursor plan index is malformed")
+    next_address = _addr_to_int(resume.get("next_address"))
+    coverage = _resume_coverage(resume.get("coverage"))
+    stream = resume.get("stream")
+    total_bytes = sum(size for _, size, _ in ranges)
+    if (not isinstance(plan_index_text, str) or str(plan_index) != plan_index_text
+            or plan_index < 0 or plan_index >= len(ranges) or next_address is None or coverage is None
+            or not isinstance(stream, dict)
+            or set(stream) != {"kind", "candidate_address", "carry_address", "carry_hex", "overlap"}
+            or stream.get("kind") != "bytes" or stream.get("overlap") != str(max(0, len(needle) - 1))):
+        return None, _error("INVALID_CURSOR", "Byte cursor resume state is malformed")
+    if (int(coverage["ranges_completed"]) > len(ranges)
+            or int(coverage["bytes_scanned"]) > total_bytes
+            or int(coverage["chunks_completed"]) > int(coverage["bytes_scanned"])):
+        return None, _error("INVALID_CURSOR", "Byte cursor cumulative coverage is invalid")
+    base, size, _ = ranges[plan_index]
+    if not (base <= next_address < base + size):
+        return None, _error("INVALID_CURSOR", "Byte cursor address is outside its plan range")
+    expected_bytes = sum(item_size for _, item_size, _ in ranges[:plan_index]) + (next_address - base)
+    if (int(coverage["ranges_completed"]) != plan_index
+            or int(coverage["bytes_scanned"]) != expected_bytes):
+        return None, _error("INVALID_CURSOR", "Byte cursor coverage does not match its plan position")
+    candidate = _addr_to_int(stream.get("candidate_address"))
+    carry_address = _addr_to_int(stream.get("carry_address"))
+    carry = _hex_to_bytes(stream.get("carry_hex")) if stream.get("carry_hex") else b""
+    if (candidate is None or carry_address is None or carry is None or len(carry) > max(0, len(needle) - 1)
+            or carry_address + len(carry) != next_address or candidate != carry_address):
+        return None, _error("INVALID_CURSOR", "Byte cursor carry invariant is invalid")
+    return (plan_index, next_address, candidate, carry, coverage), None
+
+
+def _scan_bytes_ranges(bridge: BridgeCall, ranges: list[tuple[int, int, str]], needle: bytes,
+                       limit: int, plan_metadata: dict[str, Any], resume: dict[str, Any] | None = None) -> tuple[
+                           list[dict[str, Any]], list[str], list[dict[str, str]],
+                           dict[str, Any], dict[str, Any]
+                       ] | dict[str, Any]:
+    if not needle or len(needle) > MAX_SCAN_PATTERN_BYTES:
+        return _error("RESOURCE_LIMIT", f"byte search pattern must be 1-{MAX_SCAN_PATTERN_BYTES} bytes")
+    if limit <= 0:
+        return _error("INVALID_PARAM", "byte scan result limit must be positive")
+    if not ranges:
+        return _error("NO_READABLE_RANGES", "Scan scope contains no readable ranges")
+    if resume:
+        restored, resume_error = _validate_byte_resume(resume, ranges, needle)
+        if resume_error:
+            return resume_error
+        assert restored is not None
+        start_index, cursor, candidate_floor, carry, cumulative = restored
+        carry_address = cursor - len(carry)
+    else:
+        start_index = 0
+        cursor = ranges[0][0]
+        candidate_floor = cursor
         carry = b""
-        range_failed = False
-        while cursor < range_end:
-            chunk_size = min(MAX_MEMORY_CHUNK, range_end - cursor)
-            attempted_chunks += 1
+        carry_address = cursor
+        cumulative = _empty_resume_coverage()
+
+    matches: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    failed_sources: list[str] = []
+    failure_details: list[dict[str, str]] = []
+    coverage = _scan_coverage(ranges, plan_metadata)
+    reads = 0
+    bytes_read = 0
+    ranges_completed = 0
+    outcome: dict[str, Any] = {"reason": "complete", "resume": None}
+
+    for index in range(start_index, len(ranges)):
+        base, size, label = ranges[index]
+        end = base + size
+        if index != start_index:
+            cursor = base
+            candidate_floor = base
+            carry = b""
+            carry_address = base
+        while cursor < end:
+            remaining_budget = MAX_SCAN_BYTES_PER_CALL - bytes_read
+            if reads >= MAX_SCAN_READS_PER_CALL or remaining_budget <= 0:
+                resume_state = {
+                    "strategy": "stream_v2", "plan_index": str(index),
+                    "next_address": _hex(cursor), "pending": [],
+                    "coverage": {
+                        "ranges_completed": str(int(cumulative["ranges_completed"]) + ranges_completed),
+                        "chunks_completed": str(int(cumulative["chunks_completed"]) + reads),
+                        "bytes_scanned": str(int(cumulative["bytes_scanned"]) + bytes_read),
+                    },
+                    "stream": {
+                        "kind": "bytes", "candidate_address": _hex(candidate_floor),
+                        "carry_address": _hex(carry_address), "carry_hex": _bytes_to_hex(carry),
+                        "overlap": str(max(0, len(needle) - 1)),
+                    },
+                }
+                outcome = {"reason": "budget", "resume": resume_state}
+                break
+            chunk_size = min(MAX_MEMORY_CHUNK, end - cursor, remaining_budget)
             chunk, chunk_error = _read_memory_bytes_checked(
                 bridge, cursor, chunk_size, f"search bytes at {_hex(cursor)}"
             )
+            reads += 1
             if chunk_error:
-                failed_chunks += 1
-                if len(failed_sources) < MAX_FAILED_SOURCES:
-                    failed_sources.append(f"read_memory:{_hex(cursor)}")
-                range_failed = True
-                carry = b""
-                cursor += chunk_size
-                continue
+                source, detail = _scan_failure("read_memory", cursor, chunk_size, chunk_error)
+                failed_sources.append(source)
+                failure_details.append(detail)
+                coverage["failed_chunks"] = 1
+                coverage["failed_intervals"] = failure_details
+                outcome = {"reason": "read_failure", "resume": None}
+                break
             assert chunk is not None
-            read_chunks += 1
             bytes_read += len(chunk)
             scan = carry + chunk
-            scan_base = cursor - len(carry)
+            scan_base = carry_address
             position = scan.find(needle)
             while position >= 0:
                 address = scan_base + position
-                if minimum_match <= address < range_end and address not in seen:
+                if candidate_floor <= address < end and address not in seen:
                     seen.add(address)
                     matches.append({"addr": _hex(address), "module": label})
                     if len(matches) >= limit:
-                        exhausted = False
+                        outcome = {"reason": "result_limit", "resume": None}
                         break
                 position = scan.find(needle, position + 1)
-            if not exhausted:
+            if outcome["reason"] != "complete":
                 break
-            carry = scan[-overlap:] if overlap else b""
             cursor += chunk_size
-        if exhausted and not range_failed:
-            coverage["ranges_completed"] += 1
-        if not exhausted:
+            overlap = min(max(0, len(needle) - 1), len(scan))
+            carry = scan[-overlap:] if overlap else b""
+            carry_address = cursor - len(carry)
+            candidate_floor = carry_address
+        if outcome["reason"] != "complete":
             break
-
-    coverage["chunks_read"] = read_chunks
-    coverage["failed_chunks"] = failed_chunks
-    coverage["failed_sources_truncated"] = failed_chunks > len(failed_sources)
-    coverage["bytes_read"] = str(bytes_read)
-    coverage["complete"] = exhausted and failed_chunks == 0
-    if attempted_chunks and read_chunks == 0 and failed_chunks:
-        return _error("READ_FAILED", "All selected memory search reads failed", failed_sources=failed_sources)
-    return matches, failed_sources, coverage, exhausted
+        ranges_completed += 1
+        carry = b""
+    coverage.update({
+        "ranges_completed": min(len(ranges), int(cumulative["ranges_completed"]) + ranges_completed),
+        "chunks_read": reads,
+        "bytes_read": str(bytes_read),
+        "complete": outcome["reason"] == "complete" and not failed_sources,
+    })
+    if failed_sources and not matches:
+        return _error(
+            "READ_FAILED", "Required byte scan coverage failed before any result was collected",
+            failed_sources=failed_sources, failed_intervals=failure_details, retry_required=True,
+        )
+    return matches, failed_sources, failure_details, coverage, outcome
 
 
 class _StreamingStringExtractor:
+    PREVIEW_LIMIT = 256
+
     def __init__(self, min_length: int, emit: Callable[[dict[str, Any]], None],
-                 normalized_query: str = ""):
+                 normalized_query: str = "", state: dict[str, Any] | None = None):
         self.min_length = min_length
         self.emit = emit
         self.query = normalized_query
         self.ascii_run: dict[str, Any] | None = None
-        self.wide_runs: dict[int, dict[str, Any] | None] = {0: None, 1: None}
-        self.pending: dict[int, tuple[int, int] | None] = {0: None, 1: None}
+        self.utf16_run: dict[str, Any] | None = None
+        self.pending_byte: tuple[int, int] | None = None
+        self.pending_high: tuple[int, int, int, int] | None = None
+        self.stop_requested = False
+        if state is not None:
+            self._restore(state)
 
     def _new_run(self, start: int) -> dict[str, Any]:
-        return {
-            "start": start,
-            "length": 0,
-            "preview": [],
-            "normalized_tail": "",
-            "matched": not self.query,
-            "zero_low": 0,
-            "zero_high": 0,
-            "ascii_pairs": 0,
-        }
+        return {"start": start, "length": 0, "byte_length": 0, "preview": [],
+                "normalized_tail": "", "matched": not self.query,
+                "zero_low": 0, "zero_high": 0, "ascii_pairs": 0}
 
-    def _append(self, run: dict[str, Any], char: str, low: int, high: int) -> None:
+    def _append(self, run: dict[str, Any], char: str, units: list[tuple[int, int]]) -> None:
         run["length"] += 1
-        if len(run["preview"]) < 512:
+        run["byte_length"] += len(units) * 2
+        if len(run["preview"]) < self.PREVIEW_LIMIT:
             run["preview"].append(char)
-        if low == 0:
-            run["zero_low"] += 1
-        if high == 0:
-            run["zero_high"] += 1
-        if 0x20 <= low < 0x7F and 0x20 <= high < 0x7F:
-            run["ascii_pairs"] += 1
+        for low, high in units:
+            run["zero_low"] += int(low == 0)
+            run["zero_high"] += int(high == 0)
+            run["ascii_pairs"] += int(0x20 <= low < 0x7F and 0x20 <= high < 0x7F)
         if self.query and not run["matched"]:
-            normalized = _normalize_search_text(char)
-            combined = run["normalized_tail"] + normalized
+            combined = run["normalized_tail"] + _normalize_search_text(char)
             if self.query in combined:
                 run["matched"] = True
             keep = max(0, len(self.query) - 1)
             run["normalized_tail"] = combined[-keep:] if keep else ""
 
-    def _finish_run(self, run: dict[str, Any] | None, encoding: str,
-                    emit_partial: bool, terminated: bool = False) -> None:
-        if not emit_partial or not run or run["length"] < self.min_length or not run["matched"]:
+    def _finish(self, run: dict[str, Any] | None, encoding: str,
+                emit_run: bool, terminated: bool) -> None:
+        if not emit_run or not run or run["length"] < self.min_length or not run["matched"]:
             return
         if encoding == "utf-16-le":
-            length = run["length"]
-            if run["zero_low"] * 2 > length and run["zero_high"] * 2 < length:
+            units = max(1, run["byte_length"] // 2)
+            if run["zero_low"] * 2 > units and run["zero_high"] * 2 < units:
                 return
-            if run["ascii_pairs"] * 2 > length and run["zero_high"] * 2 < length:
+            if run["ascii_pairs"] * 2 > units and run["zero_high"] * 2 < units:
                 return
-            byte_length = length * 2
-        else:
-            byte_length = run["length"]
         self.emit({
-            "addr": _hex(run["start"]),
-            "text": "".join(run["preview"]),
-            "length": run["length"],
-            "encoding": encoding,
-            "byte_length": byte_length,
-            "text_truncated": run["length"] > len(run["preview"]),
-            "terminated": terminated,
+            "addr": _hex(run["start"]), "text": "".join(run["preview"]),
+            "length": run["length"], "encoding": encoding,
+            "byte_length": run["byte_length"] if encoding == "utf-16-le" else run["length"],
+            "text_truncated": run["length"] > len(run["preview"]), "terminated": terminated,
         })
 
-    def _consume_wide(self, alignment: int, start: int, low: int, high: int) -> None:
-        try:
-            char = bytes((low, high)).decode("utf-16-le")
-        except UnicodeDecodeError:
-            char = ""
-        category = unicodedata.category(char) if char else "Cn"
-        valid = bool(char and char != "\x00" and char.isprintable() and not category.startswith("C"))
-        if not valid:
-            self._finish_run(self.wide_runs[alignment], "utf-16-le", True, True)
-            self.wide_runs[alignment] = None
+    def _consume_unit(self, address: int, low: int, high: int) -> None:
+        unit = low | (high << 8)
+        if self.pending_high is not None:
+            high_address, high_unit, high_low, high_high = self.pending_high
+            if 0xDC00 <= unit <= 0xDFFF:
+                codepoint = 0x10000 + ((high_unit - 0xD800) << 10) + (unit - 0xDC00)
+                char = chr(codepoint)
+                if self.utf16_run is None:
+                    self.utf16_run = self._new_run(high_address)
+                self._append(self.utf16_run, char, [(high_low, high_high), (low, high)])
+                self.pending_high = None
+                return
+            self._finish(self.utf16_run, "utf-16-le", True, True)
+            self.utf16_run = None
+            self.pending_high = None
+        if 0xD800 <= unit <= 0xDBFF:
+            self.pending_high = (address, unit, low, high)
             return
-        run = self.wide_runs[alignment]
-        if run is None:
-            run = self._new_run(start)
-            self.wide_runs[alignment] = run
-        self._append(run, char, low, high)
+        if 0xDC00 <= unit <= 0xDFFF or unit == 0:
+            self._finish(self.utf16_run, "utf-16-le", True, True)
+            self.utf16_run = None
+            return
+        char = chr(unit)
+        category = unicodedata.category(char)
+        if not char.isprintable() or category.startswith("C"):
+            self._finish(self.utf16_run, "utf-16-le", True, True)
+            self.utf16_run = None
+            return
+        if self.utf16_run is None:
+            self.utf16_run = self._new_run(address)
+        self._append(self.utf16_run, char, [(low, high)])
 
-    def feed(self, base: int, raw: bytes) -> None:
+    def feed(self, base: int, raw: bytes) -> int:
+        consumed = 0
         for offset, byte in enumerate(raw):
             address = base + offset
+            consumed = offset + 1
             if 0x20 <= byte < 0x7F or byte in (0x09, 0x0A, 0x0D):
                 if self.ascii_run is None:
                     self.ascii_run = self._new_run(address)
-                self._append(self.ascii_run, chr(byte), byte, 0)
+                self.ascii_run["length"] += 1
+                self.ascii_run["byte_length"] += 1
+                if len(self.ascii_run["preview"]) < self.PREVIEW_LIMIT:
+                    self.ascii_run["preview"].append(chr(byte))
+                if self.query and not self.ascii_run["matched"]:
+                    combined = self.ascii_run["normalized_tail"] + _normalize_search_text(chr(byte))
+                    if self.query in combined:
+                        self.ascii_run["matched"] = True
+                    keep = max(0, len(self.query) - 1)
+                    self.ascii_run["normalized_tail"] = combined[-keep:] if keep else ""
             else:
-                self._finish_run(self.ascii_run, "ascii", True, True)
+                self._finish(self.ascii_run, "ascii", True, True)
                 self.ascii_run = None
 
-            for alignment in (0, 1):
-                pending = self.pending[alignment]
-                if pending is not None and pending[0] + 1 == address:
-                    self._consume_wide(alignment, pending[0], pending[1], byte)
-                    self.pending[alignment] = None
-            alignment = address & 1
-            self.pending[alignment] = (address, byte)
+            if address % 2 == 0:
+                self.pending_byte = (address, byte)
+            elif self.pending_byte is not None and self.pending_byte[0] + 1 == address:
+                pending_address, low = self.pending_byte
+                self.pending_byte = None
+                self._consume_unit(pending_address, low, byte)
+            if self.stop_requested:
+                break
+        return consumed
 
-    def reset(self, emit_partial: bool) -> None:
-        self._finish_run(self.ascii_run, "ascii", emit_partial)
+    @staticmethod
+    def _serialize_run(run: dict[str, Any] | None) -> dict[str, Any] | None:
+        if run is None:
+            return None
+        return {**run, "start": _hex(run["start"]), "preview": "".join(run["preview"])}
+
+    def serialize(self) -> dict[str, Any]:
+        return {
+            "kind": "strings",
+            "ascii": self._serialize_run(self.ascii_run),
+            "utf16": self._serialize_run(self.utf16_run),
+            "pending_byte": ([_hex(self.pending_byte[0]), str(self.pending_byte[1])]
+                             if self.pending_byte else None),
+            "pending_high": ([_hex(self.pending_high[0]), str(self.pending_high[1]),
+                              str(self.pending_high[2]), str(self.pending_high[3])]
+                             if self.pending_high else None),
+        }
+
+    def _restore_run(self, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        required = {"start", "length", "byte_length", "preview", "normalized_tail", "matched",
+                    "zero_low", "zero_high", "ascii_pairs"}
+        if not isinstance(value, dict) or set(value) != required:
+            raise ValueError("run shape")
+        start = _addr_to_int(value["start"])
+        numeric = [value[key] for key in ("length", "byte_length", "zero_low", "zero_high", "ascii_pairs")]
+        if (start is None or any(isinstance(item, bool) or not isinstance(item, int) or item < 0 for item in numeric)
+                or value["length"] <= 0 or value["byte_length"] <= 0
+                or not isinstance(value["preview"], str) or len(value["preview"]) > self.PREVIEW_LIMIT
+                or len(value["preview"]) > value["length"]
+                or not isinstance(value["normalized_tail"], str)
+                or len(value["normalized_tail"]) > max(0, len(self.query) - 1)
+                or not isinstance(value["matched"], bool)
+                or (not self.query and value["matched"] is not True)):
+            raise ValueError("run invariant")
+        return {**value, "start": start, "preview": list(value["preview"])}
+
+    def _restore(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict) or set(state) != {"kind", "ascii", "utf16", "pending_byte", "pending_high"} \
+                or state.get("kind") != "strings":
+            raise ValueError("string state shape")
+        self.ascii_run = self._restore_run(state["ascii"])
+        self.utf16_run = self._restore_run(state["utf16"])
+        if self.ascii_run is not None and self.ascii_run["byte_length"] != self.ascii_run["length"]:
+            raise ValueError("ascii run invariant")
+        if self.utf16_run is not None:
+            length = self.utf16_run["length"]
+            byte_length = self.utf16_run["byte_length"]
+            units = byte_length // 2
+            if (byte_length % 2 or byte_length < length * 2 or byte_length > length * 4
+                    or self.utf16_run["zero_low"] > units
+                    or self.utf16_run["zero_high"] > units
+                    or self.utf16_run["ascii_pairs"] > units):
+                raise ValueError("utf16 run invariant")
+        pending_byte = state["pending_byte"]
+        if pending_byte is not None:
+            if (not isinstance(pending_byte, list) or len(pending_byte) != 2
+                    or _addr_to_int(pending_byte[0]) is None or not str(pending_byte[1]).isdigit()
+                    or not 0 <= int(pending_byte[1]) <= 255):
+                raise ValueError("pending byte")
+            self.pending_byte = (_addr_to_int(pending_byte[0]) or 0, int(pending_byte[1]))
+        pending_high = state["pending_high"]
+        if pending_high is not None:
+            if (not isinstance(pending_high, list) or len(pending_high) != 4
+                    or _addr_to_int(pending_high[0]) is None
+                    or any(not isinstance(item, str) or not item.isdigit() for item in pending_high[1:])):
+                raise ValueError("pending high")
+            values = [int(item) for item in pending_high[1:]]
+            if not (0xD800 <= values[0] <= 0xDBFF and 0 <= values[1] <= 255 and 0 <= values[2] <= 255):
+                raise ValueError("pending high invariant")
+            self.pending_high = (_addr_to_int(pending_high[0]) or 0, *values)
+
+    def finish_component(self) -> None:
+        self._finish(self.ascii_run, "ascii", True, False)
+        self._finish(self.utf16_run, "utf-16-le", True, False)
         self.ascii_run = None
-        for alignment in (0, 1):
-            self._finish_run(self.wide_runs[alignment], "utf-16-le", emit_partial)
-            self.wide_runs[alignment] = None
-            self.pending[alignment] = None
+        self.utf16_run = None
+        self.pending_byte = None
+        self.pending_high = None
+
+    def discard(self) -> None:
+        self.ascii_run = None
+        self.utf16_run = None
+        self.pending_byte = None
+        self.pending_high = None
 
 
 def _string_key(item: dict[str, Any]) -> tuple[int, str, int] | None:
@@ -1048,74 +1378,297 @@ def _parse_string_cursor_key(value: Any) -> tuple[int, str, int] | None:
     return address, encoding, byte_length
 
 
-def _scan_string_ranges(bridge: BridgeCall, ranges: list[tuple[int, int, str]], min_length: int,
-                        limit: int, last_key: tuple[int, str, int] | None = None,
-                        normalized_query: str = "") -> tuple[
-                            list[dict[str, Any]], list[str], dict[str, Any]
-                        ] | dict[str, Any]:
-    selected: list[tuple[tuple[int, str, int], dict[str, Any]]] = []
-    selected_keys: set[tuple[int, str, int]] = set()
+def _string_record_valid(item: Any, ranges: list[tuple[int, int, str]],
+                         min_length: int) -> bool:
+    required = {
+        "addr", "text", "length", "encoding", "byte_length", "text_truncated", "terminated",
+    }
+    if not isinstance(item, dict) or not required <= set(item) or set(item) - required - {"module"}:
+        return False
+    address = _addr_to_int(item.get("addr"))
+    text = item.get("text")
+    length = item.get("length")
+    byte_length = item.get("byte_length")
+    encoding = item.get("encoding")
+    if (address is None or not isinstance(text, str) or len(text) > _StreamingStringExtractor.PREVIEW_LIMIT
+            or isinstance(length, bool) or not isinstance(length, int) or length < min_length
+            or isinstance(byte_length, bool) or not isinstance(byte_length, int) or byte_length <= 0
+            or encoding not in {"ascii", "utf-16-le"}
+            or not isinstance(item.get("text_truncated"), bool)
+            or not isinstance(item.get("terminated"), bool)
+            or ("module" in item and not isinstance(item.get("module"), str))):
+        return False
+    if item["text_truncated"] != (length > len(text)) or len(text) > length:
+        return False
+    if encoding == "ascii" and byte_length != length:
+        return False
+    if encoding == "utf-16-le" and (
+            byte_length % 2 or byte_length < length * 2 or byte_length > length * 4):
+        return False
+    return any(base <= address and address + byte_length <= base + size for base, size, _ in ranges)
+
+
+def _string_stream_resume(plan_index: int, next_address: int, pending: list[dict[str, Any]],
+                          coverage: dict[str, str], extractor: _StreamingStringExtractor) -> dict[str, Any]:
+    return {
+        "strategy": "stream_v2",
+        "plan_index": str(plan_index),
+        "next_address": _hex(next_address),
+        "pending": deepcopy(pending),
+        "coverage": dict(coverage),
+        "stream": extractor.serialize(),
+    }
+
+
+def _validate_string_resume(
+        resume: Any, ranges: list[tuple[int, int, str]], min_length: int,
+        normalized_query: str, pending_limit: int,
+        ) -> tuple[
+            tuple[int, int, list[dict[str, Any]], dict[str, str], dict[str, Any]] | None,
+            dict[str, Any] | None,
+        ]:
+    expected_keys = {"strategy", "plan_index", "next_address", "pending", "coverage", "stream"}
+    if (not isinstance(resume, dict) or set(resume) != expected_keys
+            or resume.get("strategy") != "stream_v2"):
+        return None, _error("INVALID_CURSOR", "String cursor resume envelope is malformed")
+    plan_index_text = resume.get("plan_index")
+    if not isinstance(plan_index_text, str) or not plan_index_text.isdigit():
+        return None, _error("INVALID_CURSOR", "String cursor plan index is malformed")
+    plan_index = int(plan_index_text, 10)
+    if str(plan_index) != plan_index_text or plan_index < 0 or plan_index > len(ranges):
+        return None, _error("INVALID_CURSOR", "String cursor plan index is out of range")
+    next_address = _addr_to_int(resume.get("next_address"))
+    coverage = _resume_coverage(resume.get("coverage"))
+    pending = resume.get("pending")
+    if (next_address is None or coverage is None or not isinstance(pending, list)
+            or len(pending) > pending_limit
+            or any(not _string_record_valid(item, ranges, min_length) for item in pending)):
+        return None, _error("INVALID_CURSOR", "String cursor resume metadata is malformed")
+    total_bytes = sum(size for _, size, _ in ranges)
+    if (int(coverage["ranges_completed"]) > len(ranges)
+            or int(coverage["bytes_scanned"]) > total_bytes
+            or int(coverage["chunks_completed"]) > int(coverage["bytes_scanned"])):
+        return None, _error("INVALID_CURSOR", "String cursor cumulative coverage is invalid")
+    pending_keys = [_string_key(item) for item in pending]
+    if len(set(pending_keys)) != len(pending_keys):
+        return None, _error("INVALID_CURSOR", "String cursor contains duplicate pending records")
+
+    if plan_index == len(ranges):
+        expected_address = ranges[-1][0] + ranges[-1][1]
+        if next_address != expected_address:
+            return None, _error("INVALID_CURSOR", "Terminal string cursor address is invalid")
+        expected_bytes = total_bytes
+    else:
+        base, size, _ = ranges[plan_index]
+        if not (base <= next_address <= base + size):
+            return None, _error("INVALID_CURSOR", "String cursor address is outside its plan range")
+        expected_bytes = sum(item_size for _, item_size, _ in ranges[:plan_index]) + (next_address - base)
+        if any((_addr_to_int(item.get("addr")) or 0) + int(item["byte_length"]) > next_address
+               for item in pending):
+            return None, _error("INVALID_CURSOR", "Pending string record is ahead of extractor state")
+    if (int(coverage["ranges_completed"]) != plan_index
+            or int(coverage["bytes_scanned"]) != expected_bytes):
+        return None, _error("INVALID_CURSOR", "String cursor coverage does not match its plan position")
+
+    try:
+        probe = _StreamingStringExtractor(min_length, lambda _item: None, normalized_query,
+                                          resume.get("stream"))
+    except (TypeError, ValueError):
+        return None, _error("INVALID_CURSOR", "String cursor extractor state is malformed")
+    state = probe.serialize()
+    if plan_index == len(ranges):
+        if any(state.get(key) is not None for key in ("ascii", "utf16", "pending_byte", "pending_high")):
+            return None, _error("INVALID_CURSOR", "Terminal string cursor has unfinished extractor state")
+        return (plan_index, next_address, deepcopy(pending), coverage, state), None
+
+    ascii_run = probe.ascii_run
+    active_base, _, _ = ranges[plan_index]
+    if ascii_run is not None:
+        if (ascii_run["start"] < active_base
+                or ascii_run["start"] + ascii_run["byte_length"] != next_address):
+            return None, _error("INVALID_CURSOR", "String cursor ASCII run is not contiguous")
+    unit_end = next_address
+    if probe.pending_byte is not None:
+        byte_address, _ = probe.pending_byte
+        if byte_address % 2 or byte_address + 1 != next_address:
+            return None, _error("INVALID_CURSOR", "String cursor pending UTF-16 byte is invalid")
+        unit_end -= 1
+    if probe.pending_high is not None:
+        high_address = probe.pending_high[0]
+        if high_address % 2 or high_address + 2 != unit_end:
+            return None, _error("INVALID_CURSOR", "String cursor pending surrogate is invalid")
+        expected_utf16_end = high_address
+    else:
+        expected_utf16_end = unit_end
+    if probe.utf16_run is not None:
+        if (probe.utf16_run["start"] < active_base
+                or probe.utf16_run["start"] + probe.utf16_run["byte_length"] != expected_utf16_end):
+            return None, _error("INVALID_CURSOR", "String cursor UTF-16 run is not contiguous")
+    return (plan_index, next_address, deepcopy(pending), coverage, state), None
+
+
+def _scan_string_ranges(
+        bridge: BridgeCall, ranges: list[tuple[int, int, str]], min_length: int,
+        limit: int, plan_metadata: dict[str, Any], normalized_query: str = "",
+        resume: dict[str, Any] | None = None,
+        ) -> tuple[
+            list[dict[str, Any]], list[str], list[dict[str, str]],
+            dict[str, Any], dict[str, Any],
+        ] | dict[str, Any]:
+    if not ranges:
+        return _error("NO_READABLE_RANGES", "Scan scope contains no readable ranges")
+    if len(normalized_query) > MAX_SCAN_QUERY_CHARS:
+        return _error(
+            "RESOURCE_LIMIT",
+            f"normalized string query exceeds {MAX_SCAN_QUERY_CHARS} characters",
+        )
+    if limit <= 0:
+        return _error("INVALID_PARAM", "string scan result limit must be positive")
+
+    if resume:
+        restored, resume_error = _validate_string_resume(
+            resume, ranges, min_length, normalized_query, limit,
+        )
+        if resume_error:
+            return resume_error
+        assert restored is not None
+        start_index, cursor, pending, cumulative, extractor_state = restored
+    else:
+        start_index = 0
+        cursor = ranges[0][0]
+        pending = []
+        cumulative = _empty_resume_coverage()
+        extractor_state = None
+
+    records = deepcopy(pending)
+    seen = {_string_key(item) for item in records}
+    failed_sources: list[str] = []
+    failure_details: list[dict[str, str]] = []
+    coverage = _scan_coverage(ranges, plan_metadata)
+    reads = 0
+    bytes_read = 0
+    bytes_consumed = 0
+    ranges_completed = 0
+    current_label = ranges[start_index][2] if start_index < len(ranges) else ""
+    extractor: _StreamingStringExtractor
 
     def collect(item: dict[str, Any]) -> None:
         key = _string_key(item)
-        if key is None or (last_key is not None and key <= last_key) or key in selected_keys:
+        if key is None or key in seen:
             return
-        position = bisect.bisect_left([candidate[0] for candidate in selected], key)
-        selected.insert(position, (key, item))
-        selected_keys.add(key)
-        if len(selected) > limit:
-            removed_key, _ = selected.pop()
-            selected_keys.remove(removed_key)
+        if current_label:
+            item["module"] = current_label
+        seen.add(key)
+        records.append(item)
+        if len(records) >= limit:
+            extractor.stop_requested = True
 
-    coverage = _scan_coverage(ranges)
-    failed_sources: list[str] = []
-    failed_chunks = 0
-    attempted_chunks = 0
-    read_chunks = 0
-    bytes_read = 0
-    for base, size, label in ranges:
-        def collect_labeled(item: dict[str, Any], range_label: str = label) -> None:
-            if range_label:
-                item["module"] = range_label
-            collect(item)
+    try:
+        extractor = _StreamingStringExtractor(
+            min_length, collect, normalized_query, extractor_state,
+        )
+    except (TypeError, ValueError):
+        return _error("INVALID_CURSOR", "String cursor extractor state is malformed")
 
-        extractor = _StreamingStringExtractor(min_length, collect_labeled, normalized_query)
-        offset = 0
-        range_failed = False
-        last_read_succeeded = False
-        while offset < size:
-            chunk_size = min(MAX_MEMORY_CHUNK, size - offset)
-            attempted_chunks += 1
+    outcome: dict[str, Any] = {"reason": "complete", "resume": None}
+    if len(records) >= limit:
+        outcome = {
+            "reason": "result_limit",
+            "resume": _string_stream_resume(start_index, cursor, [], cumulative, extractor),
+        }
+
+    for index in range(start_index, len(ranges)):
+        if outcome["reason"] != "complete":
+            break
+        base, size, current_label = ranges[index]
+        end = base + size
+        if index != start_index:
+            cursor = base
+            extractor = _StreamingStringExtractor(min_length, collect, normalized_query)
+        while cursor < end:
+            remaining_budget = MAX_SCAN_BYTES_PER_CALL - bytes_read
+            if reads >= MAX_SCAN_READS_PER_CALL or remaining_budget <= 0:
+                progress = {
+                    "ranges_completed": str(int(cumulative["ranges_completed"]) + ranges_completed),
+                    "chunks_completed": str(int(cumulative["chunks_completed"]) + reads),
+                    "bytes_scanned": str(int(cumulative["bytes_scanned"]) + bytes_consumed),
+                }
+                outcome = {
+                    "reason": "budget",
+                    "resume": _string_stream_resume(index, cursor, [], progress, extractor),
+                }
+                break
+            chunk_size = min(MAX_MEMORY_CHUNK, end - cursor, remaining_budget)
             chunk, chunk_error = _read_memory_bytes_checked(
-                bridge, base + offset, chunk_size, f"scan strings at {_hex(base + offset)}"
+                bridge, cursor, chunk_size, f"scan strings at {_hex(cursor)}"
             )
+            reads += 1
             if chunk_error:
-                failed_chunks += 1
-                if len(failed_sources) < MAX_FAILED_SOURCES:
-                    failed_sources.append(f"read_memory:{_hex(base + offset)}")
-                range_failed = True
-                last_read_succeeded = False
-                extractor.reset(False)
-                offset += chunk_size
-                continue
+                source, detail = _scan_failure("read_memory", cursor, chunk_size, chunk_error)
+                failed_sources.append(source)
+                failure_details.append(detail)
+                extractor.discard()
+                outcome = {"reason": "read_failure", "resume": None}
+                break
             assert chunk is not None
-            read_chunks += 1
             bytes_read += len(chunk)
-            last_read_succeeded = True
-            extractor.feed(base + offset, chunk)
-            offset += chunk_size
-        extractor.reset(last_read_succeeded)
-        if not range_failed:
-            coverage["ranges_completed"] += 1
+            consumed = extractor.feed(cursor, chunk)
+            cursor += consumed
+            bytes_consumed += consumed
+            if extractor.stop_requested:
+                extractor.stop_requested = False
+                progress = {
+                    "ranges_completed": str(int(cumulative["ranges_completed"]) + ranges_completed),
+                    "chunks_completed": str(int(cumulative["chunks_completed"]) + reads),
+                    "bytes_scanned": str(int(cumulative["bytes_scanned"]) + bytes_consumed),
+                }
+                outcome = {
+                    "reason": "result_limit",
+                    "resume": _string_stream_resume(index, cursor, [], progress, extractor),
+                }
+                break
+            if consumed != len(chunk):
+                return _error("INVALID_RESPONSE", "String extractor stopped without a continuation state")
+        if outcome["reason"] != "complete":
+            break
 
-    coverage["chunks_read"] = read_chunks
-    coverage["failed_chunks"] = failed_chunks
-    coverage["failed_sources_truncated"] = failed_chunks > len(failed_sources)
-    coverage["bytes_read"] = str(bytes_read)
-    coverage["complete"] = failed_chunks == 0
-    if attempted_chunks and read_chunks == 0 and failed_chunks:
-        return _error("READ_FAILED", "All selected string scan reads failed", failed_sources=failed_sources)
-    return [item for _, item in selected], failed_sources, coverage
+        extractor.finish_component()
+        ranges_completed += 1
+        next_index = index + 1
+        next_address = ranges[next_index][0] if next_index < len(ranges) else end
+        if extractor.stop_requested:
+            extractor.stop_requested = False
+            progress = {
+                "ranges_completed": str(int(cumulative["ranges_completed"]) + ranges_completed),
+                "chunks_completed": str(int(cumulative["chunks_completed"]) + reads),
+                "bytes_scanned": str(int(cumulative["bytes_scanned"]) + bytes_consumed),
+            }
+            outcome = {
+                "reason": "result_limit",
+                "resume": _string_stream_resume(next_index, next_address, [], progress, extractor),
+            }
+            break
+
+    total_ranges_completed = min(
+        len(ranges), int(cumulative["ranges_completed"]) + ranges_completed,
+    )
+    coverage.update({
+        "ranges_completed": total_ranges_completed,
+        "chunks_read": reads,
+        "bytes_read": str(bytes_read),
+        "failed_chunks": len(failure_details),
+        "failed_intervals": failure_details,
+        "complete": outcome["reason"] == "complete" and not failed_sources,
+    })
+    if failed_sources and not records:
+        return _error(
+            "READ_FAILED",
+            "Required string scan coverage failed before any result was collected",
+            failed_sources=failed_sources,
+            failed_intervals=failure_details,
+            retry_required=True,
+        )
+    return records, failed_sources, failure_details, coverage, outcome
 
 
 def _build_break_condition_expr(condition: str, conditions: Any, op: str) -> str | dict:
@@ -1334,6 +1887,59 @@ def _resolve_module_for(bridge: BridgeCall, addr: str) -> dict | None:
     return module
 
 
+def _resolve_module_for_evidence_checked(bridge: BridgeCall, addr: str) -> tuple[
+        dict[str, Any] | None, list[dict[str, str]]]:
+    source = f"get_modules:{addr}"
+    modules_result = get_modules(bridge)
+    if not modules_result.get("ok"):
+        return None, [_resolver_failure(source, modules_result)]
+    modules_data = _raw_data(modules_result)
+    modules = modules_data.get("modules") if isinstance(modules_data, dict) else None
+    address = _addr_to_int(addr)
+    if not isinstance(modules, list) or address is None:
+        return None, [{
+            "source": source,
+            "code": "INVALID_RESPONSE",
+            "message": "module resolver returned no valid module list",
+        }]
+    for index, module in enumerate(modules):
+        if not isinstance(module, dict):
+            return None, [{
+                "source": source,
+                "code": "INVALID_RESPONSE",
+                "message": f"module resolver entry {index} is not an object",
+            }]
+        base = _addr_to_int(module.get("base"))
+        size = _addr_to_int(module.get("size"))
+        if base is None or size is None or size <= 0 or base > MAX_X64_ADDRESS - (size - 1):
+            return None, [{
+                "source": source,
+                "code": "INVALID_RESPONSE",
+                "message": f"module resolver entry {index} has invalid base/size",
+            }]
+        if not (base <= address < base + size):
+            continue
+        selected = dict(module)
+        selected["rva"] = _hex(address - base)
+        info_source = f"get_module_info:{_hex(base)}"
+        info_result = get_module_info(bridge, addr=_hex(base))
+        if not info_result.get("ok"):
+            return selected, [_resolver_failure(info_source, info_result)]
+        info_data = _raw_data(info_result)
+        if (not isinstance(info_data, dict) or _addr_to_int(info_data.get("base")) != base
+                or (_addr_to_int(info_data.get("size")) or 0) <= 0
+                or not isinstance(info_data.get("name"), str) or not info_data.get("name")):
+            return selected, [{
+                "source": info_source,
+                "code": "INVALID_RESPONSE",
+                "message": "module metadata resolver returned malformed data",
+            }]
+        selected.update(info_data)
+        selected["rva"] = _hex(address - base)
+        return selected, []
+    return None, []
+
+
 def _resolve_module_for_checked(bridge: BridgeCall, addr: str) -> tuple[dict | None, list[str]]:
     modules_result = get_modules(bridge)
     modules_list = _raw_data(modules_result)
@@ -1370,6 +1976,51 @@ def _resolve_module_for_checked(bridge: BridgeCall, addr: str) -> tuple[dict | N
 def _resolve_page_for(bridge: BridgeCall, addr: str) -> dict | None:
     page, _ = _resolve_page_for_checked(bridge, addr)
     return page
+
+
+def _resolve_page_for_evidence_checked(bridge: BridgeCall, addr: str) -> tuple[
+        dict[str, Any] | None, list[dict[str, str]]]:
+    source = f"get_memory_map:{addr}"
+    memory_map = get_memory_map(bridge)
+    if not memory_map.get("ok"):
+        return None, [_resolver_failure(source, memory_map)]
+    pages_data = _raw_data(memory_map)
+    pages = pages_data.get("pages") if isinstance(pages_data, dict) else None
+    address = _addr_to_int(addr)
+    if not isinstance(pages, list) or address is None:
+        return None, [{
+            "source": source,
+            "code": "INVALID_RESPONSE",
+            "message": "page resolver returned no valid page list",
+        }]
+    for index, page in enumerate(pages):
+        if not isinstance(page, dict):
+            return None, [{
+                "source": source,
+                "code": "INVALID_RESPONSE",
+                "message": f"page resolver entry {index} is not an object",
+            }]
+        base = _addr_to_int(page.get("base"))
+        size = _addr_to_int(page.get("size"))
+        protect = _addr_to_int(page.get("protect"))
+        state = _addr_to_int(page.get("state"))
+        if (base is None or size is None or size <= 0 or protect is None or state is None
+                or base > MAX_X64_ADDRESS - (size - 1)):
+            return None, [{
+                "source": source,
+                "code": "INVALID_RESPONSE",
+                "message": f"page resolver entry {index} has invalid metadata",
+            }]
+        if base <= address < base + size:
+            return {
+                "base": _hex(base),
+                "size": _hex(size),
+                "state": _hex(state),
+                "protect": _hex(protect),
+                "type": str(page.get("type")),
+                "info": str(page.get("info") or ""),
+            }, []
+    return None, []
 
 
 def _resolve_page_for_checked(bridge: BridgeCall, addr: str) -> tuple[dict | None, list[str]]:
@@ -1599,13 +2250,25 @@ API_RULES: tuple[dict[str, Any], ...] = (
 )
 
 
+KNOWN_API_QUALIFIERS = frozenset({
+    "kernel32", "kernelbase", "ntdll", "user32", "advapi32", "ws2_32", "winhttp",
+    "wininet", "bcrypt", "crypt32", "shell32", "ole32", "oleaut32", "sechost",
+})
+
+
 def _normalize_api_name(name: Any) -> str:
     text = str(name or "").strip()
     if not text:
         return ""
-    for separator in ("!", "."):
-        if separator in text:
-            text = text.rsplit(separator, 1)[-1]
+    if "!" in text:
+        text = text.rsplit("!", 1)[-1]
+    elif "." in text:
+        qualifier, candidate = text.rsplit(".", 1)
+        normalized_qualifier = qualifier.casefold()
+        if normalized_qualifier.endswith(".dll"):
+            normalized_qualifier = normalized_qualifier[:-4]
+        if normalized_qualifier in KNOWN_API_QUALIFIERS:
+            text = candidate
     lowered = text.casefold()
     lowered = re.sub(r"@[0-9]+$", "", lowered)
     changed = True
@@ -1677,7 +2340,9 @@ def _string_signals(item: dict[str, Any], source: str) -> list[dict[str, Any]]:
             "match_method": method,
             "evidence": {
                 "source": source,
-                "address": item.get("addr") or item.get("ref"),
+                "address": item.get("string_address") or item.get("addr"),
+                "string_address": item.get("string_address") or item.get("addr"),
+                "instruction_address": item.get("instruction_address"),
                 "encoding": item.get("encoding"),
                 "text": text[:200],
             },
@@ -1717,6 +2382,36 @@ def _limited_named_items(items: list[Any], limit: int, addr_key: str) -> list[di
     return result
 
 
+def _memory_read_fact_error(read: Any, operation: str) -> dict[str, Any] | None:
+    if not isinstance(read, dict):
+        return _error("INVALID_RESPONSE", f"{operation}: memory read fact is missing")
+    required = {"method": str, "width": str, "available": bool, "scalar_available": bool}
+    malformed = [field for field, expected in required.items()
+                 if not isinstance(read.get(field), expected)]
+    width = _addr_to_int(read.get("width"))
+    if malformed or width is None or width > 64 or not read.get("method"):
+        return _error("INVALID_RESPONSE", f"{operation}: memory read fact is malformed",
+                      fields=malformed)
+    available = read["available"]
+    scalar_available = read["scalar_available"]
+    if scalar_available:
+        if not available or width <= 0 or width > 8 or _addr_to_int(read.get("scalar_value")) is None \
+                or read.get("byte_order") != "little":
+            return _error("INVALID_RESPONSE", f"{operation}: scalar read availability is inconsistent")
+    elif read.get("scalar_value") is not None or read.get("byte_order") is not None:
+        return _error("INVALID_RESPONSE", f"{operation}: unavailable scalar fields must be omitted")
+    if available:
+        raw = _hex_to_bytes(read.get("bytes")) if isinstance(read.get("bytes"), str) else None
+        if width <= 0 or raw is None or len(raw) != width:
+            return _error("INVALID_RESPONSE", f"{operation}: available memory bytes do not match width")
+    else:
+        if read.get("bytes") is not None:
+            return _error("INVALID_RESPONSE", f"{operation}: unavailable memory bytes must be omitted")
+        if not isinstance(read.get("limitation"), str) or not read.get("limitation"):
+            return _error("INVALID_RESPONSE", f"{operation}: unavailable memory read lacks a limitation")
+    return None
+
+
 def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] | None:
     if not isinstance(instruction, dict):
         return _error("INVALID_RESPONSE", f"{operation}: instruction is not an object")
@@ -1725,7 +2420,9 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
         "instruction": str,
         "mnemonic": str,
         "prefixes": list,
+        "instruction_type": str,
         "decoded": bool,
+        "size": str,
         "branch": bool,
         "call": bool,
         "branch_kind": str,
@@ -1740,8 +2437,22 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
             f"{operation}: structured instruction fields are missing or malformed",
             fields=malformed,
         )
-    if _addr_to_int(instruction.get("address")) is None:
-        return _error("INVALID_RESPONSE", f"{operation}: instruction address is malformed")
+    size = _addr_to_int(instruction.get("size"))
+    if (_addr_to_int(instruction.get("address")) is None or size is None
+            or (instruction["decoded"] is True and size <= 0)):
+        return _error("INVALID_RESPONSE", f"{operation}: instruction address/size is malformed")
+    bytes_ok = instruction.get("bytes_ok")
+    if bytes_ok is not None and not isinstance(bytes_ok, bool):
+        return _error("INVALID_RESPONSE", f"{operation}: instruction byte availability is malformed")
+    if size > 0 and size <= 32 and not isinstance(bytes_ok, bool):
+        return _error("INVALID_RESPONSE", f"{operation}: instruction byte availability is missing")
+    if bytes_ok is True:
+        raw_instruction = _hex_to_bytes(instruction.get("bytes")) \
+            if isinstance(instruction.get("bytes"), str) else None
+        if size <= 0 or raw_instruction is None or len(raw_instruction) != size:
+            return _error("INVALID_RESPONSE", f"{operation}: instruction bytes do not match size")
+    elif instruction.get("bytes") is not None:
+        return _error("INVALID_RESPONSE", f"{operation}: unavailable instruction bytes must be omitted")
     if any(not isinstance(prefix, str) for prefix in instruction["prefixes"]):
         return _error("INVALID_RESPONSE", f"{operation}: instruction prefixes are malformed")
     if instruction["branch_kind"] not in {"none", "branch", "call"}:
@@ -1753,24 +2464,63 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
     if instruction["branch_kind"] == "none" and instruction["branch"] is True:
         return _error("INVALID_RESPONSE", f"{operation}: branch and branch_kind disagree")
     if instruction["has_branch_target"]:
+        if not (instruction["call"] or instruction["branch"]):
+            return _error("INVALID_RESPONSE", f"{operation}: non-control instruction has a branch target")
         if _addr_to_int(instruction.get("branch_target")) is None:
             return _error("INVALID_RESPONSE", f"{operation}: direct branch target is missing")
+        if (instruction.get("branch_dest") is not None
+                and not _addresses_equal(instruction.get("branch_dest"), instruction.get("branch_target"))):
+            return _error("INVALID_RESPONSE", f"{operation}: branch target fields disagree")
     elif instruction.get("branch_target") is not None:
         return _error("INVALID_RESPONSE", f"{operation}: branch target is present without availability")
-    if any(not isinstance(operand, dict) for operand in instruction["operands"]):
-        return _error("INVALID_RESPONSE", f"{operation}: instruction operands are malformed")
-    for optional in ("immediate", "memory"):
-        if instruction.get(optional) is not None and not isinstance(instruction.get(optional), dict):
-            return _error("INVALID_RESPONSE", f"{operation}: {optional} fact is malformed")
+    for index, operand in enumerate(instruction["operands"]):
+        if not isinstance(operand, dict):
+            return _error("INVALID_RESPONSE", f"{operation}: operand {index} is not an object")
+        if (isinstance(operand.get("index"), bool) or operand.get("index") != index
+                or operand.get("type") not in {"normal", "memory"}
+                or not isinstance(operand.get("text"), str)
+                or not isinstance(operand.get("segment"), str)
+                or _addr_to_int(operand.get("constant")) is None):
+            return _error("INVALID_RESPONSE", f"{operation}: operand {index} is malformed")
+        if operand["type"] == "memory":
+            if _addr_to_int(operand.get("effective_address")) is None:
+                return _error("INVALID_RESPONSE", f"{operation}: memory operand {index} lacks effective address")
+            if (read_error := _memory_read_fact_error(operand.get("read"),
+                                                      f"{operation} operand {index}")):
+                return read_error
+        elif _addr_to_int(operand.get("value")) is None:
+            return _error("INVALID_RESPONSE", f"{operation}: normal operand {index} lacks snapshot value")
+
+    immediate = instruction.get("immediate")
+    if immediate is not None:
+        if (not isinstance(immediate, dict) or _addr_to_int(immediate.get("value")) is None
+                or (_addr_to_int(immediate.get("size")) or 0) <= 0):
+            return _error("INVALID_RESPONSE", f"{operation}: immediate fact is malformed")
+    memory = instruction.get("memory")
+    if memory is not None:
+        if (not isinstance(memory, dict) or not isinstance(memory.get("expression"), str)
+                or _addr_to_int(memory.get("displacement_or_address")) is None
+                or _addr_to_int(memory.get("size")) is None
+                or not isinstance(memory.get("has_displacement_metadata"), bool)):
+            return _error("INVALID_RESPONSE", f"{operation}: memory fact is malformed")
+        if memory.get("effective_address") is not None \
+                and _addr_to_int(memory.get("effective_address")) is None:
+            return _error("INVALID_RESPONSE", f"{operation}: memory effective address is malformed")
+        if (read_error := _memory_read_fact_error(memory.get("read"), f"{operation} memory")):
+            return read_error
     return None
 
 
 def _instruction_is_return(instruction: dict[str, Any]) -> bool:
-    return str(instruction.get("mnemonic") or "").casefold() in {"ret", "retn", "retf"}
+    return instruction.get("decoded") is True \
+        and str(instruction.get("mnemonic") or "").casefold() in {"ret", "retn", "retf"}
 
 
 def _structured_instruction_target(instruction: dict[str, Any]) -> tuple[
         str | None, str | None, list[str]]:
+    if instruction.get("decoded") is not True \
+            or not (instruction.get("call") is True or instruction.get("branch") is True):
+        return None, None, []
     if instruction.get("has_branch_target"):
         target = _addr_to_int(instruction.get("branch_target"))
         return (_hex(target), "branch_target", []) if target is not None else (None, None, [])
@@ -1807,6 +2557,8 @@ def _structured_instruction_target(instruction: dict[str, Any]) -> tuple[
 
 
 def _structured_instruction_references(instruction: dict[str, Any]) -> list[dict[str, str]]:
+    if instruction.get("decoded") is not True:
+        return []
     references: list[dict[str, str]] = []
     seen: set[int] = set()
 
@@ -1829,9 +2581,6 @@ def _structured_instruction_references(instruction: dict[str, Any]) -> list[dict
             continue
         if operand.get("type") == "memory":
             add(operand.get("effective_address"), f"operand[{index}].effective_address")
-        else:
-            add(operand.get("constant"), f"operand[{index}].constant")
-            add(operand.get("value"), f"operand[{index}].value")
     return references
 
 
@@ -1847,13 +2596,13 @@ def _structured_memory_observation(instruction: dict[str, Any]) -> dict[str, Any
         "effective_address": memory.get("effective_address"),
         "expression": memory.get("expression") or memory.get("text"),
         "size": memory.get("size"),
-        "read": memory.get("read"),
     }
     if str(instruction.get("mnemonic") or "").casefold() == "lea":
         result["instruction_access"] = "address_calculation"
-        result["limitation"] = "Bridge memory-read metadata is enrichment; LEA does not dereference memory."
+        result["limitation"] = "LEA does not dereference memory; bridge read enrichment was ignored."
     else:
         result["instruction_access"] = "memory_operand"
+        result["read"] = memory.get("read")
     return result
 
 
@@ -1869,11 +2618,11 @@ def _slim_instruction_fact(instruction: dict[str, Any]) -> dict[str, Any]:
         "prefixes": instruction.get("prefixes"),
         "decoded": decoded,
         "fact_confidence": "bridge_structured" if decoded else "unavailable",
-        "call": instruction.get("call"),
-        "branch": instruction.get("branch"),
-        "branch_kind": instruction.get("branch_kind"),
-        "operands": instruction.get("operands"),
-        "immediate": instruction.get("immediate"),
+        "call": instruction.get("call") if decoded else None,
+        "branch": instruction.get("branch") if decoded else None,
+        "branch_kind": instruction.get("branch_kind") if decoded else "unavailable",
+        "operands": instruction.get("operands") if decoded else [],
+        "immediate": instruction.get("immediate") if decoded else None,
         "memory": _structured_memory_observation(instruction) if decoded else None,
         "references": _structured_instruction_references(instruction) if decoded else [],
     }
@@ -1911,8 +2660,15 @@ def _resolve_exact_target_name(bridge: BridgeCall, target: str,
         resolved = (label, "get_label", failures)
         target_cache[target] = resolved
         return resolved
-    if not label_result.get("ok") and not (isinstance(label_data, dict) and label_data.get("label") == ""):
-        failures.append(_resolver_failure(f"get_label:{target}", label_result))
+    if not label_result.get("ok"):
+        if not (isinstance(label_data, dict) and label_data.get("label") == ""):
+            failures.append(_resolver_failure(f"get_label:{target}", label_result))
+    elif not isinstance(label_data, dict) or not isinstance(label_data.get("label"), str):
+        failures.append({
+            "source": f"get_label:{target}",
+            "code": "INVALID_RESPONSE",
+            "message": "label resolver returned malformed data",
+        })
 
     module_result = get_module_info(bridge, addr=target)
     module_data = _raw_data(module_result)
@@ -1936,8 +2692,15 @@ def _resolve_exact_target_name(bridge: BridgeCall, target: str,
         symbols_result = get_symbols(bridge, module_base)
         symbols_data = _raw_data(symbols_result)
         symbols = symbols_data.get("symbols") if isinstance(symbols_data, dict) else None
-        if not symbols_result.get("ok") or not isinstance(symbols, list):
+        if not symbols_result.get("ok"):
             failures.append(_resolver_failure(f"get_symbols:{module_base}", symbols_result))
+            symbol_cache[module_base] = None
+        elif not isinstance(symbols, list):
+            failures.append({
+                "source": f"get_symbols:{module_base}",
+                "code": "INVALID_RESPONSE",
+                "message": "symbol resolver returned no symbol list",
+            })
             symbol_cache[module_base] = None
         else:
             symbol_cache[module_base] = symbols
@@ -1962,19 +2725,24 @@ def _read_pointer(bridge: BridgeCall, addr: int) -> str | None:
     return _hex(int.from_bytes(raw[:8], "little"))
 
 
-def _describe_value(bridge: BridgeCall, value: Any, decode_string: bool = True) -> dict[str, Any]:
+def _describe_value_checked(bridge: BridgeCall, value: Any,
+                            decode_string: bool = True) -> tuple[
+                                dict[str, Any], list[dict[str, str]]]:
     addr = _addr_to_int(value)
     if addr is None:
-        return {"value": str(value)}
+        return {"value": str(value)}, []
 
     text = _hex(addr)
     result: dict[str, Any] = {"value": text}
-    module = _resolve_module_for(bridge, text)
+    failures: list[dict[str, str]] = []
+    module, module_failures = _resolve_module_for_evidence_checked(bridge, text)
+    failures.extend(module_failures)
     module_display = _build_module_display(module)
     if module_display:
         result["module"] = module_display
 
-    page = _resolve_page_for(bridge, text)
+    page, page_failures = _resolve_page_for_evidence_checked(bridge, text)
+    failures.extend(page_failures)
     executable_page = False
     if page:
         executable_page = _is_executable_page(page)
@@ -1984,8 +2752,19 @@ def _describe_value(bridge: BridgeCall, value: Any, decode_string: bool = True) 
             "info": page.get("info") or "",
         }
 
-    if decode_string and not executable_page:
-        raw = _read_memory_bytes(bridge, addr, min(512, MAX_MEMORY_CHUNK))
+    if decode_string and page and _is_readable_page(page) and not executable_page:
+        page_base = _addr_to_int(page.get("base")) if page else None
+        page_size = _addr_to_int(page.get("size")) if page else None
+        available = (page_base + page_size - addr) if page_base is not None and page_size is not None else 512
+        read_size = min(512, MAX_MEMORY_CHUNK, max(0, available))
+        if read_size:
+            raw, read_error = _read_memory_bytes_checked(
+                bridge, addr, read_size, f"describe value string probe at {text}",
+            )
+            if read_error:
+                failures.append(_resolver_failure(f"read_memory:string_probe:{text}", read_error))
+        else:
+            raw = None
     else:
         raw = None
     if raw:
@@ -1994,6 +2773,11 @@ def _describe_value(bridge: BridgeCall, value: Any, decode_string: bool = True) 
             encoding, text_value = decoded
             result["string"] = text_value[:300]
             result["encoding"] = encoding
+    return result, failures
+
+
+def _describe_value(bridge: BridgeCall, value: Any, decode_string: bool = True) -> dict[str, Any]:
+    result, _ = _describe_value_checked(bridge, value, decode_string)
     return result
 
 
@@ -2001,6 +2785,14 @@ def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[
         dict[str, Any] | None, dict[str, Any] | None, list[str], list[str]]:
     failed_sources: list[str] = []
     warnings: list[str] = []
+
+    def record_optional_failures(failures: list[dict[str, str]]) -> None:
+        for failure in failures:
+            failed_sources.append(f"{failure['source']}:{failure['code']}")
+            warnings.append(
+                f"Optional source failed: {failure['source']} ({failure['code']}): {failure['message']}"
+            )
+
     regs_r = get_registers(bridge)
     if not regs_r.get("ok"):
         return None, _remap_bridge_error(regs_r, "current call arguments registers"), [], []
@@ -2027,12 +2819,15 @@ def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[
         return None, fact_error, [], []
     assert isinstance(ins, dict)
     instruction = _slim_instruction_fact(ins)
-    is_call_site = ins["call"] is True
+    is_call_site = ins["decoded"] is True and ins["call"] is True
     if is_call_site:
         target_value, target_method, target_limitations = _structured_instruction_target(ins)
         warnings.extend(target_limitations)
         if target_value is not None:
-            target = _describe_value(bridge, target_value, decode_string=False)
+            target, value_failures = _describe_value_checked(
+                bridge, target_value, decode_string=False,
+            )
+            record_optional_failures(value_failures)
             target["method"] = target_method
             name, name_source, resolver_failures = _resolve_exact_target_name(bridge, target_value, {})
             if name:
@@ -2040,7 +2835,7 @@ def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[
                 target["name_source"] = name_source
             if resolver_failures:
                 target["resolution_errors"] = resolver_failures
-                failed_sources.extend(f"{item['source']}:{item['code']}" for item in resolver_failures)
+                record_optional_failures(resolver_failures)
                 warnings.append("Call target name resolution was incomplete; the structured target address is retained.")
         else:
             warnings.append("Indirect call target is unavailable from structured operands; no text fallback was used.")
@@ -2048,7 +2843,9 @@ def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[
     args: dict[str, Any] = {}
     for reg_name in ("rcx", "rdx", "r8", "r9"):
         if regs_d.get(reg_name) is not None:
-            args[reg_name] = _describe_value(bridge, regs_d.get(reg_name))
+            described, value_failures = _describe_value_checked(bridge, regs_d.get(reg_name))
+            args[reg_name] = described
+            record_optional_failures(value_failures)
 
     rsp = _addr_to_int(regs_d.get("rsp") or regs_d.get("esp"))
     stack: list[dict[str, Any]] = []
@@ -2062,15 +2859,22 @@ def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[
                 bridge, rsp + offset, 8, f"current call stack argument {idx + 5}"
             )
             if read_error:
-                failed_sources.append(f"read_memory:stack_arg_{idx + 5}:{_hex(rsp + offset)}")
+                failure = _resolver_failure(
+                    f"read_memory:stack_arg_{idx + 5}:{_hex(rsp + offset)}", read_error,
+                )
+                record_optional_failures([failure])
                 value = None
             else:
                 assert raw is not None
                 value = _hex(int.from_bytes(raw, "little"))
+            described_value = None
+            if value:
+                described_value, value_failures = _describe_value_checked(bridge, value)
+                record_optional_failures(value_failures)
             stack.append({
                 "index": idx + 5,
                 "addr": _hex(rsp + offset),
-                "value": _describe_value(bridge, value) if value else None,
+                "value": described_value,
             })
 
     data = {
@@ -2085,25 +2889,30 @@ def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[
     return data, None, failed_sources, list(dict.fromkeys(warnings))
 
 
-def _xref_summary(bridge: BridgeCall, addr: str, limit: int) -> list[dict[str, Any]]:
-    xr = get_xrefs(bridge, addr)
-    xr_data = _raw_data(xr)
-    raw_xrefs = xr_data.get("xrefs", []) if isinstance(xr_data, dict) else []
+def _xref_summary(bridge: BridgeCall, raw_xrefs: list[Any], limit: int) -> tuple[
+        list[dict[str, Any]], list[dict[str, str]]]:
     result: list[dict[str, Any]] = []
-    for xref in raw_xrefs if isinstance(raw_xrefs, list) else []:
-        if not isinstance(xref, dict):
+    failures: list[dict[str, str]] = []
+    for index, xref in enumerate(raw_xrefs):
+        if (not isinstance(xref, dict) or _addr_to_int(xref.get("addr")) is None
+                or not isinstance(xref.get("type", "unknown"), str)):
+            failures.append({
+                "source": f"get_xrefs:item:{index}",
+                "code": "INVALID_RESPONSE",
+                "message": "xref entry is malformed",
+            })
             continue
-        x_addr = xref.get("addr")
+        x_addr = _hex(_addr_to_int(xref["addr"]) or 0)
         entry = {"addr": x_addr, "type": xref.get("type", "unknown")}
-        if x_addr:
-            mod = _resolve_module_for(bridge, str(x_addr))
-            module_display = _build_module_display(mod)
-            if module_display:
-                entry["module"] = module_display
+        mod, module_failures = _resolve_module_for_evidence_checked(bridge, x_addr)
+        failures.extend(module_failures)
+        module_display = _build_module_display(mod)
+        if module_display:
+            entry["module"] = module_display
         result.append(entry)
         if len(result) >= limit:
             break
-    return result
+    return result, failures
 
 
 def _symbol_bounds_for_addr_checked(bridge: BridgeCall, addr: str) -> tuple[
@@ -2272,6 +3081,7 @@ def _stop_reason(bridge: BridgeCall, state: str, ip: str | None,
             if isinstance(instrs, list) and instrs and isinstance(instrs[0], dict):
                 instruction = instrs[0]
     if isinstance(instruction, dict) and not _instruction_fact_error(instruction, "stop reason") \
+            and instruction.get("decoded") is True \
             and str(instruction.get("mnemonic") or "").casefold() == "int3":
         return {
             "type": "trap_or_exception",

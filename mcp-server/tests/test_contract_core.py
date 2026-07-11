@@ -679,8 +679,17 @@ class SourceFailureTests(unittest.TestCase):
 
     def test_strings_total_read_failure_is_typed(self):
         self.bridge.queue_failure("read_memory", "READ_FAILED", "strings read failed")
+
+        def bridge_with_readable_page(command, params=None):
+            if command == "get_memory_map":
+                return ok({"pages": [{
+                    "base": "0x1000", "size": "0x4", "state": "0x1000",
+                    "protect": "0x4", "type": "0x20000", "info": "fixture",
+                }]})
+            return self.bridge(command, params)
+
         result = execute_agent_tool(
-            "strings", {"addr": "0x1000", "size": "4"}, self.bridge
+            "strings", {"addr": "0x1000", "size": "4"}, bridge_with_readable_page
         )
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "READ_FAILED")

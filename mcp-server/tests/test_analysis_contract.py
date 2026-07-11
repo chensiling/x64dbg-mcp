@@ -5,6 +5,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +18,8 @@ from agent_tools.common import (  # noqa: E402
     _CURSOR_BINDING_FIELDS,
     _decode_analysis_cursor,
     _encode_analysis_cursor,
+    _instruction_is_return,
+    _stop_reason,
 )
 
 
@@ -91,6 +94,7 @@ class AnalysisBridge:
         self.symbols: dict[str, list[dict]] = {}
         self.imports: dict[str, list[dict]] = {}
         self.exports: dict[str, list[dict]] = {}
+        self.xrefs: list[dict] = []
         self.fail_commands: dict[str, tuple[str, str]] = {}
         self.fail_read_addresses: set[int] = set()
         self.change_on_read: str | None = None
@@ -174,6 +178,10 @@ class AnalysisBridge:
                     self.event_seq = str(int(self.event_seq) + 1)
                 elif self.change_on_read == "generation":
                     self.target_generation = str(int(self.target_generation) + 1)
+                elif self.change_on_read == "state":
+                    self.state = "running"
+                elif self.change_on_read == "image":
+                    self.target_image = r"C:\Temp\replacement.exe"
             for base, region in self.memory_regions:
                 offset = address - base
                 if 0 <= offset and offset + size <= len(region):
@@ -185,7 +193,7 @@ class AnalysisBridge:
         if command == "get_function_info":
             return ok(copy.deepcopy(self.function))
         if command == "get_xrefs":
-            return ok({"xrefs": []})
+            return ok({"xrefs": copy.deepcopy(self.xrefs)})
         if command == "get_label":
             address = str(params["addr"])
             return ok({"addr": address, "label": self.labels.get(address, ""),
@@ -236,7 +244,14 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertIn("user_interface", categories)
         self.assertNotIn("network", [signal["category"] for signal in result["signals"]
                                      if signal["rule_id"].startswith("api.")])
-        self.assertTrue(any(item["ref"] == "0x110000" for item in result["data"]["string_refs"]))
+        self.assertTrue(any(item["string_address"] == "0x110000"
+                            and item["instruction_address"] == "0x100004"
+                            for item in result["data"]["string_refs"]))
+        url_signal = next(signal for signal in result["signals"]
+                          if signal["rule_id"] == "string.url.scheme")
+        self.assertEqual(url_signal["evidence"]["address"], "0x110000")
+        self.assertEqual(url_signal["evidence"]["string_address"], "0x110000")
+        self.assertEqual(url_signal["evidence"]["instruction_address"], "0x100004")
         serialized = json.dumps(result).casefold()
         for forbidden in ("suspicious", "malware", "behavior"):
             self.assertNotIn(forbidden, serialized)
@@ -269,6 +284,125 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertFalse(malformed["ok"])
         self.assertEqual(malformed["error"]["code"], "INVALID_RESPONSE")
 
+    def test_nested_memory_fact_invariants_are_required(self):
+        bridge = AnalysisBridge()
+        invalid_read = {
+            "method": "DbgMemRead", "width": "0x8", "available": True,
+            "scalar_available": True, "bytes": "0001020000000000", "byte_order": "little",
+        }
+        bridge.instructions = [instruction(
+            0x100000,
+            "call",
+            call=True,
+            operands=[{
+                "index": 0, "type": "memory", "text": "[rax]", "segment": "default",
+                "constant": "0x0", "effective_address": "0x101000", "read": invalid_read,
+            }],
+        )]
+
+        result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+        self.assertIn("scalar", result["error"]["message"])
+
+    def test_undecoded_control_flags_do_not_authorize_call_return_or_trap(self):
+        bridge = AnalysisBridge()
+        undecoded_call = instruction(
+            0x100000, "call", display="call 0x200100", call=True,
+            target=0x200100, decoded=False,
+        )
+        undecoded_ret = instruction(0x100001, "ret", display="ret", decoded=False)
+        bridge.instructions = [undecoded_call, undecoded_ret]
+
+        analysis = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+        self.assertTrue(analysis["ok"], analysis)
+        self.assertEqual(analysis["data"]["calls"], [])
+        self.assertEqual(analysis["data"]["returns"], [])
+        self.assertIsNone(analysis["data"]["disasm"][0]["call"])
+        self.assertEqual(analysis["data"]["disasm"][0]["fact_confidence"], "unavailable")
+        self.assertFalse(_instruction_is_return(undecoded_ret))
+
+        bridge.instructions = [undecoded_call]
+        current = execute_agent_tool("current_call_args", {"stack_args": "0"}, bridge)
+        self.assertTrue(current["ok"], current)
+        self.assertFalse(current["data"]["is_call_site"])
+
+        bridge.instructions = [instruction(0x100000, "int3", display="int3", decoded=False)]
+        reason = _stop_reason(bridge, "paused", "0x100000")
+        self.assertEqual(reason["type"], "unknown_paused")
+
+    def test_step_out_does_not_execute_an_undecoded_ret(self):
+        class StepOutBridge(AnalysisBridge):
+            def __call__(self, command: str, params: dict | None = None):
+                if command == "step_out":
+                    self.calls.append((command, copy.deepcopy(params)))
+                    self.regs["rip"] = "0x100000"
+                    return ok({"state": "paused"})
+                if command == "step_in":
+                    self.calls.append((command, copy.deepcopy(params)))
+                    return ok({"state": "paused"})
+                return super().__call__(command, params)
+
+        bridge = StepOutBridge()
+        bridge.instructions = [instruction(0x100000, "ret", display="ret", decoded=False)]
+
+        result = execute_agent_tool("step_out", {"include_disasm": False}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["data"]["stopped_at_ret"])
+        self.assertFalse(result["data"]["executed_ret"])
+        self.assertEqual(sum(command == "step_out" for command, _ in bridge.calls), 1)
+        self.assertEqual(sum(command == "step_in" for command, _ in bridge.calls), 0)
+
+    def test_analyze_function_reuses_one_validated_xref_payload(self):
+        class AlternatingXrefBridge(AnalysisBridge):
+            def __init__(self):
+                super().__init__()
+                self.xref_calls = 0
+
+            def __call__(self, command: str, params: dict | None = None):
+                if command == "get_xrefs":
+                    self.calls.append((command, copy.deepcopy(params)))
+                    self.xref_calls += 1
+                    if self.xref_calls == 1:
+                        return ok({"xrefs": [{"addr": "0x100010", "type": "call"}]})
+                    return failure("TRANSIENT_FAILURE", "second xref call must not happen")
+                return super().__call__(command, params)
+
+        bridge = AlternatingXrefBridge()
+        result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(bridge.xref_calls, 1)
+        self.assertEqual(result["data"]["xrefs"][0]["addr"], "0x100010")
+
+    def test_optional_malformed_and_read_sources_preserve_code_and_message(self):
+        class MalformedXrefBridge(AnalysisBridge):
+            def __call__(self, command: str, params: dict | None = None):
+                if command == "get_xrefs":
+                    self.calls.append((command, copy.deepcopy(params)))
+                    return ok({"xrefs": "not-a-list"})
+                return super().__call__(command, params)
+
+        bridge = MalformedXrefBridge()
+        bridge.instructions = [instruction(
+            0x100000, "mov", immediate={"value": "0x110000", "size": "0x8"},
+        )]
+        bridge.fail_read_addresses.add(0x110000)
+
+        result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["limitations"]["partial"])
+        self.assertTrue(any(item == "get_xrefs:0x100000:INVALID_RESPONSE"
+                            for item in result["limitations"]["failed_sources"]))
+        self.assertTrue(any(item.startswith("read_memory:string_probe:0x110000:READ_FAILED")
+                            for item in result["limitations"]["failed_sources"]))
+        warning_text = " ".join(result["limitations"]["warnings"])
+        self.assertIn("missing xrefs list", warning_text)
+        self.assertIn("simulated read failure", warning_text)
+
     def test_current_call_args_uses_structured_call_and_target(self):
         bridge = AnalysisBridge()
         bridge.current_ip = "0x100000"
@@ -291,6 +425,7 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         memory_read = {
             "method": "DbgMemRead", "width": "0x8", "available": True,
             "scalar_available": True, "scalar_value": "0x200100", "byte_order": "little",
+            "bytes": "0001020000000000",
         }
         bridge.instructions = [
             instruction(
@@ -326,7 +461,31 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         lea = result["data"]["disasm"][2]["memory"]
         self.assertEqual(lea["instruction_access"], "address_calculation")
         self.assertIn("LEA does not dereference", lea["limitation"])
+        self.assertNotIn("read", lea)
+        self.assertNotIn("target", result["data"]["disasm"][2])
         self.assertFalse(any(command == "evaluate" for command, _ in bridge.calls))
+
+    def test_register_snapshots_are_not_static_targets_or_references(self):
+        bridge = AnalysisBridge()
+        bridge.instructions = [instruction(
+            0x100000,
+            "mov",
+            operands=[
+                {"index": 0, "type": "normal", "text": "rax", "segment": "default",
+                 "constant": "0x0", "value": "0x110000"},
+                {"index": 1, "type": "normal", "text": "rbx", "segment": "default",
+                 "constant": "0x0", "value": "0x120000"},
+            ],
+        )]
+        bridge.write(0x110000, b"REGISTER-SNAPSHOT\x00" + bytes(512 - 18))
+
+        result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        record = result["data"]["disasm"][0]
+        self.assertNotIn("target", record)
+        self.assertEqual(record["references"], [])
+        self.assertEqual(result["data"]["string_refs"], [])
 
     def test_exact_api_and_rwx_rules_are_limited_signals(self):
         bridge = AnalysisBridge()
@@ -334,6 +493,7 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
             {"name": "SendMessageW", "iat_va": "0x101000"},
             {"name": "send", "iat_va": "0x101008"},
             {"name": "__imp__send@16", "iat_va": "0x101010"},
+            {"name": "widget.send", "iat_va": "0x101018"},
         ]
         bridge.pages[0]["protect"] = "0x40"
 
@@ -347,6 +507,7 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertEqual(by_name["SendMessageW"], "user_interface")
         self.assertEqual(by_name["send"], "network")
         self.assertEqual(by_name["__imp__send@16"], "network")
+        self.assertNotIn("widget.send", by_name)
         self.assertTrue(any(signal["rule_id"] == "memory.permission.rwx" for signal in result["signals"]))
         for signal in result["signals"]:
             self.assertTrue({"rule_id", "category", "match_method", "evidence", "limitations"}
@@ -370,6 +531,35 @@ class IdentityAndCoverageTests(unittest.TestCase):
         self.assertEqual(result["data"]["current"]["base"], "0x700000")
         self.assertEqual(result["data"]["current"]["rva"], "0x123")
         self.assertEqual(result["data"]["event"]["seq"], "20")
+
+    def test_status_rejects_a_mixed_completion_snapshot(self):
+        bridge = AnalysisBridge()
+        state_reads = 0
+
+        def changing_state(command, params=None):
+            nonlocal state_reads
+            if command == "get_debug_state":
+                state_reads += 1
+                if state_reads >= 2:
+                    bridge.target_image = r"C:\Temp\different.exe"
+                    bridge.event_seq = "21"
+            return bridge(command, params)
+
+        result = execute_agent_tool("status", {}, changing_state)
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], "CONTEXT_CHANGED")
+
+    def test_scans_reject_running_or_replaced_target_completion(self):
+        for mutation in ("state", "image"):
+            with self.subTest(mutation=mutation):
+                bridge = AnalysisBridge()
+                bridge.change_on_read = mutation
+                result = execute_agent_tool(
+                    "strings", {"addr": "0x100000", "size": "0x1000"}, bridge,
+                )
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "CONTEXT_CHANGED")
 
     def test_default_module_summary_explicitly_uses_current_not_target_image(self):
         bridge = AnalysisBridge()
@@ -448,6 +638,11 @@ class IdentityAndCoverageTests(unittest.TestCase):
         self.assertTrue(partial["limitations"]["partial"])
         self.assertFalse(partial["data"]["coverage"]["complete"])
         self.assertTrue(any(item["text"] == "FIRST-CHUNK" for item in partial["data"]["strings"]))
+        self.assertFalse(partial["limitations"]["has_more"])
+        self.assertIsNone(partial["limitations"]["cursor"])
+        self.assertTrue(partial["data"]["coverage"]["retry_required"])
+        self.assertTrue(any("Retry the original query" in item
+                            for item in partial["limitations"]["warnings"]))
 
         bridge = AnalysisBridge()
         bridge.fail_read_addresses.update({0x100000, 0x110000, 0x120000})
@@ -456,6 +651,111 @@ class IdentityAndCoverageTests(unittest.TestCase):
         )
         self.assertFalse(total["ok"])
         self.assertEqual(total["error"]["code"], "READ_FAILED")
+
+    def test_transient_first_read_failure_requires_original_query_retry(self):
+        bridge = AnalysisBridge()
+        bridge.write(0x100100, b"ALPHA\x00")
+        bridge.write(0x110100, b"BRAVO\x00")
+        args = {"addr": "0x100000", "size": "0x20020", "count": "20"}
+        bridge.fail_read_addresses.add(0x100000)
+
+        failed = execute_agent_tool("strings", args, bridge)
+
+        self.assertFalse(failed["ok"], failed)
+        self.assertEqual(failed["error"]["code"], "READ_FAILED")
+        bridge.fail_read_addresses.clear()
+        retried = execute_agent_tool("strings", args, bridge)
+        self.assertTrue(retried["ok"], retried)
+        texts = {item["text"] for item in retried["data"]["strings"]}
+        self.assertTrue({"ALPHA", "BRAVO"} <= texts)
+
+    def test_adjacent_readable_pages_stream_across_different_labels(self):
+        base = 0x300000
+        raw = bytearray(32)
+        raw[14:18] = b"ABCD"
+        bridge = AnalysisBridge()
+        bridge.memory_regions = [(base, raw)]
+        bridge.pages = [
+            {"base": f"0x{base:X}", "size": "0x10", "state": "0x1000",
+             "protect": "0x4", "type": "0x20000", "info": "left"},
+            {"base": f"0x{base + 16:X}", "size": "0x10", "state": "0x1000",
+             "protect": "0x4", "type": "0x20000", "info": "right"},
+        ]
+        byte_result = execute_agent_tool(
+            "search", {"find": "bytes", "pattern": "41424344", "count": "10"}, bridge,
+        )
+        self.assertTrue(byte_result["ok"], byte_result)
+        self.assertEqual([item["addr"] for item in byte_result["data"]["matches"]], ["0x30000E"])
+
+        raw = bytearray(32)
+        raw[12:21] = b"BOUNDARY\x00"
+        bridge.memory_regions = [(base, raw)]
+        string_result = execute_agent_tool(
+            "strings", {"addr": "0x300000", "size": "0x20", "count": "10"}, bridge,
+        )
+        self.assertTrue(string_result["ok"], string_result)
+        self.assertTrue(any(item["text"] == "BOUNDARY" for item in string_result["data"]["strings"]))
+        self.assertEqual(string_result["data"]["coverage"]["ranges_planned"], 1)
+
+    def test_scan_plan_excludes_execute_only_and_intersects_map_gaps(self):
+        base = 0x500000
+        bridge = AnalysisBridge()
+        bridge.memory_regions = [(base, bytearray(b"EXEC-HIT\x00" + bytes(0x1F7)))]
+        bridge.pages = [
+            {"base": "0x500000", "size": "0x100", "state": "0x1000",
+             "protect": "0x10", "type": "0x20000", "info": "execute-only"},
+            {"base": "0x500100", "size": "0x100", "state": "0x1000",
+             "protect": "0x4", "type": "0x20000", "info": "readable"},
+        ]
+        execute_only = execute_agent_tool(
+            "search", {"find": "bytes", "pattern": "455845432D484954"}, bridge,
+        )
+        self.assertTrue(execute_only["ok"], execute_only)
+        self.assertEqual(execute_only["data"]["matches"], [])
+
+        raw = bytearray(48)
+        raw[0:5] = b"LEFT\x00"
+        raw[32:38] = b"RIGHT\x00"
+        bridge.memory_regions = [(base, raw)]
+        bridge.pages = [
+            {"base": "0x500000", "size": "0x10", "state": "0x1000",
+             "protect": "0x4", "type": "0x20000", "info": "left"},
+            {"base": "0x500010", "size": "0x10", "state": "0x1000",
+             "protect": "0x1", "type": "0x20000", "info": "gap"},
+            {"base": "0x500020", "size": "0x10", "state": "0x1000",
+             "protect": "0x4", "type": "0x20000", "info": "right"},
+        ]
+        split = execute_agent_tool(
+            "strings", {"addr": "0x500000", "size": "0x30", "count": "10"}, bridge,
+        )
+        self.assertTrue(split["ok"], split)
+        texts = {item["text"] for item in split["data"]["strings"]}
+        self.assertTrue({"LEFT", "RIGHT"} <= texts)
+        self.assertEqual(split["data"]["coverage"]["excluded_bytes"], "16")
+        self.assertEqual(split["data"]["coverage"]["ranges_planned"], 2)
+
+    def test_utf16_surrogate_pairs_and_cjk_use_natural_even_alignment(self):
+        base = 0x600000
+        raw = bytearray(128)
+        emoji = "AB\U0001F600CD".encode("utf-16-le") + b"\x00\x00"
+        cjk = "中文测试".encode("utf-16-le") + b"\x00\x00"
+        raw[0:len(emoji)] = emoji
+        raw[32:32 + len(cjk)] = cjk
+        bridge = AnalysisBridge()
+        bridge.memory_regions = []
+        bridge.pages = []
+        bridge.add_region(base, bytes(raw), "unicode")
+
+        result = execute_agent_tool(
+            "strings", {"addr": "0x600000", "size": "0x80", "count": "20"}, bridge,
+        )
+
+        self.assertTrue(result["ok"], result)
+        wide = [item for item in result["data"]["strings"] if item["encoding"] == "utf-16-le"]
+        self.assertTrue(any(item["text"] == "AB\U0001F600CD" and item["length"] == 5
+                            and item["byte_length"] == 12 for item in wide))
+        self.assertTrue(any(item["text"] == "中文测试" for item in wide))
+        self.assertTrue(all(int(item["addr"], 16) % 2 == 0 for item in wide))
 
     def test_long_scan_rejects_generation_or_event_change(self):
         for field in ("event", "generation"):
@@ -487,6 +787,39 @@ class IdentityAndCoverageTests(unittest.TestCase):
         malformed = execute_agent_tool("search", {"find": "bytes", "pattern": "90"}, bridge)
         self.assertFalse(malformed["ok"])
         self.assertEqual(malformed["error"]["code"], "INVALID_RESPONSE")
+
+    def test_scan_resource_limits_are_enforced_before_unbounded_work(self):
+        bridge = AnalysisBridge()
+        byte_pattern = execute_agent_tool(
+            "search", {"find": "bytes", "pattern": "AA" * 257}, bridge,
+        )
+        self.assertFalse(byte_pattern["ok"])
+        self.assertEqual(byte_pattern["error"]["code"], "RESOURCE_LIMIT")
+
+        text_pattern = execute_agent_tool(
+            "search", {"find": "string", "pattern": "A" * 257}, bridge,
+        )
+        self.assertFalse(text_pattern["ok"])
+        self.assertEqual(text_pattern["error"]["code"], "RESOURCE_LIMIT")
+
+        bridge.modules[0]["size"] = "0x40000001"
+        oversized_module = execute_agent_tool(
+            "strings", {"module": "notepad.exe", "count": "1"}, bridge,
+        )
+        self.assertFalse(oversized_module["ok"])
+        self.assertEqual(oversized_module["error"]["code"], "RESOURCE_LIMIT")
+
+        bridge = AnalysisBridge()
+        bridge.pages = [
+            {"base": f"0x{0x1000000 + index * 0x1000:X}", "size": "0x1",
+             "state": "0x1000", "protect": "0x4", "type": "0x20000", "info": "page"}
+            for index in range(4097)
+        ]
+        oversized_map = execute_agent_tool(
+            "search", {"find": "bytes", "pattern": "90"}, bridge,
+        )
+        self.assertFalse(oversized_map["ok"])
+        self.assertEqual(oversized_map["error"]["code"], "RESOURCE_LIMIT")
 
     def test_search_discards_results_when_event_changes(self):
         bridge = AnalysisBridge()
@@ -612,7 +945,7 @@ class CursorAndPaginationTests(unittest.TestCase):
         bridge.add_region(0x300000, b"AAAAA", "fixture")
         args = {"find": "bytes", "pattern": "41", "count": "1"}
 
-        for mutation in ("event", "pid", "generation", "range"):
+        for mutation in ("event", "pid", "image", "generation", "range"):
             with self.subTest(mutation=mutation):
                 local = copy.deepcopy(bridge)
                 first = execute_agent_tool("search", args, local)
@@ -621,6 +954,8 @@ class CursorAndPaginationTests(unittest.TestCase):
                     local.event_seq = "21"
                 elif mutation == "pid":
                     local.target_pid = "2222"
+                elif mutation == "image":
+                    local.target_image = r"C:\Temp\replacement.exe"
                 elif mutation == "generation":
                     local.target_generation = "5"
                 else:
@@ -628,6 +963,66 @@ class CursorAndPaginationTests(unittest.TestCase):
                 result = execute_agent_tool("search", {**args, "cursor": cursor}, local)
                 self.assertFalse(result["ok"], result)
                 self.assertEqual(result["error"]["code"], "INVALID_CURSOR")
+
+    def test_budget_cursor_preserves_byte_carry_and_string_extractor_state(self):
+        bridge = AnalysisBridge()
+        bridge.memory_regions = []
+        bridge.pages = []
+        raw = bytearray(16)
+        raw[7:10] = b"ABC"
+        bridge.add_region(0x900000, bytes(raw), "budget-bytes")
+        byte_args = {"find": "bytes", "pattern": "414243", "count": "10"}
+
+        with patch("agent_tools.common.MAX_SCAN_BYTES_PER_CALL", 8):
+            first = execute_agent_tool("search", byte_args, bridge)
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(first["data"]["matches"], [])
+            self.assertTrue(first["limitations"]["has_more"])
+            self.assertEqual(first["data"]["coverage"]["stop_reason"], "budget")
+            second = execute_agent_tool(
+                "search", {**byte_args, "cursor": first["limitations"]["cursor"]}, bridge,
+            )
+        self.assertTrue(second["ok"], second)
+        self.assertEqual([item["addr"] for item in second["data"]["matches"]], ["0x900007"])
+        self.assertFalse(second["limitations"]["has_more"])
+
+        bridge = AnalysisBridge()
+        bridge.memory_regions = []
+        bridge.pages = []
+        bridge.add_region(0xA00000, b"LONGSTRING\x00" + bytes(5), "budget-strings")
+        string_args = {"addr": "0xA00000", "size": "0x10", "count": "10"}
+        with patch("agent_tools.common.MAX_SCAN_BYTES_PER_CALL", 8):
+            first = execute_agent_tool("strings", string_args, bridge)
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(first["data"]["strings"], [])
+            self.assertTrue(first["limitations"]["has_more"])
+            second = execute_agent_tool(
+                "strings", {**string_args, "cursor": first["limitations"]["cursor"]}, bridge,
+            )
+        self.assertTrue(second["ok"], second)
+        self.assertTrue(any(item["addr"] == "0xA00000" and item["text"] == "LONGSTRING"
+                            for item in second["data"]["strings"]))
+
+    def test_string_cursor_deeply_rejects_invalid_resume_state(self):
+        bridge = AnalysisBridge()
+        bridge.memory_regions = []
+        bridge.pages = []
+        bridge.add_region(0xB00000, b"ALPHA\x00BETA\x00", "cursor")
+        args = {"addr": "0xB00000", "size": "0xB", "count": "1"}
+        first = execute_agent_tool("strings", args, bridge)
+        self.assertTrue(first["ok"], first)
+        payload = _decode_analysis_cursor(first["limitations"]["cursor"])
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        binding = {field: copy.deepcopy(payload[field]) for field in _CURSOR_BINDING_FIELDS}
+        broken_resume = copy.deepcopy(payload["resume"])
+        broken_resume["next_address"] = "0xDEADBEEF"
+        damaged = _encode_analysis_cursor(binding, broken_resume, payload["last_key"])
+
+        result = execute_agent_tool("strings", {**args, "cursor": damaged}, bridge)
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], "INVALID_CURSOR")
 
 
 if __name__ == "__main__":

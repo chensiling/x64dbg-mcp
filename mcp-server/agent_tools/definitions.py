@@ -520,7 +520,11 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "string", "enum": ["bytes", "string"],
                     "description": "What to search for.",
                 },
-                "pattern": {"type": "string", "description": "Search pattern: hex for bytes, text for string."},
+                "pattern": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "description": "Search pattern: up to 256 decoded bytes for hex, or 256 characters for text.",
+                },
                 "count": {
                     "type": "string", "default": "20",
                     "description": "Max matches to return.",

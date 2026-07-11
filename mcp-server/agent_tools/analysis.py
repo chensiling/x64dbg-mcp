@@ -229,7 +229,14 @@ def _function_bounds(bridge: BridgeCall, addr: str, failed_sources: list[str],
     absent = isinstance(function_data, dict) and function_data.get("ok") is False \
         and str(error.get("code") or "") == "COMMAND_FAILED"
     if not absent:
-        failure = _resolver_failure(f"get_function_info:{addr}", function_result)
+        failure = (
+            _resolver_failure(f"get_function_info:{addr}", function_result)
+            if not function_result.get("ok") else {
+                "source": f"get_function_info:{addr}",
+                "code": "INVALID_RESPONSE",
+                "message": "function resolver returned malformed bounds",
+            }
+        )
         _record_source_failure(failure, failed_sources, warnings)
 
     symbol_bounds, symbol_failures = _symbol_bounds_for_addr_checked(bridge, addr)
@@ -290,7 +297,9 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
     signals: list[dict[str, Any]] = []
     start, end, function = _function_bounds(bridge, addr, failed_sources, warnings, derivations)
 
-    module = _resolve_module_for(bridge, start)
+    module, module_failures = _resolve_module_for_evidence_checked(bridge, start)
+    for failure in module_failures:
+        _record_source_failure(failure, failed_sources, warnings)
     module_display = _build_module_display(module)
     observations.append({
         "type": "function_scope" if function.get("source") == "x64dbg" else "requested_address",
@@ -374,7 +383,11 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
         if len(string_refs) >= 25:
             continue
         for reference in _structured_instruction_references(instruction):
-            described = _describe_value(bridge, reference["address"])
+            described, description_failures = _describe_value_checked(
+                bridge, reference["address"],
+            )
+            for failure in description_failures:
+                _record_source_failure(failure, failed_sources, warnings)
             if not described.get("string"):
                 continue
             key = (str(described["value"]), str(described.get("encoding") or ""))
@@ -382,8 +395,8 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
                 continue
             seen_strings.add(key)
             item = {
-                "addr": instruction["address"],
-                "ref": described["value"],
+                "instruction_address": instruction["address"],
+                "string_address": described["value"],
                 "reference_source": reference["source"],
                 "string": described["string"],
                 "encoding": described.get("encoding"),
@@ -395,14 +408,17 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
                 break
 
     xrefs_result = get_xrefs(bridge, start)
-    xrefs_data = _raw_data(xrefs_result)
-    if not xrefs_result.get("ok") or not isinstance(xrefs_data, dict) \
-            or not isinstance(xrefs_data.get("xrefs"), list):
-        failure = _resolver_failure(f"get_xrefs:{start}", xrefs_result)
+    raw_xrefs, xrefs_failure = _optional_collection(
+        xrefs_result, "xrefs", f"get_xrefs:{start}",
+    )
+    if xrefs_failure:
+        failure = xrefs_failure
         _record_source_failure(failure, failed_sources, warnings)
         callers: list[dict[str, Any]] = []
     else:
-        callers = _xref_summary(bridge, start, 25)
+        callers, xref_enrichment_failures = _xref_summary(bridge, raw_xrefs, 25)
+        for failure in xref_enrichment_failures:
+            _record_source_failure(failure, failed_sources, warnings)
     observations.extend([
         {"type": "disassembly", "returned": len(instructions), "decoded": decoded_count,
          "requested": max_instr},
@@ -417,7 +433,14 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
     registers = get_registers(bridge)
     register_data = _raw_data(registers)
     if not registers.get("ok") or not isinstance(register_data, dict):
-        failure = _resolver_failure("get_registers:current_call_args_probe", registers)
+        failure = (
+            _resolver_failure("get_registers:current_call_args_probe", registers)
+            if not registers.get("ok") else {
+                "source": "get_registers:current_call_args_probe",
+                "code": "INVALID_RESPONSE",
+                "message": "register source returned no register object",
+            }
+        )
         _record_source_failure(failure, failed_sources, warnings)
         current_ip = None
     else:
