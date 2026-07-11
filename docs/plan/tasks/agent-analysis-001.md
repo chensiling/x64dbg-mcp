@@ -21,6 +21,7 @@ Consume structured bridge facts, separate observations/derivations/signals, fix 
 - `mcp-server/agent_tools/discover.py`
 - `mcp-server/agent_tools/examine.py`
 - `mcp-server/agent_tools/state.py`
+- `mcp-server/agent_tools/movement.py`
 - `mcp-server/agent_tools/common.py`
 - `mcp-server/agent_tools/definitions.py`
 - `mcp-server/tests/test_analysis_contract.py`
