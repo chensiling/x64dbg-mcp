@@ -1,7 +1,7 @@
 ---
 id: bridge-001
 scope: bridge-plugin
-status: in-progress
+status: done
 depends-on: []
 ---
 

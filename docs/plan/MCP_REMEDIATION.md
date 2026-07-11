@@ -35,6 +35,12 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | F-15 | pending | integration-001 | Automated regression and package verification | Contract tests, error tests, py_compile, C++ build, and packaged-server smoke checks pass |
 | F-16 | deferred | backlog | Multi-session selection and switching | Deferred by user; no current implementation requirement |
 
+## Task Completion Log
+
+| Task | Status | Implementation And Review | Merge Verification | Remaining External Check |
+|---|---|---|---|---|
+| `bridge-001` | `done` | Implemented in `936a32d`, `96ad4dd`, and `3936869`; independent reviews blocked two rounds, then passed round 3 at `ac1cfdb` with no findings | VS2022 x64 compile, link, package assembly, four contract harnesses, and 38-command protocol alignment passed | Deploy the final package and validate event timing, structured disassembly, and invalid-expression non-mutation in x64dbg |
+
 ## Live Baseline Evidence
 
 - Valid evaluate returned `0x30`; invalid evaluate returned outer success with `success=false` and `0x0`.
