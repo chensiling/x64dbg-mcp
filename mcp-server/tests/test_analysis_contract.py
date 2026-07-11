@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import random
 import sys
 import unittest
 from pathlib import Path
@@ -493,6 +494,129 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
         self.assertNotIn("0xDEADBEEF", json.dumps(result))
+
+    def test_structured_hex_facts_require_canonical_spelling(self):
+        scalar_read = {
+            "method": "DbgMemRead", "width": "0x8", "available": True,
+            "scalar_available": True, "scalar_value": "0x200100", "byte_order": "little",
+            "bytes": "0001200000000000",
+        }
+
+        def normal_instruction():
+            return instruction(
+                0x100000,
+                "call",
+                call=True,
+                operands=[{
+                    "index": 0, "type": "normal", "text": "rax", "segment": "default",
+                    "constant": "0x0", "value": "0x200100",
+                }],
+                immediate={"value": "0x200100", "size": "0x8"},
+            )
+
+        def memory_instruction(include_additional=False):
+            operands = [{
+                "index": 0, "type": "memory", "text": "[rax]", "segment": "default",
+                "constant": "0x0", "effective_address": "0x101000",
+                "read": copy.deepcopy(scalar_read),
+            }]
+            if include_additional:
+                operands.append({
+                    "index": 1, "type": "memory", "text": "[rbx]", "segment": "default",
+                    "constant": "0x0", "effective_address": "0x102000",
+                    "read": {
+                        "method": "DbgMemRead", "width": "0x0", "available": False,
+                        "scalar_available": False, "limitation": "additional width unavailable",
+                    },
+                })
+            return instruction(
+                0x100000,
+                "call",
+                call=True,
+                operands=operands,
+                memory={
+                    "expression": "[rax]", "displacement_or_address": "0x0", "size": "0x8",
+                    "has_displacement_metadata": False, "effective_address": "0x101000",
+                    "read": copy.deepcopy(scalar_read),
+                },
+            )
+
+        cases = []
+        for field, value in (("address", "0X100000"), ("size", "0x01")):
+            item = normal_instruction()
+            item[field] = value
+            cases.append((f"instruction.{field}", item))
+        for field, value in (("constant", "0X0"), ("value", "0x0200100")):
+            item = normal_instruction()
+            item["operands"][0][field] = value
+            cases.append((f"normal.{field}", item))
+        for field, value in (("value", "0X200100"), ("size", "0x08")):
+            item = normal_instruction()
+            item["immediate"][field] = value
+            cases.append((f"immediate.{field}", item))
+        for field, value in (
+                ("displacement_or_address", "0X0"),
+                ("size", "0x08"),
+                ("effective_address", "0x0101000")):
+            item = memory_instruction()
+            item["memory"][field] = value
+            cases.append((f"memory.{field}", item))
+        for path, field, value in (
+                ("primary", "constant", "0x00"),
+                ("primary", "effective_address", "0X101000"),
+                ("primary.read", "width", "0x08")):
+            item = memory_instruction()
+            target = item["operands"][0]["read"] if path.endswith("read") else item["operands"][0]
+            target[field] = value
+            cases.append((f"{path}.{field}", item))
+        item = memory_instruction()
+        item["operands"][0]["read"]["scalar_value"] = "0x0200100"
+        item["memory"]["read"]["scalar_value"] = "0x0200100"
+        cases.append(("matching-primary-top.read.scalar_value", item))
+        item = memory_instruction(include_additional=True)
+        item["operands"][1]["effective_address"] = "0X102000"
+        cases.append(("additional.effective_address", item))
+
+        for field, invalid_instruction in cases:
+            with self.subTest(field=field):
+                bridge = AnalysisBridge()
+                bridge.instructions = [invalid_instruction]
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertNotIn('"target": {', json.dumps(result))
+
+    def test_memory_width_must_match_the_sdk_width_set(self):
+        for width in (3, 5):
+            with self.subTest(width=width):
+                raw = (0x200100).to_bytes(width, "little")
+                read = {
+                    "method": "DbgMemRead", "width": f"0x{width:X}", "available": True,
+                    "scalar_available": True, "scalar_value": "0x200100",
+                    "byte_order": "little", "bytes": raw.hex().upper(),
+                }
+                bridge = AnalysisBridge()
+                bridge.instructions = [instruction(
+                    0x100000,
+                    "call",
+                    call=True,
+                    operands=[{
+                        "index": 0, "type": "memory", "text": "[rax]", "segment": "default",
+                        "constant": "0x0", "effective_address": "0x101000",
+                        "read": copy.deepcopy(read),
+                    }],
+                    memory={
+                        "expression": "[rax]", "displacement_or_address": "0x0",
+                        "size": f"0x{width:X}", "has_displacement_metadata": False,
+                        "effective_address": "0x101000", "read": copy.deepcopy(read),
+                    },
+                )]
+
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertNotIn('"target": {', json.dumps(result))
 
     def test_branch_target_availability_requires_both_canonical_equal_fields(self):
         cases = []
@@ -1359,6 +1483,141 @@ class CursorAndPaginationTests(unittest.TestCase):
             [string_record_signature(item) for item in actual],
             [string_record_signature(item) for item in expected],
         )
+
+    def test_provisional_string_peers_resolve_before_records_are_emitted(self):
+        fixtures = [
+            ("short-peer", b"ABCD\x00"),
+            ("late-peer", b"@01$\x04B\x04C\x04D\x04\x00\x00"),
+        ]
+        for case, raw in fixtures:
+            with self.subTest(case=case):
+                base = 0xE30000
+                args = {
+                    "addr": f"0x{base:X}", "size": str(len(raw)), "min_length": "4",
+                }
+                one_bridge = AnalysisBridge()
+                one_bridge.memory_regions = []
+                one_bridge.pages = []
+                one_bridge.add_region(base, raw, case)
+                one = execute_agent_tool("strings", {**args, "count": "100"}, one_bridge)
+                self.assertTrue(one["ok"], one)
+                self.assertEqual(one["signals"], [])
+                expected = one["data"]["strings"]
+
+                if case == "short-peer":
+                    self.assertEqual(len(expected), 1)
+                    self.assertEqual(expected[0]["text"], "ABCD")
+                    self.assertFalse(expected[0]["ambiguous"])
+                    self.assertIsNone(expected[0]["overlap_group"])
+                    self.assertIsNone(expected[0]["limitation"])
+                else:
+                    ascii_record = next(item for item in expected if item["encoding"] == "ascii")
+                    utf_record = next(item for item in expected if item["encoding"] == "utf-16-le")
+                    self.assertEqual(
+                        (ascii_record["addr"], ascii_record["byte_length"]),
+                        (f"0x{base:X}", 4),
+                    )
+                    self.assertEqual(
+                        (utf_record["addr"], utf_record["byte_length"]),
+                        (f"0x{base + 3:X}", 8),
+                    )
+                    self.assertTrue(ascii_record["ambiguous"])
+                    self.assertTrue(utf_record["ambiguous"])
+                    self.assertEqual(ascii_record["overlap_group"], utf_record["overlap_group"])
+
+                page_bridge = AnalysisBridge()
+                page_bridge.memory_regions = []
+                page_bridge.pages = []
+                page_bridge.add_region(base, raw, case)
+                actual = []
+                cursor = None
+                for _ in range(len(expected) + 3):
+                    page = execute_agent_tool(
+                        "strings",
+                        {**args, "count": "1", **({"cursor": cursor} if cursor else {})},
+                        page_bridge,
+                    )
+                    self.assertTrue(page["ok"], page)
+                    self.assertEqual(page["signals"], [])
+                    actual.extend(page["data"]["strings"])
+                    cursor = page["limitations"]["cursor"]
+                    if cursor is None:
+                        break
+                    payload = _decode_analysis_cursor(cursor)
+                    self.assertIsNotNone(payload)
+                    self.assertLessEqual(len(payload["resume"]["stream"]["ready"]), 8)
+                    self.assertLessEqual(len(payload["resume"]["stream"]["groups"]), 2)
+                else:
+                    self.fail("provisional-peer pagination did not terminate")
+                self.assertEqual(
+                    [string_record_signature(item) for item in actual],
+                    [string_record_signature(item) for item in expected],
+                )
+                if case == "late-peer":
+                    search_bridge = AnalysisBridge()
+                    search_bridge.memory_regions = []
+                    search_bridge.pages = []
+                    search_bridge.add_region(base, raw, case)
+                    searched = execute_agent_tool(
+                        "search",
+                        {"find": "string", "pattern": "\u0424\u0442\u0443\u0444",
+                         "count": "10"},
+                        search_bridge,
+                    )
+                    self.assertTrue(searched["ok"], searched)
+                    self.assertEqual(len(searched["data"]["matches"]), 1)
+                    self.assertTrue(searched["data"]["matches"][0]["ambiguous"])
+                    self.assertEqual(searched["signals"], [])
+
+    def test_randomized_string_ambiguity_matches_finalized_peer_spans(self):
+        rng = random.Random(0xA11CE)
+        for case in range(12):
+            with self.subTest(case=case):
+                base = 0xE40000 + case * 0x1000
+                raw = bytearray(rng.randrange(256) for _ in range(256))
+                raw[8:15] = b"\x00ABCD\x00\x00"
+                raw[48:61] = b"\x00@01$\x04B\x04C\x04D\x04\x00"
+                url = b"https://random-cross.invalid/path\x00"
+                raw[128:128 + len(url)] = url
+                bridge = AnalysisBridge()
+                bridge.memory_regions = []
+                bridge.pages = []
+                bridge.add_region(base, bytes(raw), "randomized-overlap")
+                result = execute_agent_tool(
+                    "strings",
+                    {"addr": f"0x{base:X}", "size": str(len(raw)),
+                     "min_length": "4", "count": "500"},
+                    bridge,
+                )
+                self.assertTrue(result["ok"], result)
+                records = result["data"]["strings"]
+
+                def stream(item):
+                    return "ascii" if item["encoding"] == "ascii" \
+                        else f"utf16:{item['alignment']}"
+
+                def overlaps(left, right):
+                    left_start = int(left["addr"], 16)
+                    right_start = int(right["addr"], 16)
+                    return max(left_start, right_start) < min(
+                        left_start + left["byte_length"],
+                        right_start + right["byte_length"],
+                    )
+
+                for item in records:
+                    peers = [other for other in records
+                             if other is not item and stream(other) != stream(item)
+                             and overlaps(item, other)]
+                    self.assertEqual(item["ambiguous"], bool(peers), item)
+                    if peers:
+                        self.assertTrue(all(other["ambiguous"] for other in peers))
+                        self.assertTrue(all(other["overlap_group"] == item["overlap_group"]
+                                            for other in peers))
+                ambiguous_addresses = {item["addr"] for item in records if item["ambiguous"]}
+                self.assertFalse(any(
+                    signal.get("evidence", {}).get("string_address") in ambiguous_addresses
+                    for signal in result["signals"]
+                ))
 
     def test_dense_byte_pages_read_scope_once_and_drain_terminal_pending(self):
         bridge = AnalysisBridge()

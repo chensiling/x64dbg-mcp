@@ -626,6 +626,13 @@ def _addr_to_int(value: Any) -> int | None:
     return parsed if parsed <= MAX_X64_ADDRESS else None
 
 
+def _canonical_hex_to_int(value: Any) -> int | None:
+    parsed = _addr_to_int(value)
+    if parsed is None or not isinstance(value, str) or value != _hex(parsed):
+        return None
+    return parsed
+
+
 def _addresses_equal(left: Any, right: Any) -> bool:
     left_value = _addr_to_int(left)
     right_value = _addr_to_int(right)
@@ -644,8 +651,9 @@ MAX_SCAN_SCOPE_BYTES = 1024 * 1024 * 1024
 MAX_SCAN_PENDING_BYTE_MATCHES = 256
 MAX_SCAN_STRING_READ_WINDOW = 3072
 MAX_SCAN_PENDING_STRING_RECORDS = 16
-MAX_SCAN_READY_STRING_RECORDS = 3
+MAX_SCAN_READY_STRING_RECORDS = 8
 MAX_SCAN_OPEN_OVERLAP_GROUPS = 2
+SDK_MEMORY_WIDTHS = frozenset({0, 1, 2, 4, 8, 16, 32, 64})
 AMBIGUOUS_STRING_LIMITATION = (
     "Overlapping bytes have multiple valid string decodings; no semantic preference was applied."
 )
@@ -1269,27 +1277,43 @@ class _StreamingStringExtractor:
                        right_start: int, right_end: int) -> bool:
         return max(left_start, right_start) < min(left_end, right_end)
 
-    def _active_spans(self, exclude_stream: str | None = None) -> list[tuple[str, int, int]]:
+    def _active_valid_spans(self, exclude_stream: str | None = None) -> list[tuple[str, int, int]]:
         spans: list[tuple[str, int, int]] = []
-        if self.ascii_run is not None and exclude_stream != "ascii":
+        if (self.ascii_run is not None and self.ascii_run["length"] >= self.min_length
+                and exclude_stream != "ascii"):
             start = self.ascii_run["start"]
             spans.append(("ascii", start, start + self.ascii_run["byte_length"]))
         for alignment, lane in enumerate(self.utf16_lanes):
             stream = f"utf16:{alignment}"
             if stream == exclude_stream:
                 continue
-            starts: list[int] = []
-            ends: list[int] = []
-            if lane["run"] is not None:
-                starts.append(lane["run"]["start"])
-                ends.append(lane["run"]["start"] + lane["run"]["byte_length"])
-            if lane["pending_high"] is not None:
-                starts.append(lane["pending_high"][0])
-                ends.append(lane["pending_high"][0] + 2)
-            if starts:
-                start = min(starts)
-                spans.append((stream, start, max(ends)))
+            run = lane["run"]
+            if run is not None and run["length"] >= self.min_length:
+                spans.append((stream, run["start"], run["start"] + run["byte_length"]))
         return spans
+
+    def _active_pending_spans(self) -> list[tuple[str, int, int]]:
+        spans: list[tuple[str, int, int]] = []
+        if self.ascii_run is not None and self.ascii_run["length"] < self.min_length:
+            start = self.ascii_run["start"]
+            spans.append(("ascii", start, start + self.ascii_run["byte_length"]))
+        for alignment, lane in enumerate(self.utf16_lanes):
+            stream = f"utf16:{alignment}"
+            run = lane["run"]
+            pending_high = lane["pending_high"]
+            if run is not None and run["length"] < self.min_length:
+                end = run["start"] + run["byte_length"]
+                if pending_high is not None:
+                    end = max(end, pending_high[0] + 2)
+                spans.append((stream, run["start"], end))
+            elif run is None and pending_high is not None:
+                spans.append((stream, pending_high[0], pending_high[0] + 2))
+            elif pending_high is not None:
+                spans.append((stream, pending_high[0], pending_high[0] + 2))
+        return spans
+
+    def _active_spans(self) -> list[tuple[str, int, int]]:
+        return [*self._active_valid_spans(), *self._active_pending_spans()]
 
     @staticmethod
     def _group_id(start: int) -> str:
@@ -1312,7 +1336,7 @@ class _StreamingStringExtractor:
         overlaps = False
         overlapping_active: list[tuple[int, int]] = []
 
-        for _, active_start, active_end in self._active_spans(stream):
+        for _, active_start, active_end in self._active_valid_spans(stream):
             if self._spans_overlap(start, end, active_start, active_end):
                 overlaps = True
                 starts.append(active_start)
@@ -1396,8 +1420,6 @@ class _StreamingStringExtractor:
         }
         stream = "ascii" if alignment is None else f"utf16:{alignment}"
         self._annotate_overlap(item, stream)
-        if self.query and not run["matched"]:
-            return
         exact_key = (item["_span_start"], item["_span_end"], item["text"], item["encoding"])
         if any((ready["_span_start"], ready["_span_end"], ready["text"], ready["encoding"])
                == exact_key for ready in self.ready):
@@ -1406,10 +1428,28 @@ class _StreamingStringExtractor:
         self.next_order += 1
         self.ready.append(item)
 
+    def _refresh_ready(self) -> None:
+        for item in self.ready:
+            self._annotate_overlap(item, self._record_stream(item))
+
+    def _ready_blocked(self, item: dict[str, Any]) -> bool:
+        stream = self._record_stream(item)
+        return any(
+            pending_stream != stream
+            and self._spans_overlap(
+                start, end, item["_span_start"], item["_span_end"],
+            )
+            for pending_stream, start, end in self._active_pending_spans()
+        )
+
     def drain_ready(self) -> None:
+        self._refresh_ready()
         while self.ready and not self.stop_requested:
+            if self._ready_blocked(self.ready[0]):
+                break
             item = self.ready.pop(0)
-            self.emit({key: value for key, value in item.items() if not key.startswith("_")})
+            if item["_matched"]:
+                self.emit({key: value for key, value in item.items() if not key.startswith("_")})
         self._prune_open_groups()
 
     def _consume_unit(self, alignment: int, address: int, low: int, high: int) -> None:
@@ -1476,7 +1516,7 @@ class _StreamingStringExtractor:
 
     def serialize(self) -> dict[str, Any]:
         return {
-            "kind": "strings_incremental_v1",
+            "kind": "strings_incremental_v2",
             "frontier": _hex(self.frontier),
             "next_order": str(self.next_order),
             "ascii": self._serialize_run(self.ascii_run),
@@ -1526,7 +1566,7 @@ class _StreamingStringExtractor:
             "kind", "frontier", "next_order", "ascii", "previous", "utf16", "ready", "groups",
         }
         if (not isinstance(state, dict) or set(state) != expected
-                or state.get("kind") != "strings_incremental_v1"):
+                or state.get("kind") != "strings_incremental_v2"):
             raise ValueError("string state shape")
         frontier = _addr_to_int(state.get("frontier"))
         next_order_text = state.get("next_order")
@@ -1570,6 +1610,8 @@ class _StreamingStringExtractor:
                 high_unit = int(pending_high[1])
                 if high_address % 2 != alignment or not 0xD800 <= high_unit <= 0xDBFF:
                     raise ValueError("pending high invariant")
+                if run is not None and high_address != run["start"] + run["byte_length"]:
+                    raise ValueError("pending high continuity")
                 restored_high = (high_address, high_unit)
             self.utf16_lanes[alignment] = {"run": run, "pending_high": restored_high}
 
@@ -1630,7 +1672,8 @@ class _StreamingStringExtractor:
                     or not isinstance(restored["terminated"], bool)
                     or not isinstance(restored["ambiguous"], bool)
                     or ("module" in restored and not isinstance(restored["module"], str))
-                    or restored["_matched"] is not True
+                    or not isinstance(restored["_matched"], bool)
+                    or (not self.query and restored["_matched"] is not True)
                     or not isinstance(order_text, str) or not order_text.isdigit()
                     or str(int(order_text)) != order_text or int(order_text) >= self.next_order):
                 raise ValueError("ready record invariant")
@@ -1669,6 +1712,7 @@ class _StreamingStringExtractor:
         self.previous = None
         self.utf16_lanes = [{"run": None, "pending_high": None},
                             {"run": None, "pending_high": None}]
+        self.drain_ready()
         self.ready = []
         self.open_groups = []
 
@@ -2805,8 +2849,8 @@ def _memory_read_fact_error(read: Any, operation: str) -> dict[str, Any] | None:
     required = {"method": str, "width": str, "available": bool, "scalar_available": bool}
     malformed = [field for field, expected in required.items()
                  if not isinstance(read.get(field), expected)]
-    width = _addr_to_int(read.get("width"))
-    if malformed or width is None or width > 64 or not read.get("method"):
+    width = _canonical_hex_to_int(read.get("width"))
+    if malformed or width not in SDK_MEMORY_WIDTHS or not read.get("method"):
         return _error("INVALID_RESPONSE", f"{operation}: memory read fact is malformed",
                       fields=malformed)
     available = read["available"]
@@ -2819,7 +2863,7 @@ def _memory_read_fact_error(read: Any, operation: str) -> dict[str, Any] | None:
         if width <= 0 or raw is None or len(raw) != width:
             return _error("INVALID_RESPONSE", f"{operation}: available memory bytes do not match width")
     else:
-        if read.get("bytes") is not None:
+        if "bytes" in read:
             return _error("INVALID_RESPONSE", f"{operation}: unavailable memory bytes must be omitted")
         if not isinstance(read.get("limitation"), str) or not read.get("limitation"):
             return _error("INVALID_RESPONSE", f"{operation}: unavailable memory read lacks a limitation")
@@ -2830,7 +2874,7 @@ def _memory_read_fact_error(read: Any, operation: str) -> dict[str, Any] | None:
             f"{operation}: scalar availability contradicts byte availability and width",
         )
     if scalar_available:
-        scalar = _addr_to_int(read.get("scalar_value"))
+        scalar = _canonical_hex_to_int(read.get("scalar_value"))
         if scalar is None or read.get("byte_order") != "little":
             return _error("INVALID_RESPONSE", f"{operation}: available scalar fields are malformed")
         assert raw is not None
@@ -2839,7 +2883,7 @@ def _memory_read_fact_error(read: Any, operation: str) -> dict[str, Any] | None:
                 "INVALID_RESPONSE",
                 f"{operation}: scalar value does not match little-endian memory bytes",
             )
-    elif read.get("scalar_value") is not None or read.get("byte_order") is not None:
+    elif "scalar_value" in read or "byte_order" in read:
         return _error("INVALID_RESPONSE", f"{operation}: unavailable scalar fields must be omitted")
     return None
 
@@ -2869,8 +2913,8 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
             f"{operation}: structured instruction fields are missing or malformed",
             fields=malformed,
         )
-    size = _addr_to_int(instruction.get("size"))
-    if (_addr_to_int(instruction.get("address")) is None or size is None
+    size = _canonical_hex_to_int(instruction.get("size"))
+    if (_canonical_hex_to_int(instruction.get("address")) is None or size is None
             or (instruction["decoded"] is True and size <= 0)):
         return _error("INVALID_RESPONSE", f"{operation}: instruction address/size is malformed")
     bytes_ok = instruction.get("bytes_ok")
@@ -2916,10 +2960,10 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
                 or operand.get("type") not in {"normal", "memory"}
                 or not isinstance(operand.get("text"), str)
                 or not isinstance(operand.get("segment"), str)
-                or _addr_to_int(operand.get("constant")) is None):
+                or _canonical_hex_to_int(operand.get("constant")) is None):
             return _error("INVALID_RESPONSE", f"{operation}: operand {index} is malformed")
         if operand["type"] == "memory":
-            if _addr_to_int(operand.get("effective_address")) is None:
+            if _canonical_hex_to_int(operand.get("effective_address")) is None:
                 return _error("INVALID_RESPONSE", f"{operation}: memory operand {index} lacks effective address")
             if (read_error := _memory_read_fact_error(operand.get("read"),
                                                       f"{operation} operand {index}")):
@@ -2927,7 +2971,7 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
             if memory_operand_count > 0:
                 additional_read = operand["read"]
                 forbidden = {"bytes", "scalar_value", "byte_order"} & set(additional_read)
-                if (_addr_to_int(additional_read.get("width")) != 0
+                if (_canonical_hex_to_int(additional_read.get("width")) != 0
                         or additional_read.get("width") != "0x0"
                         or additional_read.get("available") is not False
                         or additional_read.get("scalar_available") is not False
@@ -2937,23 +2981,24 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
                         f"{operation}: additional memory operand {index} has unsupported read evidence",
                     )
             memory_operand_count += 1
-        elif _addr_to_int(operand.get("value")) is None:
+        elif _canonical_hex_to_int(operand.get("value")) is None:
             return _error("INVALID_RESPONSE", f"{operation}: normal operand {index} lacks snapshot value")
 
     immediate = instruction.get("immediate")
     if immediate is not None:
-        if (not isinstance(immediate, dict) or _addr_to_int(immediate.get("value")) is None
-                or (_addr_to_int(immediate.get("size")) or 0) <= 0):
+        if (not isinstance(immediate, dict)
+                or _canonical_hex_to_int(immediate.get("value")) is None
+                or (_canonical_hex_to_int(immediate.get("size")) or 0) <= 0):
             return _error("INVALID_RESPONSE", f"{operation}: immediate fact is malformed")
     memory = instruction.get("memory")
     if memory is not None:
         if (not isinstance(memory, dict) or not isinstance(memory.get("expression"), str)
-                or _addr_to_int(memory.get("displacement_or_address")) is None
-                or _addr_to_int(memory.get("size")) is None
+                or _canonical_hex_to_int(memory.get("displacement_or_address")) is None
+                or _canonical_hex_to_int(memory.get("size")) is None
                 or not isinstance(memory.get("has_displacement_metadata"), bool)):
             return _error("INVALID_RESPONSE", f"{operation}: memory fact is malformed")
         if memory.get("effective_address") is not None \
-                and _addr_to_int(memory.get("effective_address")) is None:
+                and _canonical_hex_to_int(memory.get("effective_address")) is None:
             return _error("INVALID_RESPONSE", f"{operation}: memory effective address is malformed")
         if (read_error := _memory_read_fact_error(memory.get("read"), f"{operation} memory")):
             return read_error
