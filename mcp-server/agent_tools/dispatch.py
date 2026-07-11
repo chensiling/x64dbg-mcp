@@ -4,12 +4,16 @@ from copy import deepcopy
 from typing import Any, Callable
 
 from bridge_commands import BridgeCall
+from jsonschema import Draft202012Validator
 
 from .analysis import _analyze_function, _current_call_args, _module_summary
 from .common import (
     AgentToolError,
+    MAX_SCAN_PATTERN_BYTES,
+    MAX_SCAN_QUERY_CHARS,
     _error,
     _finalize_tool_result,
+    _hex_to_bytes,
     _parse_address,
     _parse_quantity,
     _require_debug_state_payload,
@@ -24,6 +28,10 @@ from .state import _pause, _state, _status
 
 
 _DEFINITIONS_BY_NAME = {definition["name"]: definition for definition in AGENT_TOOL_DEFINITIONS}
+_INPUT_VALIDATORS = {
+    name: Draft202012Validator(definition["inputSchema"])
+    for name, definition in _DEFINITIONS_BY_NAME.items()
+}
 
 _QUANTITY_LIMITS: dict[tuple[str, str], tuple[int, int]] = {
     ("pause", "timeout_ms"): (0, 60000),
@@ -115,6 +123,71 @@ def _normalize_arguments(name: str, arguments: dict[str, Any] | None) -> tuple[d
     return requested, effective
 
 
+def _validate_public_arguments(name: str, arguments: dict[str, Any] | None) -> None:
+    if arguments is None:
+        candidate: Any = {}
+    else:
+        candidate = arguments
+    if not isinstance(candidate, dict):
+        raise AgentToolError("INVALID_PARAM", "tool arguments must be a JSON object")
+
+    validator = _INPUT_VALIDATORS[name]
+    errors = sorted(
+        validator.iter_errors(candidate),
+        key=lambda item: (tuple(str(part) for part in item.absolute_path), item.message),
+    )
+    if not errors:
+        return
+
+    def descendants(error: Any):
+        yield error
+        for child in error.context:
+            yield from descendants(child)
+
+    address_error = next((
+        error for error in errors
+        if error.absolute_path
+        and str(error.absolute_path[0]) in {"addr", "watch_addrs"}
+    ), None)
+    resource_error = None
+    if name == "search" and isinstance(candidate.get("pattern"), str):
+        pattern = candidate["pattern"]
+        if candidate.get("find") == "string" and len(pattern) > MAX_SCAN_QUERY_CHARS:
+            resource_error = next((error for error in errors if list(error.absolute_path) == ["pattern"]), None)
+        elif candidate.get("find") == "bytes":
+            decoded = _hex_to_bytes(pattern)
+            if decoded is not None and len(decoded) > MAX_SCAN_PATTERN_BYTES:
+                resource_error = next((error for error in errors if list(error.absolute_path) == ["pattern"]), None)
+
+    required_error = next((
+        nested
+        for error in errors
+        for nested in descendants(error)
+        if nested.validator == "required"
+    ), None)
+    first = address_error or resource_error or required_error or errors[0]
+    path = ".".join(str(part) for part in first.absolute_path)
+    details: dict[str, Any] = {
+        "validation_error": first.message,
+        "schema_path": "/".join(str(part) for part in first.absolute_schema_path),
+    }
+    if path:
+        details["parameter"] = path
+    if address_error is not None:
+        code = "INVALID_ADDRESS"
+    elif resource_error is not None:
+        code = "RESOURCE_LIMIT"
+    elif required_error is not None:
+        code = "MISSING_PARAM"
+    else:
+        code = "INVALID_PARAM"
+    raise AgentToolError(
+        code,
+        f"Invalid arguments for {name}: {first.message}",
+        **details,
+    )
+
+
 def _capturing_bridge(bridge_call: BridgeCall, context: dict[str, Any]) -> BridgeCall:
     def call(command: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         result = bridge_call(command, params)
@@ -174,6 +247,7 @@ def execute_agent_tool(name: str, arguments: dict[str, Any] | None,
         return make_agent_error(name, arguments, "UNKNOWN_TOOL", f"Unknown tool: {name}")
 
     try:
+        _validate_public_arguments(name, arguments)
         requested, effective = _normalize_arguments(name, arguments)
         context: dict[str, Any] = {}
         tracked_bridge = _capturing_bridge(bridge_call, context)

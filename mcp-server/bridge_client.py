@@ -4,6 +4,7 @@ x64dbg MCP Bridge Client - HTTP communication with the bridge plugin.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -24,6 +25,99 @@ INSTANCE_DIR = Path(tempfile.gettempdir()) / "x64dbg-mcp" / "instances"
 ADDR_KEYS = {"addr", "address", "module_base", "base", "start", "end", "from", "to"}
 ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
 MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
+STRICT_JSON_MAX_INTEGER_DIGITS = 1024
+STRICT_JSON_MAX_CONTAINER_DEPTH = 64
+STRICT_JSON_MAX_CONTAINER_ITEMS = 65536
+STRICT_JSON_ERROR_MESSAGE = "Invalid JSON body"
+
+
+class StrictJsonError(ValueError):
+    """Raised when a JSON body uses syntax outside strict JSON."""
+
+
+class DuplicateJsonMemberError(StrictJsonError):
+    """Raised when strict JSON decoding encounters a duplicate object member."""
+
+
+def _reject_duplicate_json_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateJsonMemberError("Duplicate JSON object member")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite_json_constant(value: str) -> Any:
+    raise StrictJsonError(f"Non-finite JSON number is not allowed: {value}")
+
+
+def _parse_finite_json_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise StrictJsonError("Non-finite JSON number is not allowed")
+    return parsed
+
+
+def _parse_bounded_json_int(value: str) -> int:
+    negative = value.startswith("-")
+    digits = value[1:] if negative else value
+    if (
+        not digits
+        or len(digits) > STRICT_JSON_MAX_INTEGER_DIGITS
+        or any(digit < "0" or digit > "9" for digit in digits)
+    ):
+        raise StrictJsonError(STRICT_JSON_ERROR_MESSAGE)
+
+    parsed = 0
+    for digit in digits:
+        parsed = parsed * 10 + (ord(digit) - ord("0"))
+    return -parsed if negative else parsed
+
+
+def _validate_json_resources(value: Any) -> None:
+    if not isinstance(value, (dict, list)):
+        return
+
+    item_count = 0
+    stack: list[tuple[dict | list, int]] = [(value, 1)]
+    while stack:
+        container, depth = stack.pop()
+        if depth > STRICT_JSON_MAX_CONTAINER_DEPTH:
+            raise StrictJsonError(STRICT_JSON_ERROR_MESSAGE)
+
+        item_count += len(container)
+        if item_count > STRICT_JSON_MAX_CONTAINER_ITEMS:
+            raise StrictJsonError(STRICT_JSON_ERROR_MESSAGE)
+
+        children = container.values() if isinstance(container, dict) else container
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, depth + 1))
+
+
+def _strict_json_loads(raw: bytes | str) -> Any:
+    """Decode strict UTF-8 JSON with deterministic resource limits."""
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        value = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_members,
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_parse_finite_json_float,
+            parse_int=_parse_bounded_json_int,
+        )
+    except (
+        ValueError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        OverflowError,
+    ):
+        raise StrictJsonError(STRICT_JSON_ERROR_MESSAGE) from None
+
+    _validate_json_resources(value)
+    return value
 
 
 def _error_response(code: str, message: str, bridge_id: Any = None,
@@ -114,6 +208,34 @@ def _normalize_response(response: Any) -> dict:
     return normalized
 
 
+def _normalize_rpc_response(response: Any, expected_id: Any) -> dict:
+    """Bind an RPC response to its request before consuming its payload."""
+    if not isinstance(response, dict):
+        return _error_response(
+            "INVALID_RESPONSE",
+            f"Expected object, got {type(response).__name__}",
+        )
+    if "id" not in response:
+        return _error_response(
+            "INVALID_RESPONSE",
+            "Bridge response is missing its request id",
+            details={"expected_id": expected_id},
+        )
+
+    response_id = response["id"]
+    if type(response_id) is not type(expected_id) or response_id != expected_id:
+        return _error_response(
+            "INVALID_RESPONSE",
+            "Bridge response id does not exactly match the request id",
+            details={
+                "expected_id": expected_id,
+                "expected_type": type(expected_id).__name__,
+                "received_type": type(response_id).__name__,
+            },
+        )
+    return _normalize_response(response)
+
+
 def _normalize_base_url(value: str) -> str:
     value = value.strip().rstrip("/")
     if value.startswith("http://") or value.startswith("https://"):
@@ -182,10 +304,10 @@ class BridgeClient:
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=timeout_ms / 1000) as response:
-                raw = response.read(DEFAULT_BUFFER_SIZE).decode("utf-8").strip()
+                raw = response.read(DEFAULT_BUFFER_SIZE)
         except urllib.error.HTTPError as exc:
-            raw = exc.read(DEFAULT_BUFFER_SIZE).decode("utf-8").strip()
-        return json.loads(raw) if raw else {}
+            raw = exc.read(DEFAULT_BUFFER_SIZE)
+        return _strict_json_loads(raw)
 
     def _probe_url(self, url: str) -> bool:
         original_url = self._base_url
@@ -282,8 +404,10 @@ class BridgeClient:
 
         try:
             response = self._http_json("POST", "/rpc", request, timeout_ms=timeout_ms)
-            return _normalize_response(response)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, RuntimeError) as exc:
+            return _normalize_rpc_response(response, request["id"])
+        except (StrictJsonError, UnicodeDecodeError, json.JSONDecodeError):
+            return _error_response("INVALID_RESPONSE", "Bridge returned malformed JSON")
+        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
             self.disconnect()
             return _error_response("TRANSPORT_ERROR", str(exc))
 

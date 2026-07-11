@@ -1,7 +1,7 @@
 ---
 id: integration-001
 scope: cross-layer-delivery
-status: ready
+status: in-progress
 depends-on: [bridge-001, agent-core-001, agent-analysis-001]
 ---
 

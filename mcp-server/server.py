@@ -14,6 +14,8 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+from bridge_client import StrictJsonError, _strict_json_loads
+
 BROKER_HOST = "127.0.0.1"
 BROKER_PORT = 21463
 BROKER_STATE_LOCK = threading.Lock()
@@ -23,9 +25,13 @@ BROKER_WEB_ROOT: Path | None = None
 BROKER_STALE_AFTER_SECONDS = 30
 
 SERVER_INSTRUCTIONS = (
+    "Operate only when exactly one active debugger session is unambiguous; this delivery has no MCP tool "
+    "for session selection or switching. "
     "Confirm the debuggee target identity before reporting debugger facts. "
     "Treat observations as direct facts, derivations as reproducible calculations, and signals as rule matches only. "
     "Check limitations and failed_sources before claiming that a search or collection is empty or complete. "
+    "An empty DbgXrefGet result is partial with EMPTY_UNVERIFIED and must not be reported as no xrefs. "
+    "Use tool-returned canonical values and derivations for address or quantity calculations; do not silently correct them. "
     "Obtain user authorization before mutations, execution, stepping, or breakpoint changes. "
     "Report a mutation as successful only when verification.matched is true and include before, requested, and observed values."
 )
@@ -89,16 +95,16 @@ def _broker_snapshot() -> dict[str, Any]:
     }
 
 
-def _session_error(alias: str, sessions: list[dict[str, Any]]) -> str:
+def _session_error(alias: str, sessions: list[dict[str, Any]]) -> tuple[str, str]:
     if alias:
-        return f"session alias not found: {alias}"
+        return "SESSION_NOT_FOUND", f"session alias not found: {alias}"
     if not sessions:
-        return "no active debug session"
+        return "BRIDGE_UNAVAILABLE", "no active debug session"
     aliases = ", ".join(str(item.get("alias") or "?") for item in sessions)
-    return f"multiple active debug sessions ({aliases}); route through /<alias>/rpc"
+    return "SESSION_AMBIGUOUS", f"multiple active debug sessions ({aliases}); route through /<alias>/rpc"
 
 
-def _select_session(alias: str = "") -> tuple[dict[str, Any] | None, str | None]:
+def _select_session(alias: str = "") -> tuple[dict[str, Any] | None, str | None, str | None]:
     with BROKER_STATE_LOCK:
         _prune_stale_locked()
         sessions = list(BROKER_SESSIONS.values())
@@ -107,42 +113,121 @@ def _select_session(alias: str = "") -> tuple[dict[str, Any] | None, str | None]
         else:
             session = sessions[0] if len(sessions) == 1 else None
     if session:
-        return session, None
-    return None, _session_error(alias, sessions)
+        return session, None, None
+    code, message = _session_error(alias, sessions)
+    return None, code, message
+
+
+def _rpc_error_bytes(code: str, message: str, request_id: str | None = None) -> bytes:
+    payload: dict[str, Any] = {
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    }
+    if request_id is not None:
+        payload["id"] = request_id
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _parse_rpc_request(body: bytes) -> tuple[dict[str, Any] | None, bytes | None]:
+    try:
+        request = _strict_json_loads(body or b"{}")
+    except (StrictJsonError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, _rpc_error_bytes(
+            "INVALID_RESPONSE",
+            "Broker received malformed RPC JSON",
+        )
+    if not isinstance(request, dict) or not isinstance(request.get("id"), str):
+        return None, _rpc_error_bytes(
+            "INVALID_RESPONSE",
+            "Broker received an RPC request without a valid string id",
+        )
+    return request, None
+
+
+def _validate_rpc_response_bytes(raw: bytes, request_id: str) -> bytes:
+    try:
+        response = _strict_json_loads(raw)
+    except (StrictJsonError, UnicodeDecodeError, json.JSONDecodeError):
+        return _rpc_error_bytes(
+            "INVALID_RESPONSE",
+            "Bridge returned malformed JSON",
+            request_id,
+        )
+    if not isinstance(response, dict):
+        return _rpc_error_bytes(
+            "INVALID_RESPONSE",
+            f"Bridge response must be an object, got {type(response).__name__}",
+            request_id,
+        )
+    response_id = response.get("id")
+    if not isinstance(response_id, str) or response_id != request_id:
+        return _rpc_error_bytes(
+            "INVALID_RESPONSE",
+            "Bridge response id does not exactly match the request id",
+            request_id,
+        )
+    return raw
 
 
 def _forward_rpc_bytes(alias: str, body: bytes) -> bytes:
-    session, error = _select_session(alias)
-    if not session:
-        return json.dumps({"ok": False, "error": error}, ensure_ascii=False).encode("utf-8")
+    rpc_request, invalid_request = _parse_rpc_request(body)
+    if invalid_request is not None:
+        return invalid_request
+    assert rpc_request is not None
+    request_id = rpc_request["id"]
 
-    control_url = str(session.get("control_url", "")).rstrip("/")
-    request = urllib.request.Request(
-        f"{control_url}/rpc",
-        data=body or b"{}",
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=5) as response:
-        return response.read(256 * 1024)
+    session, error_code, error_message = _select_session(alias)
+    if not session:
+        return _rpc_error_bytes(
+            error_code or "BRIDGE_UNAVAILABLE",
+            error_message or "No active debug session",
+            request_id,
+        )
+
+    try:
+        control_url = str(session.get("control_url", "")).rstrip("/")
+        request = urllib.request.Request(
+            f"{control_url}/rpc",
+            data=body,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            raw = response.read(256 * 1024)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return _rpc_error_bytes("TRANSPORT_ERROR", str(exc), request_id)
+    return _validate_rpc_response_bytes(raw, request_id)
 
 
 def _call_bridge_tool(command: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    from bridge_client import _convert_addrs, _normalize_response
+    from bridge_client import _convert_addrs, _normalize_rpc_response
 
     try:
-        request = {
-            "id": str(int(time.time() * 1000000)),
-            "method": command,
-            "params": _convert_addrs(params or {}),
-        }
-        raw = _forward_rpc_bytes("", json.dumps(request).encode("utf-8"))
-        response = json.loads(raw.decode("utf-8")) if raw else {}
-        return _normalize_response(response)
+        converted_params = _convert_addrs(params or {})
     except ValueError as exc:
         return {"ok": False, "data": None, "error": {"code": "INVALID_ADDRESS", "message": str(exc)}}
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+
+    request = {
+        "id": str(int(time.time() * 1000000)),
+        "method": command,
+        "params": converted_params,
+    }
+    try:
+        raw = _forward_rpc_bytes("", json.dumps(request).encode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return {"ok": False, "data": None, "error": {"code": "TRANSPORT_ERROR", "message": str(exc)}}
+
+    try:
+        response = _strict_json_loads(raw)
+    except (StrictJsonError, UnicodeDecodeError, json.JSONDecodeError):
+        return {
+            "ok": False,
+            "data": None,
+            "error": {"code": "INVALID_RESPONSE", "message": "Bridge returned malformed JSON"},
+        }
+    return _normalize_rpc_response(response, request["id"])
 
 
 def _default_health_html() -> str:
@@ -199,6 +284,9 @@ class BrokerHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, data: Any) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self._send_json_bytes(status, raw)
+
+    def _send_json_bytes(self, status: int, raw: bytes) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -306,45 +394,9 @@ class BrokerHandler(BaseHTTPRequestHandler):
 
     def _handle_rpc_proxy(self) -> None:
         alias = self.path.strip("/").split("/", 1)[0] if self.path != "/rpc" else ""
-        with BROKER_STATE_LOCK:
-            _prune_stale_locked()
-            sessions = list(BROKER_SESSIONS.values())
-            if alias:
-                session = next((item for item in sessions if item.get("alias") == alias), None)
-            else:
-                session = sessions[0] if len(sessions) == 1 else None
-        if not session:
-            if alias:
-                message = f"session alias not found: {alias}"
-            elif not sessions:
-                message = "no active debug session"
-            else:
-                aliases = ", ".join(str(item.get("alias") or "?") for item in sessions)
-                message = f"multiple active debug sessions ({aliases}); route through /<alias>/rpc"
-            self._send_json(404, {"ok": False, "error": message})
-            return
-
         length = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(length) if length > 0 else b"{}"
-        control_url = str(session.get("control_url", "")).rstrip("/")
-        request = urllib.request.Request(
-            f"{control_url}/rpc",
-            data=body,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=5) as response:
-                raw = response.read(256 * 1024)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            self._send_json(502, {"ok": False, "error": str(exc)})
-            return
-
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        self._send_json_bytes(200, _forward_rpc_bytes(alias, body))
 
 
 def _json_response(data: Any, status_code: int = 200):
@@ -445,10 +497,7 @@ async def _unregister_session_route(request):
 async def _rpc_proxy_route(request):
     alias = request.path_params.get("alias", "")
     body = await request.body()
-    try:
-        raw = _forward_rpc_bytes(alias, body)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return _json_response({"ok": False, "error": str(exc)}, 502)
+    raw = _forward_rpc_bytes(alias, body)
 
     from starlette.responses import Response
 
@@ -481,6 +530,26 @@ def _create_broker_mcp_server():
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         result = execute_agent_tool(name, arguments, _call_bridge_tool)
+        return _make_call_tool_result(result)
+
+    return server
+
+
+def _create_stdio_mcp_server(bridge):
+    from mcp.server import Server
+    from mcp.types import CallToolResult, Tool
+
+    from agent_tools import get_tools, execute_agent_tool
+
+    server = Server("x64dbg-mcp", instructions=SERVER_INSTRUCTIONS)
+
+    @server.list_tools()
+    async def list_tools() -> list[Tool]:
+        return get_tools()
+
+    @server.call_tool(validate_input=False)
+    async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
+        result = execute_agent_tool(name, arguments, bridge.call)
         return _make_call_tool_result(result)
 
     return server
@@ -541,30 +610,12 @@ def run_broker(argv: list[str]) -> None:
 
 
 async def run_mcp() -> None:
-    from mcp.server import Server
     from mcp.server.stdio import stdio_server
-    from mcp.types import CallToolResult, Tool
 
     from bridge_client import BridgeClient
-    from agent_tools import get_tools, execute_agent_tool, make_agent_error
 
     bridge = BridgeClient()
-    server = Server("x64dbg-mcp", instructions=SERVER_INSTRUCTIONS)
-
-    @server.list_tools()
-    async def list_tools() -> list[Tool]:
-        return get_tools()
-
-    @server.call_tool(validate_input=False)
-    async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
-        if not bridge.is_connected():
-            if not bridge.connect():
-                message = bridge.last_error or "Cannot connect to x64dbg HTTP bridge."
-                result = make_agent_error(name, arguments, "BRIDGE_UNAVAILABLE", message)
-                return _make_call_tool_result(result)
-
-        result = execute_agent_tool(name, arguments, bridge.call)
-        return _make_call_tool_result(result)
+    server = _create_stdio_mcp_server(bridge)
 
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())

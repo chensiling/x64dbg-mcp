@@ -1579,11 +1579,8 @@ def _decode_string_from_bytes(raw: bytes, strict: bool = False) -> tuple[str, st
     return None
 
 
-SEARCH_TEXT_SKIP = frozenset(" ,!.?;:'\"\t\r\n")
-
-
 def _normalize_search_text(text: str) -> str:
-    return "".join(ch.lower() for ch in text if ch not in SEARCH_TEXT_SKIP)
+    return "".join(ch.lower() for ch in text if ch.isalnum())
 
 
 def _scan_coverage(ranges: list[tuple[int, int, str]], plan_metadata: dict[str, Any]) -> dict[str, Any]:

@@ -133,7 +133,11 @@ Movement tools keep a stable `data.kind="movement"` envelope with `mode`, `from`
 
 ## MCP Transport Contract
 
+- Every public Agent Tool request is validated against its advertised input schema before debugger context collection, bridge I/O, or mutation, regardless of client or MCP SDK validation settings.
+- Bridge bodies use strict UTF-8 JSON decoding with explicit, cross-version bounds for integer digits, nesting, and container size. Malformed text, duplicate object members, non-finite numbers, and resource-bound violations are `INVALID_RESPONSE`; their payload data is never consumed.
 - A bridge response ID must exactly match its originating request ID before response data is normalized or consumed.
+- Binding-failure diagnostics never echo the untrusted received ID or any other member from the unbound response.
+- Broker-generated errors for a syntactically valid RPC request echo its string request ID and retain a stable typed error code.
 - Tools declare `outputSchema` and return structured content.
 - Text content remains as a compatibility rendering.
 - Domain errors set `CallToolResult.isError`.
