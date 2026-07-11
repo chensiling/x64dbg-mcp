@@ -1269,31 +1269,42 @@ class _StreamingStringExtractor:
                        right_start: int, right_end: int) -> bool:
         return max(left_start, right_start) < min(left_end, right_end)
 
-    def _active_utf_spans(self, exclude_alignment: int | None = None) -> list[tuple[int, int, int]]:
-        spans: list[tuple[int, int, int]] = []
+    def _active_spans(self, exclude_stream: str | None = None) -> list[tuple[str, int, int]]:
+        spans: list[tuple[str, int, int]] = []
+        if self.ascii_run is not None and exclude_stream != "ascii":
+            start = self.ascii_run["start"]
+            spans.append(("ascii", start, start + self.ascii_run["byte_length"]))
         for alignment, lane in enumerate(self.utf16_lanes):
-            if alignment == exclude_alignment:
+            stream = f"utf16:{alignment}"
+            if stream == exclude_stream:
                 continue
             starts: list[int] = []
+            ends: list[int] = []
             if lane["run"] is not None:
                 starts.append(lane["run"]["start"])
+                ends.append(lane["run"]["start"] + lane["run"]["byte_length"])
             if lane["pending_high"] is not None:
                 starts.append(lane["pending_high"][0])
+                ends.append(lane["pending_high"][0] + 2)
             if starts:
                 start = min(starts)
-                spans.append((alignment, start, max(self.frontier, start + 2)))
+                spans.append((stream, start, max(ends)))
         return spans
 
     @staticmethod
     def _group_id(start: int) -> str:
-        return f"utf16-overlap:{_hex(start)}"
+        return f"string-overlap:{_hex(start)}"
+
+    @staticmethod
+    def _record_stream(item: dict[str, Any]) -> str:
+        return "ascii" if item.get("encoding") == "ascii" else f"utf16:{item.get('alignment')}"
 
     def _mark_ambiguous(self, item: dict[str, Any], group_start: int) -> None:
         item["ambiguous"] = True
         item["overlap_group"] = self._group_id(group_start)
         item["limitation"] = AMBIGUOUS_STRING_LIMITATION
 
-    def _annotate_utf_overlap(self, item: dict[str, Any], alignment: int) -> None:
+    def _annotate_overlap(self, item: dict[str, Any], stream: str) -> None:
         start = item["_span_start"]
         end = item["_span_end"]
         starts = [start]
@@ -1301,14 +1312,14 @@ class _StreamingStringExtractor:
         overlaps = False
         overlapping_active: list[tuple[int, int]] = []
 
-        for _, active_start, active_end in self._active_utf_spans(alignment):
+        for _, active_start, active_end in self._active_spans(stream):
             if self._spans_overlap(start, end, active_start, active_end):
                 overlaps = True
                 starts.append(active_start)
                 ends.append(active_end)
                 overlapping_active.append((active_start, active_end))
         for ready in self.ready:
-            if (ready["encoding"] == "utf-16-le" and ready["alignment"] != str(alignment)
+            if (self._record_stream(ready) != stream
                     and self._spans_overlap(start, end, ready["_span_start"], ready["_span_end"])):
                 overlaps = True
                 starts.append(ready["_span_start"])
@@ -1317,13 +1328,13 @@ class _StreamingStringExtractor:
                     group_start = _addr_to_int(ready["overlap_group"].split(":", 1)[-1])
                     if group_start is not None:
                         starts.append(group_start)
-        matching_groups = [
-            group for group in self.open_groups
+        matching_groups = []
+        for group in self.open_groups:
             if (self._spans_overlap(start, end, group["start"], group["end"])
-                or any(self._spans_overlap(active_start, active_end,
-                                           group["start"], group["end"])
-                       for active_start, active_end in overlapping_active))
-        ]
+                    or any(self._spans_overlap(active_start, active_end,
+                                               group["start"], group["end"])
+                           for active_start, active_end in overlapping_active)):
+                matching_groups.append(group)
         if matching_groups:
             overlaps = True
             starts.extend(group["start"] for group in matching_groups)
@@ -1333,18 +1344,31 @@ class _StreamingStringExtractor:
 
         group_start = min(starts)
         group_end = max(ends)
+        while True:
+            connected = [
+                group for group in self.open_groups
+                if group not in matching_groups
+                and self._spans_overlap(group_start, group_end, group["start"], group["end"])
+            ]
+            if not connected:
+                break
+            matching_groups.extend(connected)
+            group_start = min(group_start, *(group["start"] for group in connected))
+            group_end = max(group_end, *(group["end"] for group in connected))
+
         self._mark_ambiguous(item, group_start)
+        matching_group_ids = {self._group_id(group["start"]) for group in matching_groups}
         for ready in self.ready:
-            if (ready["encoding"] == "utf-16-le"
-                    and self._spans_overlap(group_start, group_end,
-                                            ready["_span_start"], ready["_span_end"])):
+            if (ready.get("overlap_group") in matching_group_ids
+                    or self._spans_overlap(group_start, group_end,
+                                           ready["_span_start"], ready["_span_end"])):
                 self._mark_ambiguous(ready, group_start)
         self.open_groups = [group for group in self.open_groups if group not in matching_groups]
         self.open_groups.append({"start": group_start, "end": group_end})
         self.open_groups.sort(key=lambda group: (group["start"], group["end"]))
 
     def _prune_open_groups(self) -> None:
-        active = self._active_utf_spans()
+        active = self._active_spans()
         ready_group_ids = {item.get("overlap_group") for item in self.ready}
         retained = []
         for group in self.open_groups:
@@ -1370,8 +1394,8 @@ class _StreamingStringExtractor:
             "_span_start": run["start"], "_span_end": run["start"] + byte_length,
             "_matched": run["matched"],
         }
-        if alignment is not None:
-            self._annotate_utf_overlap(item, alignment)
+        stream = "ascii" if alignment is None else f"utf16:{alignment}"
+        self._annotate_overlap(item, stream)
         if self.query and not run["matched"]:
             return
         exact_key = (item["_span_start"], item["_span_end"], item["text"], item["encoding"])
@@ -1709,8 +1733,8 @@ def _string_record_valid(item: Any, ranges: list[tuple[int, int, str]],
     if item["ambiguous"]:
         group = item.get("overlap_group")
         group_start = _addr_to_int(group.split(":", 1)[-1]) if isinstance(group, str) else None
-        if (encoding != "utf-16-le" or not isinstance(group, str)
-                or not re.fullmatch(r"utf16-overlap:0x[0-9A-F]+", group)
+        if (not isinstance(group, str)
+                or not re.fullmatch(r"string-overlap:0x[0-9A-F]+", group)
                 or group_start is None or group != _StreamingStringExtractor._group_id(group_start)
                 or item.get("limitation") != AMBIGUOUS_STRING_LIMITATION):
             return False
@@ -2884,6 +2908,7 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
             return _error("INVALID_RESPONSE", f"{operation}: branch target fields disagree")
     elif instruction.get("branch_target") is not None or instruction.get("branch_dest") is not None:
         return _error("INVALID_RESPONSE", f"{operation}: branch target fields are present without availability")
+    memory_operand_count = 0
     for index, operand in enumerate(instruction["operands"]):
         if not isinstance(operand, dict):
             return _error("INVALID_RESPONSE", f"{operation}: operand {index} is not an object")
@@ -2899,6 +2924,19 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
             if (read_error := _memory_read_fact_error(operand.get("read"),
                                                       f"{operation} operand {index}")):
                 return read_error
+            if memory_operand_count > 0:
+                additional_read = operand["read"]
+                forbidden = {"bytes", "scalar_value", "byte_order"} & set(additional_read)
+                if (_addr_to_int(additional_read.get("width")) != 0
+                        or additional_read.get("width") != "0x0"
+                        or additional_read.get("available") is not False
+                        or additional_read.get("scalar_available") is not False
+                        or forbidden):
+                    return _error(
+                        "INVALID_RESPONSE",
+                        f"{operation}: additional memory operand {index} has unsupported read evidence",
+                    )
+            memory_operand_count += 1
         elif _addr_to_int(operand.get("value")) is None:
             return _error("INVALID_RESPONSE", f"{operation}: normal operand {index} lacks snapshot value")
 
@@ -2923,10 +2961,10 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
     memory_operands = [operand for operand in instruction["operands"]
                        if isinstance(operand, dict) and operand.get("type") == "memory"]
     primary_memory = memory_operands[0] if memory_operands else None
-    if (primary_memory is None) != (memory is None):
+    if primary_memory is not None and memory is None:
         return _error(
             "INVALID_RESPONSE",
-            f"{operation}: primary memory operand and top-level memory fact must both be present",
+            f"{operation}: primary memory operand requires a top-level memory fact",
         )
     if primary_memory is not None and isinstance(memory, dict):
         primary_address = _addr_to_int(primary_memory.get("effective_address"))
@@ -2950,11 +2988,29 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
         primary_width = _addr_to_int(primary_read.get("width")) \
             if isinstance(primary_read, dict) else None
         top_width = _addr_to_int(top_read.get("width")) if isinstance(top_read, dict) else None
-        if (memory_size is None or memory_size <= 0
-                or memory_size != primary_width or memory_size != top_width):
+        if (memory_size is None or memory.get("size") != _hex(memory_size)
+                or memory_size != primary_width or memory_size != top_width
+                or memory.get("size") != primary_read.get("width")):
             return _error(
                 "INVALID_RESPONSE",
                 f"{operation}: primary memory size and read widths disagree",
+            )
+    elif isinstance(memory, dict):
+        top_read = memory.get("read")
+        memory_size = _addr_to_int(memory.get("size"))
+        top_width = _addr_to_int(top_read.get("width")) if isinstance(top_read, dict) else None
+        forbidden = ({"bytes", "scalar_value", "byte_order"} & set(top_read)
+                     if isinstance(top_read, dict) else set())
+        if (memory.get("has_displacement_metadata") is not True
+                or "effective_address" in memory
+                or memory_size is None or memory.get("size") != _hex(memory_size)
+                or top_width != memory_size or top_read.get("width") != memory.get("size")
+                or top_read.get("available") is not False
+                or top_read.get("scalar_available") is not False
+                or forbidden):
+            return _error(
+                "INVALID_RESPONSE",
+                f"{operation}: top-level-only memory fact has an unsupported producer shape",
             )
     return None
 
@@ -2973,35 +3029,29 @@ def _structured_instruction_target(instruction: dict[str, Any]) -> tuple[
         target = _addr_to_int(instruction.get("branch_target"))
         return (_hex(target), "branch_target", []) if target is not None else (None, None, [])
 
-    limitations: list[str] = []
-    for operand in instruction.get("operands", []):
-        if not isinstance(operand, dict):
-            continue
-        if operand.get("type") == "memory":
-            read = operand.get("read")
-            if isinstance(read, dict) and read.get("scalar_available") is True:
-                scalar = _addr_to_int(read.get("scalar_value"))
-                if scalar is not None:
-                    return _hex(scalar), "operand_memory_scalar", limitations
-            if isinstance(read, dict) and isinstance(read.get("limitation"), str):
-                limitations.append(read["limitation"])
-            else:
-                limitations.append("indirect memory target scalar is unavailable")
-            continue
-        value = _addr_to_int(operand.get("value"))
-        if value is not None and value != 0:
-            limitations.append("indirect register/operand target is a dynamic debugger snapshot")
-            return _hex(value), "operand_value", limitations
-
-    memory = instruction.get("memory")
-    read = memory.get("read") if isinstance(memory, dict) else None
-    if isinstance(read, dict) and read.get("scalar_available") is True:
-        scalar = _addr_to_int(read.get("scalar_value"))
-        if scalar is not None:
-            return _hex(scalar), "memory_scalar", limitations
-    if isinstance(read, dict) and isinstance(read.get("limitation"), str):
-        limitations.append(read["limitation"])
-    return None, None, list(dict.fromkeys(limitations))
+    operands = instruction.get("operands", [])
+    operand = operands[0] if operands and isinstance(operands[0], dict) else None
+    if operand is None:
+        return None, None, []
+    if operand.get("type") == "memory":
+        read = operand.get("read")
+        if isinstance(read, dict) and read.get("scalar_available") is True:
+            scalar = _addr_to_int(read.get("scalar_value"))
+            if scalar is not None:
+                return _hex(scalar), "operand_memory_scalar", []
+        limitation = read.get("limitation") if isinstance(read, dict) else None
+        return None, None, [
+            limitation if isinstance(limitation, str)
+            else "indirect memory target scalar is unavailable"
+        ]
+    value = _addr_to_int(operand.get("value"))
+    if value is None or value == 0:
+        return None, None, []
+    return (
+        _hex(value),
+        "operand_value",
+        ["indirect register/operand target is a dynamic debugger snapshot"],
+    )
 
 
 def _structured_instruction_references(instruction: dict[str, Any]) -> list[dict[str, str]]:

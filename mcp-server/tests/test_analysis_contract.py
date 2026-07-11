@@ -416,6 +416,84 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
                 self.assertFalse(result["ok"], result)
                 self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
 
+    def test_top_only_and_zero_width_primary_memory_facts_are_valid(self):
+        unavailable = {
+            "method": "DbgMemRead", "width": "0x0", "available": False,
+            "scalar_available": False,
+            "limitation": "effective address is unavailable; value omitted",
+        }
+        top_only = instruction(
+            0x100000,
+            "mov",
+            memory={
+                "expression": "[metadata]", "displacement_or_address": "0x0",
+                "size": "0x0", "has_displacement_metadata": True,
+                "read": copy.deepcopy(unavailable),
+            },
+        )
+        primary = {
+            "index": 0, "type": "memory", "text": "[rax]", "segment": "default",
+            "constant": "0x0", "effective_address": "0x101000",
+            "read": copy.deepcopy(unavailable),
+        }
+        matched_pair = instruction(
+            0x100000,
+            "mov",
+            operands=[primary],
+            memory={
+                "expression": "[rax]", "displacement_or_address": "0x0",
+                "size": "0x0", "has_displacement_metadata": False,
+                "effective_address": "0x101000", "read": copy.deepcopy(unavailable),
+            },
+        )
+
+        for case in (top_only, matched_pair):
+            with self.subTest(shape="top-only" if case is top_only else "matched-width-zero"):
+                bridge = AnalysisBridge()
+                bridge.instructions = [case]
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+                self.assertTrue(result["ok"], result)
+
+    def test_additional_memory_read_evidence_is_rejected_and_cannot_forge_target(self):
+        primary_read = {
+            "method": "DbgMemRead", "width": "0x8", "available": False,
+            "scalar_available": False, "limitation": "primary scalar unavailable",
+        }
+        forged_read = {
+            "method": "DbgMemRead", "width": "0x8", "available": True,
+            "scalar_available": True, "scalar_value": "0xDEADBEEF",
+            "byte_order": "little", "bytes": "EFBEADDE00000000",
+        }
+        bridge = AnalysisBridge()
+        bridge.instructions = [instruction(
+            0x100000,
+            "call",
+            call=True,
+            operands=[
+                {
+                    "index": 0, "type": "memory", "text": "[rax]", "segment": "default",
+                    "constant": "0x0", "effective_address": "0x101000",
+                    "read": copy.deepcopy(primary_read),
+                },
+                {
+                    "index": 1, "type": "memory", "text": "[rbx]", "segment": "default",
+                    "constant": "0x0", "effective_address": "0x102000",
+                    "read": forged_read,
+                },
+            ],
+            memory={
+                "expression": "[rax]", "displacement_or_address": "0x0", "size": "0x8",
+                "has_displacement_metadata": False, "effective_address": "0x101000",
+                "read": copy.deepcopy(primary_read),
+            },
+        )]
+
+        result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+        self.assertNotIn("0xDEADBEEF", json.dumps(result))
+
     def test_branch_target_availability_requires_both_canonical_equal_fields(self):
         cases = []
         residual = instruction(0x100000, "call", call=True)
@@ -1223,6 +1301,64 @@ class CursorAndPaginationTests(unittest.TestCase):
             "search", {"find": "bytes", "pattern": "414141", "count": "1"}, bridge
         )
         self.assertEqual([item["addr"] for item in paged], expected)
+
+    def test_ascii_utf_conflicts_share_one_group_without_signals_across_pages(self):
+        base = 0xE10000
+        raw = b"https://ascii-utf-conflict.invalid/path\x00"
+        args = {
+            "addr": f"0x{base:X}", "size": str(len(raw)), "min_length": "4",
+        }
+
+        one_shot_bridge = AnalysisBridge()
+        one_shot_bridge.memory_regions = []
+        one_shot_bridge.pages = []
+        one_shot_bridge.add_region(base, raw, "cross-encoding")
+        one_shot = execute_agent_tool("strings", {**args, "count": "100"}, one_shot_bridge)
+        self.assertTrue(one_shot["ok"], one_shot)
+        self.assertEqual(one_shot["signals"], [])
+        expected = one_shot["data"]["strings"]
+
+        ascii_record = next(item for item in expected if item["encoding"] == "ascii")
+        utf_records = [item for item in expected if item["encoding"] == "utf-16-le"]
+        self.assertGreaterEqual(len(utf_records), 2)
+        group = ascii_record["overlap_group"]
+        self.assertRegex(group, r"^string-overlap:0x[0-9A-F]+$")
+        for item in [ascii_record, *utf_records]:
+            self.assertTrue(item["ambiguous"])
+            self.assertEqual(item["overlap_group"], group)
+            self.assertIn("multiple valid string decodings", item["limitation"])
+
+        paged_bridge = AnalysisBridge()
+        paged_bridge.memory_regions = []
+        paged_bridge.pages = []
+        paged_bridge.add_region(base, raw, "cross-encoding")
+        actual = []
+        cursor = None
+        for _ in range(len(expected) + 2):
+            page = execute_agent_tool(
+                "strings",
+                {**args, "count": "1", **({"cursor": cursor} if cursor else {})},
+                paged_bridge,
+            )
+            self.assertTrue(page["ok"], page)
+            self.assertEqual(page["signals"], [])
+            actual.extend(page["data"]["strings"])
+            cursor = page["limitations"]["cursor"]
+            if cursor is None:
+                break
+            payload = _decode_analysis_cursor(cursor)
+            self.assertIsNotNone(payload)
+            stream = payload["resume"]["stream"]
+            self.assertEqual(len(stream["utf16"]), 2)
+            self.assertLessEqual(len(stream["ready"]), 3)
+            self.assertLessEqual(len(stream["groups"]), 2)
+        else:
+            self.fail("cross-encoding pagination did not terminate")
+
+        self.assertEqual(
+            [string_record_signature(item) for item in actual],
+            [string_record_signature(item) for item in expected],
+        )
 
     def test_dense_byte_pages_read_scope_once_and_drain_terminal_pending(self):
         bridge = AnalysisBridge()
