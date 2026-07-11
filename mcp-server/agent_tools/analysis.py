@@ -22,7 +22,9 @@ def _module_summary(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     module_arg = _str_arg(args, "module")
     limit = _int_arg(args, "count", 25, 1, 100)
     module, resolution_source, module_error = _resolve_module_arg_checked(
-        bridge, module_arg, require_base_match=bool(module_arg and module_arg.lower().startswith("0x"))
+        bridge, module_arg,
+        require_base_match=bool(module_arg and module_arg.lower().startswith("0x")),
+        current_context=context_before,
     )
     if module_error:
         return module_error
@@ -261,6 +263,45 @@ def _function_bounds(bridge: BridgeCall, addr: str, failed_sources: list[str],
                         "source": "forward_window", "confidence": "low"}
 
 
+def _inclusive_function_coverage(
+        instructions: list[dict[str, Any]], inclusive_end: str, instruction_cap: int,
+        ) -> dict[str, Any]:
+    end_value = _canonical_hex_to_int(inclusive_end)
+    assert end_value is not None
+    covered_through: int | None = None
+    zero_size_stop = False
+    decode_complete = True
+    for instruction in instructions:
+        address = _canonical_hex_to_int(instruction.get("address"))
+        size = _canonical_hex_to_int(instruction.get("size"))
+        assert address is not None and size is not None
+        if instruction.get("decoded") is not True:
+            decode_complete = False
+        if size == 0:
+            zero_size_stop = True
+            break
+        covered_through = address + size - 1
+
+    bytes_complete = covered_through is not None and covered_through >= end_value
+    if bytes_complete:
+        stop_reason = "function_end"
+    elif zero_size_stop:
+        stop_reason = "decoder_stop"
+    elif len(instructions) >= instruction_cap:
+        stop_reason = "instruction_cap"
+    else:
+        stop_reason = "uncovered_suffix"
+    return {
+        "bytes_complete": bytes_complete,
+        "decode_complete": decode_complete,
+        "complete": bytes_complete and decode_complete,
+        "covered_through": _hex(min(covered_through, end_value))
+        if covered_through is not None else None,
+        "required_end": inclusive_end,
+        "stop_reason": stop_reason,
+    }
+
+
 def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
@@ -270,10 +311,11 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
     assert context_before is not None
 
     addr = _str_arg(args, "addr")
-    if not addr:
+    used_current_location = not bool(addr)
+    if used_current_location:
         registers = get_registers(bridge)
-        register_data, register_error = _registers_response_checked(
-            registers, "function analysis current IP", require_ip=True,
+        register_data, register_error = _current_registers_response_checked(
+            registers, context_before, "function analysis current IP",
         )
         if register_error:
             return register_error
@@ -328,12 +370,14 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
     seen_strings: set[tuple[str, str]] = set()
     resolver_cache: dict[str, Any] = {}
     decoded_count = 0
+    undecoded_addresses: list[str] = []
     for instruction in instructions:
         assert isinstance(instruction, dict)
         slim = _slim_instruction_fact(instruction)
         if include_disasm:
             disasm_slim.append(slim)
         if instruction["decoded"] is not True:
+            undecoded_addresses.append(str(instruction["address"]))
             warnings.append(f"Instruction at {instruction['address']} was not decoded; no facts were inferred from display text.")
             continue
         decoded_count += 1
@@ -407,6 +451,28 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
             if len(string_refs) >= 25:
                 break
 
+    exact_function_coverage = None
+    whole_function_counts_complete = False
+    if inclusive_function_end is not None:
+        exact_function_coverage = _inclusive_function_coverage(
+            instructions, inclusive_function_end, max_instr,
+        )
+        function["coverage"] = exact_function_coverage
+        whole_function_counts_complete = exact_function_coverage["complete"] is True
+        if exact_function_coverage["bytes_complete"] is not True:
+            failed_sources.append(f"disassemble:{start}:INCOMPLETE_COVERAGE")
+            warnings.append(
+                "Disassembly stopped before the inclusive function end; whole-function counts are unavailable."
+            )
+        if exact_function_coverage["decode_complete"] is not True:
+            failed_sources.extend(
+                f"disassemble:{address}:DECODE_UNAVAILABLE"
+                for address in undecoded_addresses
+            )
+            warnings.append(
+                "One or more function bytes lack decoded instruction facts; whole-function counts are unavailable."
+            )
+
     xrefs_result = get_xrefs(bridge, start)
     xrefs_source = f"get_xrefs:{start}"
     raw_xrefs_checked, xrefs_error = _xrefs_response_checked(
@@ -424,28 +490,30 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
         callers, xref_enrichment_failures = _xref_summary(bridge, raw_xrefs, 25)
         for failure in xref_enrichment_failures:
             _record_source_failure(failure, failed_sources, warnings)
-    observations.extend([
-        {"type": "disassembly", "returned": len(instructions), "decoded": decoded_count,
-         "requested": max_instr},
-        {"type": "calls", "count": len(calls)},
-        {"type": "branches", "count": len(branches)},
-        {"type": "returns", "count": len(returns)},
-        {"type": "string_references", "count": len(string_refs)},
-        {"type": "xrefs", "sample_count": len(callers)},
-    ])
+    disassembly_observation = {
+        "type": "disassembly", "returned": len(instructions), "decoded": decoded_count,
+        "requested": max_instr,
+    }
+    if exact_function_coverage is not None:
+        disassembly_observation["coverage"] = exact_function_coverage
+    observations.append(disassembly_observation)
+    for fact_type, facts in (
+            ("calls", calls), ("branches", branches), ("returns", returns),
+            ("string_references", string_refs)):
+        observation: dict[str, Any] = {"type": fact_type}
+        if inclusive_function_end is not None and not whole_function_counts_complete:
+            observation.update({
+                "observed_count": len(facts),
+                "whole_function_count_available": False,
+            })
+        else:
+            observation["count"] = len(facts)
+        observations.append(observation)
+    observations.append({"type": "xrefs", "sample_count": len(callers)})
 
     current_args = None
-    registers = get_registers(bridge)
-    register_data, register_error = _registers_response_checked(
-        registers, "get_registers:current_call_args_probe", require_ip=True,
-    )
-    if register_error:
-        failure = _resolver_failure("get_registers:current_call_args_probe", register_error)
-        _record_source_failure(failure, failed_sources, warnings)
-        current_ip = None
-    else:
-        assert register_data is not None
-        current_ip = register_data.get("rip") or register_data.get("eip")
+    current = context_before.get("current")
+    current_ip = current.get("ip") if isinstance(current, dict) else None
     start_int = _addr_to_int(start)
     end_int = _addr_to_int(end) if end else None
     ip_int = _addr_to_int(current_ip)
@@ -453,10 +521,15 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
         end_int is None
         or (ip_int <= end_int if function.get("source") == "x64dbg" else ip_int < end_int)
     ) if ip_int is not None else False
-    if (ip_int is not None and start_int is not None and start_int <= ip_int
+    if (used_current_location and ip_int is not None
+            and start_int is not None and start_int <= ip_int
             and current_in_bound):
-        current_args, args_error, args_failures, args_warnings = _current_call_args_data(bridge, stack_args=4)
+        current_args, args_error, args_failures, args_warnings = _current_call_args_data(
+            bridge, stack_args=4, context=context_before,
+        )
         if args_error:
+            if args_error.get("error", {}).get("code") == "CONTEXT_CHANGED":
+                return args_error
             failure = _resolver_failure("current_call_args", args_error)
             _record_source_failure(failure, failed_sources, warnings)
         else:
@@ -473,11 +546,20 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
     if calls and isinstance(calls[0].get("target"), dict) and calls[0]["target"].get("address"):
         next_actions.append({"tool": "examine", "args": {"addr": calls[0]["target"]["address"]},
                              "reason": "inspect the first structured call target"})
-    has_more = len(instructions) >= max_instr
-    summary = (
-        f"Function {start}{f'-{end}' if end else ''}: {decoded_count} decoded instruction(s), "
-        f"{len(calls)} call(s), {len(string_refs)} string reference(s), {len(callers)} xref sample(s)"
-    )
+    if exact_function_coverage is not None:
+        has_more = exact_function_coverage["bytes_complete"] is not True
+    else:
+        has_more = len(instructions) >= max_instr
+    if inclusive_function_end is not None and not whole_function_counts_complete:
+        summary = (
+            f"Function {start}-{end}: incomplete analysis coverage with "
+            f"{decoded_count} decoded instruction(s); whole-function call and return totals are unavailable"
+        )
+    else:
+        summary = (
+            f"Function {start}{f'-{end}' if end else ''}: {decoded_count} decoded instruction(s), "
+            f"{len(calls)} call(s), {len(string_refs)} string reference(s), {len(callers)} xref sample(s)"
+        )
     return _ok(
         summary,
         addr=addr,
@@ -497,7 +579,10 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
             next_actions=next_actions,
             warnings=list(dict.fromkeys(warnings)),
             failed_sources=list(dict.fromkeys(failed_sources)),
-            partial=bool(failed_sources),
+            partial=bool(failed_sources) or function.get("source") == "forward_window" or (
+                exact_function_coverage is not None
+                and exact_function_coverage["complete"] is not True
+            ),
             truncated=has_more,
         ),
     )
@@ -511,7 +596,9 @@ def _current_call_args(args: dict[str, Any], bridge: BridgeCall) -> dict[str, An
         return context_error
     assert context_before is not None
     stack_args = _int_arg(args, "stack_args", 4, 0, 16)
-    data, data_error, failed_sources, warnings = _current_call_args_data(bridge, stack_args=stack_args)
+    data, data_error, failed_sources, warnings = _current_call_args_data(
+        bridge, stack_args=stack_args, context=context_before,
+    )
     if data_error:
         return data_error
     assert data is not None

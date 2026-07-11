@@ -53,7 +53,9 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     thread_count = None
     current_thread = None
     thr_r = get_threads(bridge)
-    thr_d, threads_error = _threads_response_checked(thr_r, "status threads")
+    thr_d, threads_error = _threads_response_checked(
+        thr_r, "status threads", context=state_d,
+    )
     if threads_error is None and thr_d is not None:
         threads = thr_d["threads"]
         thread_count = len(threads)
@@ -62,7 +64,14 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         else:
             failed_sources.append("get_threads:EMPTY_UNVERIFIED")
     else:
-        failed_sources.append("get_threads")
+        thread_error_code = threads_error.get("error", {}).get("code") \
+            if isinstance(threads_error, dict) else None
+        if thread_error_code == "CONTEXT_CHANGED":
+            return threads_error
+        failed_sources.append(
+            f"get_threads:{thread_error_code}"
+            if thread_error_code == "CURRENT_THREAD_UNAVAILABLE" else "get_threads"
+        )
 
     breakpoint_count = None
     bp_r = get_breakpoints(bridge)
@@ -80,8 +89,8 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         ip = current_raw.get("ip")
         if _canonical_hex_to_int(ip) is None:
             regs_r = get_registers(bridge)
-            regs_d, regs_error = _registers_response_checked(
-                regs_r, "status current registers", require_ip=True,
+            regs_d, regs_error = _current_registers_response_checked(
+                regs_r, state_d, "status current registers",
             )
             ip = regs_d.get("rip") or regs_d.get("eip") if regs_d is not None else None
             if regs_error:
@@ -237,8 +246,8 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
 
     # Registers
     regs_r = get_registers(bridge)
-    regs_d, regs_error = _registers_response_checked(
-        regs_r, "state registers", require_ip=True,
+    regs_d, regs_error = _current_registers_response_checked(
+        regs_r, context_before, "state registers",
     )
     if regs_error:
         return regs_error
@@ -301,7 +310,9 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     threads_summary = None
     if include_threads:
         thr_r = get_threads(bridge)
-        thr_data, threads_error = _threads_response_checked(thr_r, "state threads")
+        thr_data, threads_error = _threads_response_checked(
+            thr_r, "state threads", context=context_before,
+        )
         if threads_error is None and thr_data is not None:
             threads_raw = thr_data["threads"]
             current_thr = thr_data.get("current_thread") if threads_raw else None
@@ -318,7 +329,14 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             if not threads_raw:
                 failed_sources.append("get_threads:EMPTY_UNVERIFIED")
         else:
-            failed_sources.append("get_threads")
+            thread_error_code = threads_error.get("error", {}).get("code") \
+                if isinstance(threads_error, dict) else None
+            if thread_error_code == "CONTEXT_CHANGED":
+                return threads_error
+            failed_sources.append(
+                f"get_threads:{thread_error_code}"
+                if thread_error_code == "CURRENT_THREAD_UNAVAILABLE" else "get_threads"
+            )
 
     # Breakpoints summary
     bps_summary = None

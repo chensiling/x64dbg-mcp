@@ -37,8 +37,24 @@ CANONICAL_DECIMAL_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 TARGET_IDENTITY_FIELDS = ("plugin_id", "target_pid", "target_image", "target_generation")
 ANALYSIS_CONTEXT_FIELDS = (
     "plugin_id", "target_pid", "target_image", "target_generation", "event_seq", "state",
+    "thread_id", "last_event", "current",
 )
 DEBUGGER_STATES = frozenset({"paused", "running", "stopped"})
+WINDOWS_DEBUG_EVENT_NAMES = {
+    1: "exception",
+    2: "create_thread",
+    3: "create_process",
+    4: "exit_thread",
+    5: "exit_process",
+    6: "load_dll",
+    7: "unload_dll",
+    8: "output_debug_string",
+    9: "rip_event",
+}
+ZERO_CODE_DEBUG_EVENT_NAMES = frozenset({
+    "plugin_loaded", "init_debug", "attach", "debug_event",
+    "paused", "resumed", "stepped", "stop_debug",
+})
 ANALYSIS_CURSOR_SCHEMA = "x64dbg-analysis-cursor-v1"
 MAX_ANALYSIS_CURSOR_LENGTH = 16384
 MAX_ANALYSIS_CURSOR_PAYLOAD_BYTES = 1024 * 1024
@@ -334,7 +350,9 @@ def _read_analysis_context(bridge: BridgeCall,
     if state_error:
         return None, state_error
     assert data is not None
-    required_text = tuple(field for field in ANALYSIS_CONTEXT_FIELDS if field != "target_image")
+    required_text = (
+        "plugin_id", "target_pid", "target_generation", "event_seq", "state",
+    )
     missing = [field for field in required_text
                if not isinstance(data.get(field), str) or not data.get(field)]
     if missing:
@@ -343,7 +361,7 @@ def _read_analysis_context(bridge: BridgeCall,
             f"{operation}: debugger target/event identity is incomplete",
             missing_fields=missing,
         )
-    snapshot = {field: data[field] for field in ANALYSIS_CONTEXT_FIELDS}
+    snapshot = {field: deepcopy(data.get(field)) for field in ANALYSIS_CONTEXT_FIELDS}
     if snapshot["state"] != "paused":
         return None, _error(
             "CONTEXT_CHANGED",
@@ -356,14 +374,30 @@ def _read_analysis_context(bridge: BridgeCall,
 def _analysis_context_key(snapshot: dict[str, Any] | None) -> tuple[Any, ...] | None:
     if not isinstance(snapshot, dict):
         return None
-    values = tuple(snapshot.get(field) for field in ANALYSIS_CONTEXT_FIELDS)
+    scalar_fields = (
+        "plugin_id", "target_pid", "target_image", "target_generation", "event_seq", "state",
+    )
+    values = tuple(snapshot.get(field) for field in scalar_fields)
+    thread_id = snapshot.get("thread_id")
+    last_event = snapshot.get("last_event")
+    current = snapshot.get("current")
     if (any(not isinstance(snapshot.get(field), str) or not snapshot.get(field)
-            for field in ANALYSIS_CONTEXT_FIELDS if field != "target_image")
+            for field in scalar_fields if field != "target_image")
             or (snapshot.get("target_image") is not None
                 and (not isinstance(snapshot.get("target_image"), str)
-                     or not snapshot.get("target_image")))):
+                     or not snapshot.get("target_image")))
+            or (thread_id is not None and _canonical_decimal_to_int(thread_id, 0xFFFFFFFF) is None)
+            or not isinstance(last_event, dict)
+            or (current is not None and not isinstance(current, dict))):
         return None
-    return values
+    last_event_key = tuple((field, last_event.get(field)) for field in (
+        "name", "debug_event_code", "process_id", "thread_id",
+    ))
+    current_key = None if current is None else tuple(
+        (field, field in current, current.get(field))
+        for field in ("ip", "module", "module_path")
+    )
+    return (*values, thread_id, last_event_key, current_key)
 
 
 def _ensure_analysis_context(bridge: BridgeCall, before: dict[str, Any],
@@ -641,10 +675,21 @@ def _debug_context_payload_checked(
     if event_shape_error:
         return None, event_shape_error
     assert isinstance(last_event, dict)
-    if (not isinstance(last_event["name"], str) or not last_event["name"]
+    event_name = last_event["name"]
+    event_code = _canonical_decimal_to_int(last_event["debug_event_code"], 0xFFFFFFFF)
+    if (not isinstance(event_name, str) or not event_name
+            or event_code is None
             or any(_canonical_decimal_to_int(last_event[field], 0xFFFFFFFF) is None
-                   for field in ("debug_event_code", "process_id", "thread_id"))):
+                   for field in ("process_id", "thread_id"))):
         return None, _error("INVALID_RESPONSE", f"{operation}: last_event is malformed")
+    expected_event_name = WINDOWS_DEBUG_EVENT_NAMES.get(event_code)
+    if ((event_code == 0 and event_name not in ZERO_CODE_DEBUG_EVENT_NAMES)
+            or (expected_event_name is not None and event_name != expected_event_name)
+            or (event_code > 9 and event_name != "debug_event")):
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: last_event name and debug event code disagree",
+            event_name=event_name, debug_event_code=last_event["debug_event_code"],
+        )
 
     should_be_active = state in {"paused", "running"}
     if active is not should_be_active:
@@ -1061,6 +1106,35 @@ def _registers_response_checked(
     return data, None
 
 
+def _current_registers_response_checked(
+        result: dict[str, Any], context: dict[str, Any], operation: str,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    data, error = _registers_response_checked(result, operation, require_ip=True)
+    if error:
+        return None, error
+    assert data is not None
+    current = context.get("current") if isinstance(context, dict) else None
+    if not isinstance(current, dict):
+        return None, _error(
+            "CURRENT_LOCATION_UNAVAILABLE",
+            f"{operation}: paused context has no current location",
+        )
+    context_ip = _canonical_hex_to_int(current.get("ip"))
+    register_ip = _canonical_hex_to_int(data.get("rip"))
+    if context_ip is None:
+        return None, _error(
+            "CURRENT_LOCATION_UNAVAILABLE",
+            f"{operation}: paused context has no valid current IP",
+        )
+    if register_ip != context_ip:
+        return None, _error(
+            "CONTEXT_CHANGED",
+            f"{operation}: register RIP does not match the paused current location; retry",
+            context_ip=_hex(context_ip), register_ip=data.get("rip"),
+        )
+    return data, None
+
+
 def _memory_map_pages_checked(result: dict[str, Any], operation: str) -> tuple[
         list[dict[str, Any]] | None, dict[str, Any] | None]:
     if not isinstance(result, dict):
@@ -1095,7 +1169,9 @@ def _memory_map_pages_checked(result: dict[str, Any], operation: str) -> tuple[
     return pages, None
 
 
-def _threads_response_checked(result: dict[str, Any], operation: str) -> tuple[
+def _threads_response_checked(
+        result: dict[str, Any], operation: str, *, context: dict[str, Any] | None = None,
+        ) -> tuple[
         dict[str, Any] | None, dict[str, Any] | None]:
     if not isinstance(result, dict):
         return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
@@ -1129,6 +1205,24 @@ def _threads_response_checked(result: dict[str, Any], operation: str) -> tuple[
                 or any(_canonical_hex_to_int(thread.get(field)) is None
                        for field in address_fields)):
             return None, _error("INVALID_RESPONSE", f"{operation}: thread entry {index} is malformed")
+    if context is not None and threads:
+        context_thread_id = context.get("thread_id") if isinstance(context, dict) else None
+        expected_thread_id = (_canonical_decimal_to_int(context_thread_id, 0xFFFFFFFF)
+                              if context_thread_id is not None else None)
+        if expected_thread_id is None:
+            return None, _error(
+                "CURRENT_THREAD_UNAVAILABLE",
+                f"{operation}: paused context has no current thread ID",
+            )
+        selected_thread_id = _canonical_hex_to_int(threads[current_index]["thread_id"])
+        if selected_thread_id != expected_thread_id:
+            return None, _error(
+                "CONTEXT_CHANGED",
+                f"{operation}: selected thread does not match the paused current thread; retry",
+                current_thread=data["current_thread"],
+                context_thread_id=context_thread_id,
+                selected_thread_id=threads[current_index]["thread_id"],
+            )
     return data, None
 
 
@@ -3043,12 +3137,13 @@ def _protect_text(protect_value: Any) -> str:
 
 
 def _resolve_module_arg_checked(bridge: BridgeCall, module_arg: str = "",
-                                require_base_match: bool = False) -> tuple[
+                                require_base_match: bool = False,
+                                current_context: dict[str, Any] | None = None) -> tuple[
                                     dict[str, Any] | None, str | None, dict[str, Any] | None]:
     if not module_arg:
         registers = get_registers(bridge)
-        register_data, register_error = _registers_response_checked(
-            registers, "resolve current module registers", require_ip=True,
+        register_data, register_error = _current_registers_response_checked(
+            registers, current_context or {}, "resolve current module registers",
         )
         if register_error:
             return None, None, register_error
@@ -4338,7 +4433,9 @@ def _describe_value(bridge: BridgeCall, value: Any, decode_string: bool = True) 
     return result
 
 
-def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[
+def _current_call_args_data(
+        bridge: BridgeCall, stack_args: int, context: dict[str, Any],
+        ) -> tuple[
         dict[str, Any] | None, dict[str, Any] | None, list[str], list[str]]:
     failed_sources: list[str] = []
     warnings: list[str] = []
@@ -4351,8 +4448,8 @@ def _current_call_args_data(bridge: BridgeCall, stack_args: int) -> tuple[
             )
 
     regs_r = get_registers(bridge)
-    regs_d, regs_error = _registers_response_checked(
-        regs_r, "current call arguments registers", require_ip=True,
+    regs_d, regs_error = _current_registers_response_checked(
+        regs_r, context, "current call arguments registers",
     )
     if regs_error:
         return None, regs_error, [], []

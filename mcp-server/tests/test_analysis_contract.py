@@ -314,7 +314,7 @@ class AnalysisBridge:
                 "target_generation": self.target_generation,
                 "event_seq": self.event_seq,
                 "thread_id": "9" if active else None,
-                "last_event": {"name": "pause", "debug_event_code": "1",
+                "last_event": {"name": "paused", "debug_event_code": "0",
                                "process_id": self.target_pid, "thread_id": "9"},
             }
             if self.state == "paused" and self.current_ip is not None:
@@ -3036,6 +3036,162 @@ class SourceBindingClosureTests(unittest.TestCase):
         self.assertEqual(final["error"]["code"], "INVALID_RESPONSE")
         self.assertNotIn("unexpected", final["context"])
 
+    def test_context_drift_discards_evidence_for_every_current_source(self):
+        def drift_mutator(field):
+            reads = 0
+
+            def mutate(result, params):
+                nonlocal reads
+                _ = params
+                reads += 1
+                data = copy.deepcopy(result["data"])
+                if reads >= 3:
+                    if field == "thread_id":
+                        data["thread_id"] = "10"
+                    elif field == "last_event":
+                        data["last_event"] = {
+                            "name": "load_dll", "debug_event_code": "6",
+                            "process_id": data["target_pid"], "thread_id": "9",
+                        }
+                    else:
+                        data["current"]["ip"] = "0x700124"
+                return ok(data)
+
+            return mutate
+
+        for field in ("thread_id", "last_event", "current"):
+            with self.subTest(field=field):
+                bridge = MutatingAnalysisBridge({
+                    "get_debug_state": drift_mutator(field),
+                })
+                result = execute_agent_tool(
+                    "examine", {"addr": "0x100000", "size": "16"}, bridge,
+                )
+
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "CONTEXT_CHANGED")
+                self.assertEqual(result["observations"], [])
+                self.assertEqual(result["derivations"], [])
+                self.assertEqual(result["signals"], [])
+
+    def test_current_location_consumers_bind_register_rip_but_explicit_scopes_do_not(self):
+        def mismatched_bridge():
+            bridge = AnalysisBridge()
+            bridge.regs["rip"] = "0x100000"
+            bridge.function = {
+                "ok": True, "start": "0x100000", "end": "0x100000", "size": "0x0",
+            }
+            bridge.instructions = [
+                instruction(0x100000, "call", display="call send",
+                            call=True, target=0x200100),
+            ]
+            bridge.labels["0x200100"] = "ws2_32.send"
+            bridge.imports["0x100000"] = [import_record(0x100000, 0x1000, "send")]
+            bridge.xrefs = [{"addr": "0x100000", "type": "call"}]
+            return bridge
+
+        for tool, arguments in (
+                ("current_call_args", {"stack_args": "0"}),
+                ("module_summary", {"count": "1"}),
+                ("analyze_function", {"count": "1"}),
+                ("state", {"include_threads": False, "include_breakpoints": False})):
+            with self.subTest(tool=tool, scope="current"):
+                result = execute_agent_tool(tool, arguments, mismatched_bridge())
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "CONTEXT_CHANGED")
+                self.assertEqual(result["observations"], [])
+                self.assertEqual(result["derivations"], [])
+                self.assertEqual(result["signals"], [])
+
+        explicit_module = mismatched_bridge()
+        summary = execute_agent_tool(
+            "module_summary", {"module": "notepad.exe", "count": "1"}, explicit_module,
+        )
+        self.assertTrue(summary["ok"], summary)
+        self.assertFalse(any(command == "get_registers" for command, _ in explicit_module.calls))
+
+        explicit_function = mismatched_bridge()
+        analysis = execute_agent_tool(
+            "analyze_function", {"addr": "0x100000", "count": "1"}, explicit_function,
+        )
+        self.assertTrue(analysis["ok"], analysis)
+        self.assertEqual(analysis["data"]["addr"], "0x100000")
+        self.assertIsNone(analysis["data"]["current_call_args"])
+
+    def test_event_name_code_mapping_and_nullable_current_facts(self):
+        valid = AnalysisBridge()("get_debug_state")["data"]
+        known_events = {
+            "1": "exception", "2": "create_thread", "3": "create_process",
+            "4": "exit_thread", "5": "exit_process", "6": "load_dll",
+            "7": "unload_dll", "8": "output_debug_string", "9": "rip_event",
+        }
+        for code, name in known_events.items():
+            with self.subTest(code=code, name=name, expected="accepted"):
+                payload = copy.deepcopy(valid)
+                payload["last_event"].update({"name": name, "debug_event_code": code})
+                self.assertIsNone(_debug_context_payload_checked(payload, "context")[1])
+
+        impossible = copy.deepcopy(valid)
+        impossible["last_event"].update({"name": "exception", "debug_event_code": "6"})
+        bridge = MutatingAnalysisBridge({
+            "get_debug_state": self._replace_data(impossible),
+        })
+        rejected = execute_agent_tool("status", {}, bridge)
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertEqual(rejected["error"]["code"], "INVALID_RESPONSE")
+
+        no_current = copy.deepcopy(valid)
+        no_current.pop("current")
+        self.assertIsNone(_debug_context_payload_checked(no_current, "context")[1])
+        bridge = MutatingAnalysisBridge({
+            "get_debug_state": self._replace_data(no_current),
+        })
+        unavailable = execute_agent_tool(
+            "state", {"include_threads": False, "include_breakpoints": False}, bridge,
+        )
+        self.assertFalse(unavailable["ok"], unavailable)
+        self.assertEqual(unavailable["error"]["code"], "CURRENT_LOCATION_UNAVAILABLE")
+
+    def test_selected_thread_binds_context_id_not_thread_number(self):
+        def state_with(bridge):
+            bridge.instructions = [instruction(0x700123, "nop", display="nop")]
+            return execute_agent_tool(
+                "state", {"include_breakpoints": False}, bridge,
+            )
+
+        control = AnalysisBridge()
+        control.threads = [thread_record(number="0xDEAD", thread_id="0x9")]
+        accepted = state_with(control)
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertFalse(accepted["limitations"]["partial"])
+        self.assertEqual(accepted["data"]["threads"]["list"][0]["id"], "0x9")
+
+        mismatch = AnalysisBridge()
+        mismatch.threads = [thread_record(number="0x9", thread_id="0xA")]
+        rejected = state_with(mismatch)
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertEqual(rejected["error"]["code"], "CONTEXT_CHANGED")
+        self.assertEqual(rejected["observations"], [])
+
+        def omit_context_thread(result, params):
+            _ = params
+            data = copy.deepcopy(result["data"])
+            data["thread_id"] = None
+            return ok(data)
+
+        nullable = state_with(MutatingAnalysisBridge({
+            "get_debug_state": omit_context_thread,
+            "get_threads": self._replace_data({
+                "threads": [thread_record(number="0x9", thread_id="0xA")],
+                "current_thread": "0x0",
+            }),
+        }))
+        self.assertTrue(nullable["ok"], nullable)
+        self.assertTrue(nullable["limitations"]["partial"])
+        self.assertIsNone(nullable["data"]["threads"])
+        self.assertIn("get_threads:CURRENT_THREAD_UNAVAILABLE",
+                      nullable["limitations"]["failed_sources"])
+
     def test_invalid_and_empty_current_thread_are_never_complete_observations(self):
         for tool, arguments in (("status", {}), ("state", {"include_breakpoints": False})):
             with self.subTest(tool=tool, case="invalid-index"):
@@ -3149,6 +3305,10 @@ class SourceBindingClosureTests(unittest.TestCase):
                 self.assertEqual(result["signals"], [])
 
     def test_inclusive_function_end_preserves_terminal_ret_and_single_byte_functions(self):
+        multibyte_ret = instruction(0x100000, "ret", display="ret")
+        multibyte_ret.update({
+            "size": "0x2", "bytes": "C390", "bytes_text": "C3 90",
+        })
         cases = (
             (
                 "terminal-ret",
@@ -3165,17 +3325,31 @@ class SourceBindingClosureTests(unittest.TestCase):
                 "0x100001",
                 "0x100000",
             ),
+            (
+                "multibyte-terminal",
+                {"ok": True, "start": "0x100000", "end": "0x100001", "size": "0x1"},
+                [multibyte_ret],
+                "0x100002",
+                "0x100000",
+            ),
         )
         for case, function, instructions, expected_end, return_addr in cases:
             with self.subTest(case=case):
                 bridge = AnalysisBridge()
                 bridge.function = function
                 bridge.instructions = instructions
+                bridge.xrefs = [{"addr": "0x100000", "type": "call"}]
 
-                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+                result = execute_agent_tool(
+                    "analyze_function",
+                    {"addr": "0x100000", "count": str(len(instructions))},
+                    bridge,
+                )
 
                 self.assertTrue(result["ok"], result)
                 self.assertEqual(result["data"]["function"]["source"], "x64dbg")
+                self.assertFalse(result["limitations"]["partial"])
+                self.assertFalse(result["limitations"]["truncated"])
                 self.assertIn(
                     {"addr": return_addr, "mnemonic": "ret"},
                     result["data"]["returns"],
@@ -3190,16 +3364,89 @@ class SourceBindingClosureTests(unittest.TestCase):
         bridge = AnalysisBridge()
         bridge.function = {"ok": True, "start": maximum, "end": maximum, "size": "0x0"}
         bridge.instructions = [instruction(0xFFFFFFFFFFFFFFFF, "ret", display="ret")]
+        bridge.modules = [{
+            "base": maximum, "size": "0x1", "name": "edge.dll",
+            "path": r"C:\fixture\edge.dll",
+        }]
+        bridge.xrefs = [{"addr": maximum, "type": "call"}]
 
-        result = execute_agent_tool("analyze_function", {"addr": maximum}, bridge)
+        result = execute_agent_tool(
+            "analyze_function", {"addr": maximum, "count": "1"}, bridge,
+        )
 
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["data"]["function"]["source"], "x64dbg")
         self.assertEqual(result["data"]["returns"], [{"addr": maximum, "mnemonic": "ret"}])
+        self.assertFalse(result["limitations"]["partial"])
+        self.assertFalse(result["limitations"]["truncated"])
         disasm_params = next(
             params for command, params in bridge.calls if command == "disassemble"
         )
         self.assertNotIn("end", disasm_params)
+
+    def test_inclusive_function_uncovered_suffix_is_partial_and_truncated(self):
+        undecoded_stop = instruction(0x100000, "", decoded=False)
+        undecoded_stop["size"] = "0x0"
+        for field in ("bytes_ok", "bytes", "bytes_text"):
+            undecoded_stop.pop(field)
+
+        two_byte_nop = instruction(0x100000, "nop", display="nop")
+        two_byte_nop.update({
+            "size": "0x2", "bytes": "6690", "bytes_text": "66 90",
+        })
+        cases = (
+            (
+                "count-cap-before-end",
+                {"ok": True, "start": "0x100000", "end": "0x100002", "size": "0x2"},
+                [instruction(0x100000, "nop"), instruction(0x100001, "nop")],
+                "2",
+            ),
+            (
+                "zero-size-decoder-stop",
+                {"ok": True, "start": "0x100000", "end": "0x100001", "size": "0x1"},
+                [undecoded_stop],
+                "2",
+            ),
+            (
+                "uncovered-suffix",
+                {"ok": True, "start": "0x100000", "end": "0x100003", "size": "0x3"},
+                [two_byte_nop],
+                "4",
+            ),
+        )
+        for case, function, instructions, count in cases:
+            with self.subTest(case=case):
+                bridge = AnalysisBridge()
+                bridge.function = function
+                bridge.instructions = instructions
+                bridge.xrefs = [{"addr": "0x100000", "type": "call"}]
+
+                result = execute_agent_tool(
+                    "analyze_function", {"addr": "0x100000", "count": count}, bridge,
+                )
+
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["data"]["function"]["source"], "x64dbg")
+                self.assertEqual(result["data"]["calls"], [])
+                self.assertEqual(result["data"]["returns"], [])
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertTrue(result["limitations"]["truncated"])
+
+    def test_forward_window_keeps_count_cap_semantics_without_a_bound(self):
+        bridge = AnalysisBridge()
+        bridge.function = {"ok": False}
+        bridge.instructions = [
+            instruction(0x100000, "nop"), instruction(0x100001, "ret"),
+        ]
+        bridge.xrefs = [{"addr": "0x100000", "type": "call"}]
+
+        result = execute_agent_tool(
+            "analyze_function", {"addr": "0x100000", "count": "2"}, bridge,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["function"]["source"], "forward_window")
+        self.assertTrue(result["limitations"]["truncated"])
 
     def test_required_disassembly_envelope_and_sequence_matrix(self):
         def mutation(case):

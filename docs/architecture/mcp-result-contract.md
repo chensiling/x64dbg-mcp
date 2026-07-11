@@ -29,6 +29,13 @@
 - `DbgFunctionGet` returns an inclusive `start`/`end` range. A one-byte function has `start == end`; the bridge-compatible `size` field is the span `end - start`, not a byte count. Disassembly consumers convert the inclusive end to an overflow-safe exclusive bound.
 - `THREADLIST.CurrentThread` is a zero-based index into `threads`; it is independent of each entry's `ThreadNumber`. The producer's empty-list `0x0` sentinel does not identify a current thread and must be reported as unverified or partial.
 
+### Cross-Source Coherence
+
+- Analysis start and completion contexts bind `thread_id`, `last_event`, and `current` in addition to target identity, generation, event sequence, and state. Drift is a typed context-change failure and cannot retain evidence.
+- Current-location consumers bind a full register dump's `rip` to non-null `context.current.ip`. A non-empty thread list binds its selected entry's `thread_id` to non-null `context.thread_id`; it never compares the independent `ThreadNumber`.
+- Known debug-event names and numeric codes must match the plugin producer mapping. Producer-authorized null image, thread, or current fields remain valid, but consumers that require those facts return a typed failure or explicit partial result.
+- Function completion is derived from decoded byte coverage of the native inclusive range. Reaching the inclusive end is complete even when the instruction count equals the cap; a cap, zero-size decode stop, or uncovered suffix before that end is partial/truncated and cannot authorize complete whole-function counts.
+
 ## Output Envelope
 
 Every tool retains the stable `ok`, `data`, and `error` fields and adds structured metadata:
