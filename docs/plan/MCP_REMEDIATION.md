@@ -1,0 +1,50 @@
+# MCP Correctness Remediation Tracker
+
+## Objective
+
+Make debugger results deterministic, mutations verifiable, heuristic signals non-semantic, and MCP outputs structured enough for an LLM to give correct user-facing answers.
+
+## Status Legend
+
+| Status | Meaning |
+|---|---|
+| `pending` | Not implemented |
+| `in-progress` | Assigned to a development task |
+| `review` | Implemented; independent verification pending |
+| `done` | Reviewed, merged, and acceptance checks passed |
+| `deferred` | Explicitly outside the current delivery |
+
+## Fixes And Acceptance
+
+| ID | Status | Task | Required Fix | Acceptance |
+|---|---|---|---|---|
+| F-01 | in-progress | bridge-001 / agent-core-001 | Strict address normalization and equality | Bare, signed, boolean, whitespace, and overflow addresses fail; equivalent canonical addresses compare equal |
+| F-02 | in-progress | agent-core-001 | Strict quantity and boolean parsing | Present invalid or out-of-range values return typed errors; no silent default or clamp |
+| F-03 | in-progress | bridge-001 / agent-core-001 | Expression and register validation | Invalid evaluate/set returns `INVALID_EXPRESSION`; register remains unchanged |
+| F-04 | in-progress | agent-core-001 | Uniform response normalization | `success=false` and domain failures set `ok=false` and MCP `isError=true`; `error:null` stays successful |
+| F-05 | in-progress | agent-core-001 | Empty, failed, and partial results are distinct | Required source failures cannot produce a successful empty result |
+| F-06 | in-progress | agent-core-001 | Transactional patch/set/undo | Success requires independent readback match; undo is retained after failed restore; partial writes are reported |
+| F-07 | in-progress | agent-core-001 | Transactional breakpoint lifecycle | Validate before set; set/delete/toggle/condition are independently verified; partial changes are explicit |
+| F-08 | in-progress | agent-core-001 | Stable movement result | Step/run/go-to retain from/to/target/diffs/watch data when a breakpoint is hit |
+| F-09 | in-progress | bridge-001 / agent-analysis-001 | Structured disassembly and operands | Plugin returns structured instruction facts; Agent Tools do not regex-parse display text for deterministic fields |
+| F-10 | in-progress | bridge-001 / agent-analysis-001 | Stable single-target identity and event context | Status distinguishes target image/PID from current module and reports state/event metadata |
+| F-11 | pending | agent-analysis-001 | Evidence class separation | API/RWX/string classifiers emit rule-based signals with limitations, not behavior findings |
+| F-12 | pending | agent-analysis-001 | Complete search/string coverage contract | Module base scans module size; UTF-16 and dedup supported; coverage, truncation, and cursor are explicit |
+| F-13 | in-progress | agent-core-001 / integration-001 | Native MCP structured output | Non-null structured content, output schema, domain `isError`, server instructions, and tool annotations |
+| F-14 | pending | integration-001 | Dependency, docs, and descriptions align | Runtime dependency is pinned to a verified range; schemas/descriptions match behavior; README is current |
+| F-15 | pending | integration-001 | Automated regression and package verification | Contract tests, error tests, py_compile, C++ build, and packaged-server smoke checks pass |
+| F-16 | deferred | backlog | Multi-session selection and switching | Deferred by user; no current implementation requirement |
+
+## Live Baseline Evidence
+
+- Valid evaluate returned `0x30`; invalid evaluate returned outer success with `success=false` and `0x0`.
+- Bare address `"1000"` returned a successful empty examine result.
+- Invalid register expression changed live `R12` from `0x1` to `0x0`; it was restored before execution.
+- Raw patch `EB00 -> 9090 -> EB00`, single-step, breakpoint hit, deletion, and cleanup all passed with independent readback.
+- Notepad was labeled with anti-debug, crypto, and network behavior signals; `SendMessageW` matched network by substring.
+- MCP returned JSON text with null structured content.
+- Status reported current `ntdll.dll` while the debuggee image was Notepad.
+
+## Completion Gate
+
+All non-deferred rows must be `done`. The final package is then handed to the user for deployment and live x64dbg validation.

@@ -1,0 +1,116 @@
+# MCP Result Contract
+
+## Input Contract
+
+### Addresses
+
+- Accepted form: `^0[xX][0-9A-Fa-f]+$`.
+- Canonical form: uppercase digits with a lowercase prefix, for example `0x7FF642030338`.
+- Values must fit the target pointer width. The current plugin is x64 and rejects values above `0xFFFFFFFFFFFFFFFF`.
+- Bare numbers, signed values, whitespace, booleans, and overflow are `INVALID_ADDRESS`.
+- Address equality compares parsed values, never source spelling.
+
+### Quantities And Booleans
+
+- Counts, sizes, offsets, and timeouts cross MCP schemas as strings.
+- Missing optional values may use documented defaults.
+- Present but invalid or out-of-range values return `INVALID_PARAM`; they are never defaulted or clamped silently.
+- Boolean tool fields use JSON booleans. Internal composition may use exact `"true"` / `"false"` strings for backward compatibility.
+
+### Expressions
+
+- `evaluate` and register values use x64dbg expression syntax.
+- Expression validity is checked before mutation.
+- Invalid expressions return `INVALID_EXPRESSION` and do not change debugger state.
+- Successful values are returned as canonical hex strings. Optional decimal display is derived by the MCP layer.
+
+## Output Envelope
+
+Every tool retains the stable `ok`, `data`, and `error` fields and adds structured metadata:
+
+```json
+{
+  "schema_version": "1",
+  "ok": true,
+  "context": {
+    "plugin_id": "2520:21464",
+    "target_pid": "1234",
+    "target_image": "C:\\path\\sample.exe",
+    "target_generation": "1",
+    "state_before": "paused",
+    "state_after": "paused",
+    "event_seq": "42",
+    "observed_at": "2026-07-11T14:00:00+08:00"
+  },
+  "request": {
+    "requested": {},
+    "effective": {}
+  },
+  "data": {
+    "kind": "tool-specific",
+    "summary": ""
+  },
+  "observations": [],
+  "derivations": [],
+  "signals": [],
+  "limitations": {
+    "warnings": [],
+    "failed_sources": [],
+    "partial": false,
+    "truncated": false,
+    "has_more": false,
+    "cursor": null
+  },
+  "verification": null,
+  "error": null
+}
+```
+
+### Evidence Classes
+
+| Class | Meaning | Confidence Owner |
+|---|---|---|
+| `observations` | Direct bridge facts | None required |
+| `derivations` | Reproducible calculations with method and inputs | MCP method reliability |
+| `signals` | Rule or heuristic matches with rule ID and limitations | MCP detection reliability only |
+| Semantic hypothesis | Meaning, intent, relevance, or behavior | LLM final response |
+
+### Errors And Empty Results
+
+- Protocol/schema errors and domain errors set MCP `isError=true`.
+- `ok=false` contains a typed error and preserves bridge details.
+- A successful empty collection means every required source succeeded and coverage is complete.
+- Partial results set `limitations.partial=true` and enumerate `failed_sources`.
+- Pagination exposes `has_more` and a continuation `cursor` tied to the effective query.
+
+## Mutation Contract
+
+```text
+validate -> snapshot -> mutate -> readback -> compare -> commit undo
+```
+
+`verification` contains the requested value, observed value, method, and `matched`. A mutation returns `ok=true` only when `matched=true`. Failed writes perform readback because a bridge write failure can still represent a partial cross-page write. Undo history is removed only after successful restoration.
+
+## Movement Contract
+
+Movement tools keep a stable `data.kind="movement"` envelope with `mode`, `from`, `to`, `target`, `state`, `stop_reason`, `changed_regs`, `watched_memory`, and a nested state snapshot. Hitting a breakpoint never replaces the movement result with an unrelated state shape.
+
+## MCP Transport Contract
+
+- Tools declare `outputSchema` and return structured content.
+- Text content remains as a compatibility rendering.
+- Domain errors set `CallToolResult.isError`.
+- Tool annotations describe read-only, destructive, idempotent, and open-world behavior.
+- Server instructions require target confirmation, limitation checks, independent evidence for semantic claims, mutation authorization, and readback before reporting success.
+
+## LLM Final Response
+
+The LLM answers in this order when applicable:
+
+1. Direct conclusion.
+2. Target identity and paused location.
+3. Confirmed observations with key addresses.
+4. Semantic inference and confidence.
+5. Coverage limits, failed sources, and alternatives.
+6. Mutation before/after values and verification result.
+
