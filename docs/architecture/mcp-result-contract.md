@@ -83,6 +83,13 @@ Every tool retains the stable `ok`, `data`, and `error` fields and adds structur
 - Partial results set `limitations.partial=true` and enumerate `failed_sources`.
 - Pagination exposes `has_more` and a continuation `cursor` tied to the effective query.
 
+### Ambiguous Decoding
+
+- Byte-identical string candidates are deduplicated, but conflicting valid UTF-16LE alignments are preserved as separate observations.
+- Conflicting records include a stable `overlap_group`, `alignment`, `ambiguous=true`, and a limitation. Heuristic ranking never deletes an otherwise valid observation.
+- Ambiguous records use deterministic finalization order. One-shot results and concatenated pages must use the same order, and continuation cursors bind that ordering rule.
+- Ambiguous text does not produce a semantic or API signal unless independent exact evidence resolves the interpretation.
+
 ## Mutation Contract
 
 ```text
@@ -113,4 +120,3 @@ The LLM answers in this order when applicable:
 4. Semantic inference and confidence.
 5. Coverage limits, failed sources, and alternatives.
 6. Mutation before/after values and verification result.
-
