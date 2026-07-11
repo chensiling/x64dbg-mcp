@@ -4,6 +4,7 @@ x64dbg MCP Bridge Client - HTTP communication with the bridge plugin.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -24,6 +25,45 @@ INSTANCE_DIR = Path(tempfile.gettempdir()) / "x64dbg-mcp" / "instances"
 ADDR_KEYS = {"addr", "address", "module_base", "base", "start", "end", "from", "to"}
 ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
 MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
+
+
+class StrictJsonError(ValueError):
+    """Raised when a JSON body uses syntax outside strict JSON."""
+
+
+class DuplicateJsonMemberError(StrictJsonError):
+    """Raised when strict JSON decoding encounters a duplicate object member."""
+
+
+def _reject_duplicate_json_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateJsonMemberError("Duplicate JSON object member")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite_json_constant(value: str) -> Any:
+    raise StrictJsonError(f"Non-finite JSON number is not allowed: {value}")
+
+
+def _parse_finite_json_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise StrictJsonError("Non-finite JSON number is not allowed")
+    return parsed
+
+
+def _strict_json_loads(raw: bytes | str) -> Any:
+    """Decode a UTF-8 JSON body without accepting duplicate object members."""
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_members,
+        parse_constant=_reject_nonfinite_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
 
 
 def _error_response(code: str, message: str, bridge_id: Any = None,
@@ -211,10 +251,10 @@ class BridgeClient:
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=timeout_ms / 1000) as response:
-                raw = response.read(DEFAULT_BUFFER_SIZE).decode("utf-8").strip()
+                raw = response.read(DEFAULT_BUFFER_SIZE)
         except urllib.error.HTTPError as exc:
-            raw = exc.read(DEFAULT_BUFFER_SIZE).decode("utf-8").strip()
-        return json.loads(raw) if raw else {}
+            raw = exc.read(DEFAULT_BUFFER_SIZE)
+        return _strict_json_loads(raw)
 
     def _probe_url(self, url: str) -> bool:
         original_url = self._base_url
@@ -312,7 +352,9 @@ class BridgeClient:
         try:
             response = self._http_json("POST", "/rpc", request, timeout_ms=timeout_ms)
             return _normalize_rpc_response(response, request["id"])
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, RuntimeError) as exc:
+        except (StrictJsonError, UnicodeDecodeError, json.JSONDecodeError):
+            return _error_response("INVALID_RESPONSE", "Bridge returned malformed JSON")
+        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
             self.disconnect()
             return _error_response("TRANSPORT_ERROR", str(exc))
 

@@ -6,6 +6,19 @@ ADDRESS_HELP = "Hex address string (e.g. '0x7FF642030338')."
 ADDRESS_REQ = "Hex address string (e.g. '0x7FF642030338'). Required."
 ADDRESS_PATTERN = r"^0[xX][0-9A-Fa-f]+$"
 QUANTITY_PATTERN = r"^(?:[0-9]+|0[xX][0-9A-Fa-f]+)$"
+POSITIVE_QUANTITY_PATTERN = r"^(?:0*[1-9][0-9]*|0[xX]0*[1-9A-Fa-f][0-9A-Fa-f]*)$"
+HEX_BYTES_PATTERN = (
+    r"^[ \t\r\n,_-]*(?:0[ \t\r\n,_-]*[xX])?"
+    r"(?:(?:[ \t\r\n,_-]*[0-9A-Fa-f]){2})+[ \t\r\n,_-]*$"
+)
+SEARCH_BYTES_PATTERN = (
+    r"^[ \t\r\n,_-]*(?:0[ \t\r\n,_-]*[xX])?"
+    r"(?:(?:[ \t\r\n,_-]*[0-9A-Fa-f]){2}){1,256}[ \t\r\n,_-]*$"
+)
+NOP_COUNT_PATTERN = (
+    r"^(?:0*[1-9]|0*[1-5][0-9]|0*6[0-4]|"
+    r"0[xX]0*(?:[1-9A-Fa-f]|[1-3][0-9A-Fa-f]|40))$"
+)
 
 AGENT_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -207,7 +220,7 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "inputSchema": {
             "type": "object",
             "properties": {
-                "addr": {"type": "string", "description": ADDRESS_REQ},
+                "addr": {"type": "string", "pattern": ADDRESS_PATTERN, "description": ADDRESS_REQ},
                 "watch_addrs": {
                     "type": "array", "items": {"type": "string"},
                     "description": "Memory addresses to snapshot and diff after arriving (8 bytes each).",
@@ -435,10 +448,12 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "bytes": {
                     "type": "string",
                     "minLength": 1,
+                    "pattern": HEX_BYTES_PATTERN,
                     "description": "Raw hex bytes to write (e.g. '90 90' or '9090').",
                 },
                 "nop_count": {
                     "type": "string",
+                    "pattern": NOP_COUNT_PATTERN,
                     "description": "Shortcut: write 1-64 NOP (0x90) bytes at addr.",
                 },
             },
@@ -485,7 +500,11 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "enum": ["set", "delete", "toggle", "list", "condition", "clear_all"],
                     "description": "Breakpoint action to perform.",
                 },
-                "addr": {"type": "string", "description": "Address for set/delete/toggle/condition."},
+                "addr": {
+                    "type": "string",
+                    "pattern": ADDRESS_PATTERN,
+                    "description": "Address for set/delete/toggle/condition.",
+                },
                 "type": {
                     "type": "string", "enum": ["normal", "hardware", "memory"],
                     "default": "normal",
@@ -528,7 +547,32 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 },
                 {
                     "if": {"properties": {"action": {"const": "condition"}}, "required": ["action"]},
-                    "then": {"anyOf": [{"required": ["condition"]}, {"required": ["conditions"]}]},
+                    "then": {
+                        "oneOf": [
+                            {"required": ["condition"], "not": {"required": ["conditions"]}},
+                            {"required": ["conditions"], "not": {"required": ["condition"]}},
+                        ],
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "set"}}, "required": ["action"]},
+                    "then": {"not": {"required": ["condition", "conditions"]}},
+                },
+                {
+                    "if": {
+                        "properties": {
+                            "action": {"enum": ["delete", "toggle", "list", "clear_all"]},
+                        },
+                        "required": ["action"],
+                    },
+                    "then": {
+                        "not": {
+                            "anyOf": [
+                                {"required": ["condition"]},
+                                {"required": ["conditions"]},
+                            ],
+                        },
+                    },
                 },
             ],
         },
@@ -555,7 +599,7 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 },
                 "pattern": {
                     "type": "string",
-                    "maxLength": 1024,
+                    "maxLength": 2048,
                     "description": "Search pattern: up to 256 decoded bytes for hex, or 256 characters for text.",
                 },
                 "count": {
@@ -569,6 +613,26 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 },
             },
             "required": ["find", "pattern"],
+            "allOf": [
+                {
+                    "if": {"properties": {"find": {"const": "string"}}, "required": ["find"]},
+                    "then": {
+                        "properties": {
+                            "pattern": {
+                                "minLength": 1,
+                                "maxLength": 256,
+                                "pattern": r"[^\W_]",
+                            },
+                        },
+                    },
+                },
+                {
+                    "if": {"properties": {"find": {"const": "bytes"}}, "required": ["find"]},
+                    "then": {
+                        "properties": {"pattern": {"pattern": SEARCH_BYTES_PATTERN}},
+                    },
+                },
+            ],
         },
     },
     {
@@ -612,8 +676,16 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "minLength": 1,
                     "description": "Module name (e.g. 'kernel32.dll') or base address to scan.",
                 },
-                "addr": {"type": "string", "description": "Start address of the range to scan."},
-                "size": {"type": "string", "description": "Size of the range to scan. Required if addr is given."},
+                "addr": {
+                    "type": "string",
+                    "pattern": ADDRESS_PATTERN,
+                    "description": "Start address of the range to scan.",
+                },
+                "size": {
+                    "type": "string",
+                    "pattern": POSITIVE_QUANTITY_PATTERN,
+                    "description": "Positive size of the range to scan. Required if addr is given.",
+                },
                 "min_length": {
                     "type": "string", "default": "4",
                     "description": "Minimum string length (1-256).",
@@ -719,4 +791,4 @@ for _definition in AGENT_TOOL_DEFINITIONS:
         elif _property_name == "watch_addrs":
             _property.setdefault("items", {})["pattern"] = ADDRESS_PATTERN
         elif _property_name in _QUANTITY_PROPERTIES and _property.get("type") == "string":
-            _property["pattern"] = QUANTITY_PATTERN
+            _property.setdefault("pattern", QUANTITY_PATTERN)

@@ -24,7 +24,7 @@ x64dbg 调试引擎
 - **Agent 工具层**（暴露给 LLM）：25 个意图驱动的工具（`status`、`pause`、`state`、`module_summary`、`analyze_function` 等），每个回答 LLM 的一个具体调试/逆向问题
 - **桥命令 SDK**（内部，不暴露）：38 个原子操作函数（`read_memory`、`get_registers`、`disassemble` 等），仅供 Agent 工具层组合编织
 
-全链路十六进制字符串传递，任意 MCP 客户端零精度丢失。插件默认只监听 `127.0.0.1`，从 `21464` 开始自动选择可用端口。Broker 默认监听 `127.0.0.1:21463`，`/health` 提供可视化状态页，`/api/health` 提供 watchdog JSON 状态。
+地址在全链路以十六进制字符串传递，PID、generation 和 event counter 使用规范十进制字符串，任意 MCP 客户端均不会发生整数精度丢失。插件默认只监听 `127.0.0.1`，从 `21464` 开始自动选择可用端口。Broker 默认监听 `127.0.0.1:21463`，`/health` 提供可视化状态页，`/api/health` 提供 watchdog JSON 状态。
 
 ## 结果合同与 LLM 分工
 
@@ -101,6 +101,7 @@ pip install -r requirements.txt
 
 ```
 mcp>=1.28.0,<1.29.0
+jsonschema>=4.25.1,<5.0.0
 ```
 
 构建脚本只复制依赖清单，不会安装 Python 包；源码环境和最终部署环境都必须安装该固定范围。
@@ -182,7 +183,7 @@ mcp-server\                        ← 复制到 build\x64dbg-mcp\
     modify.py                     set / patch / undo / breakpoint
     discover.py                   search / symbols / strings
     query.py                      evaluate / labels / comments
-  requirements.txt                运行时依赖：mcp>=1.28.0,<1.29.0
+  requirements.txt                运行时依赖：mcp 与 jsonschema 的固定兼容范围
   web\health.html                 Broker健康状态可视化页面
 
 mcp-server\tool_registry.py 是旧版工具映射，仅在源码中保留参考，不会复制到 `build\x64dbg-mcp\`；构建脚本会在组包时删除历史残留的 `tool_registry.py`、旧版 `agent_tools.py` 和 Python `__pycache__` 缓存目录。
@@ -307,7 +308,7 @@ python -c "import sys; sys.path.insert(0, 'mcp-server'); from agent_tools import
 python -m pip check
 ```
 
-当前 discovery 基线为 136 项测试；schema 命令应输出 `25 tools / 50 schemas OK`。真机验证仍需将最终 `build\mcp_bridge.dp64` 和 `build\x64dbg-mcp\` 一起部署到 x64dbg。
+当前 discovery 基线为 156 项测试；schema 命令应输出 `25 tools / 50 schemas OK`。真机验证仍需将最终 `build\mcp_bridge.dp64` 和 `build\x64dbg-mcp\` 一起部署到 x64dbg。
 
 ## Agent 工具列表 (25)
 
@@ -436,7 +437,7 @@ breakpoint action="set" addr="0x7FFC91037160" type="hardware" hw_type="write" hw
 - **C++ 插件 + localhost HTTP**——插件实例按端口区分；当前 MCP 交付只自动路由一个明确的 active session
 - **菜单控制启停**——插件加载后不自动启动；通过 Plugins 菜单手动启动/关闭 MCP 服务，无 CMD 窗口
 - **Broker health 页面**——`/health` 返回可视化 HTML，`/api/health` 返回 watchdog 使用的 JSON
-- **插件 watchdog**——C 插件定期检查 broker，不可用时尝试重启，连续失败后弹窗提醒
+- **插件 watchdog**——C++ 插件定期检查 broker，不可用时尝试重启，连续失败后弹窗提醒
 
 ## 错误码
 
@@ -459,5 +460,5 @@ breakpoint action="set" addr="0x7FFC91037160" type="hardware" hw_type="write" hw
 
 - Windows 10/11 x64
 - x64dbg（2024 及以后版本）
-- Python 3.10+，安装 `mcp>=1.28.0,<1.29.0`
+- Python 3.10+，安装 `mcp>=1.28.0,<1.29.0` 和 `jsonschema>=4.25.1,<5.0.0`
 - Visual Studio 2022 Build Tools（编译插件用）
