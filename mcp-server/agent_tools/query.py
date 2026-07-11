@@ -28,19 +28,19 @@ def _labels(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
     r = enum_labels(bridge)
-    d = _raw_data(r)
-    if isinstance(d, dict):
-        labels_list = d.get("labels", [])
-        return _ok(f"{d.get('count', len(labels_list))} label(s)", labels=labels_list)
-    return _remap_bridge_error(r, "labels")
+    labels_list, collection_error = _require_list_payload(r, "labels", "labels")
+    if collection_error:
+        return collection_error
+    assert labels_list is not None
+    return _ok(f"{len(labels_list)} label(s)", labels=labels_list)
 
 
 def _comments(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
     r = enum_comments(bridge)
-    d = _raw_data(r)
-    if isinstance(d, dict):
-        comments_list = d.get("comments", [])
-        return _ok(f"{d.get('count', len(comments_list))} comment(s)", comments=comments_list)
-    return _remap_bridge_error(r, "comments")
+    comments_list, collection_error = _require_list_payload(r, "comments", "comments")
+    if collection_error:
+        return collection_error
+    assert comments_list is not None
+    return _ok(f"{len(comments_list)} comment(s)", comments=comments_list)

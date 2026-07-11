@@ -522,6 +522,103 @@ class SourceFailureTests(unittest.TestCase):
     def setUp(self):
         self.bridge = FakeBridge()
 
+    def test_status_rejects_malformed_state_and_active_target_identity(self):
+        for payload in ({}, {"state": None}, {"state": "invalid"}):
+            with self.subTest(payload=payload):
+                def malformed_status(command, params=None, response=payload):
+                    if command == "get_debug_state":
+                        return ok(response)
+                    return self.bridge(command, params)
+
+                result = execute_agent_tool("status", {}, malformed_status)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+
+        valid = {
+            "state": "paused",
+            "plugin_id": self.bridge.plugin_id,
+            "target_pid": self.bridge.target_pid,
+            "target_image": self.bridge.target_image,
+            "target_generation": self.bridge.target_generation,
+        }
+        for missing_field in ("plugin_id", "target_pid", "target_image", "target_generation"):
+            with self.subTest(missing_field=missing_field):
+                payload = {key: value for key, value in valid.items() if key != missing_field}
+
+                def incomplete_status(command, params=None, response=payload):
+                    if command == "get_debug_state":
+                        return ok(response)
+                    return self.bridge(command, params)
+
+                result = execute_agent_tool("status", {}, incomplete_status)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertIn(missing_field, result["error"]["details"]["missing_fields"])
+
+    def test_required_collections_reject_malformed_success_and_allow_explicit_empty(self):
+        for tool, command, key in (
+            ("labels", "enum_labels", "labels"),
+            ("comments", "enum_comments", "comments"),
+        ):
+            for payload in ({}, {key: None}, {key: {}}, {key: "not-a-list"}):
+                with self.subTest(tool=tool, payload=payload):
+                    bridge = FakeBridge()
+
+                    def malformed_collection(call, params=None, response=payload):
+                        if call == command:
+                            return ok(response)
+                        return bridge(call, params)
+
+                    result = execute_agent_tool(tool, {}, malformed_collection)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+
+            bridge = FakeBridge()
+
+            def empty_collection(call, params=None):
+                if call == command:
+                    return ok({key: []})
+                return bridge(call, params)
+
+            result = execute_agent_tool(tool, {}, empty_collection)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["data"][key], [])
+            self.assertFalse(result["limitations"]["partial"])
+
+    def test_go_to_marks_malformed_post_run_state_partial_without_losing_envelope(self):
+        for payload in ({}, {"state": None}, {"state": "invalid"}):
+            with self.subTest(payload=payload):
+                bridge = FakeBridge()
+                state_reads = 0
+
+                def malformed_post_state(command, params=None, response=payload):
+                    nonlocal state_reads
+                    if command == "get_debug_state":
+                        state_reads += 1
+                        if state_reads == 2:
+                            return ok(response)
+                    return bridge(command, params)
+
+                result = execute_agent_tool("go_to", {"addr": "0x3000"}, malformed_post_state)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["data"]["kind"], "movement")
+                self.assertEqual(result["data"]["to"], "0x3000")
+                self.assertEqual(result["data"]["state"], "unknown")
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertIn("get_debug_state:go_to_wait", result["limitations"]["failed_sources"])
+
+        bridge = FakeBridge()
+
+        def malformed_pre_state(command, params=None):
+            if command == "get_debug_state":
+                return ok({})
+            return bridge(command, params)
+
+        rejected = execute_agent_tool("go_to", {"addr": "0x3000"}, malformed_pre_state)
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(rejected["error"]["code"], "INVALID_RESPONSE")
+        self.assertFalse(any(command in {"set_breakpoint", "run"} for command, _ in bridge.calls))
+
     def test_examine_required_memory_failure_is_not_successful_empty(self):
         self.bridge.queue_failure("read_memory", "READ_FAILED", "string probe failed")
         self.bridge.queue_failure("read_memory", "READ_FAILED", "fallback failed")

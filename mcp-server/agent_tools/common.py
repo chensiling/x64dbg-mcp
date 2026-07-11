@@ -28,6 +28,7 @@ MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
 ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
 QUANTITY_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9A-Fa-f]+)$")
 TARGET_IDENTITY_FIELDS = ("plugin_id", "target_pid", "target_image", "target_generation")
+DEBUGGER_STATES = frozenset({"paused", "running", "stopped"})
 
 
 class AgentToolError(ValueError):
@@ -258,12 +259,11 @@ def _workflow_fields(findings: list[dict[str, Any]] | None = None,
 def _require_paused(bridge: BridgeCall) -> dict | None:
     """Return None if debugger is paused, otherwise an error dict with actionable message."""
     r = get_debug_state(bridge)
-    if not r.get("ok"):
-        return _remap_bridge_error(r, "read debugger state")
-    d = _raw_data(r)
-    if not isinstance(d, dict):
-        return _error("INVALID_RESPONSE", "read debugger state: bridge returned no state object")
-    st = d.get("state") if isinstance(d, dict) else "unknown"
+    d, state_error = _require_debug_state_payload(r, "read debugger state")
+    if state_error:
+        return state_error
+    assert d is not None
+    st = d["state"]
     if st == "paused":
         return None
     if st == "running":
@@ -275,11 +275,10 @@ def _require_paused(bridge: BridgeCall) -> dict | None:
 
 def _read_target_identity(bridge: BridgeCall) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
     result = get_debug_state(bridge)
-    if not result.get("ok"):
-        return None, _remap_bridge_error(result, "read target identity")
-    data = _raw_data(result)
-    if not isinstance(data, dict):
-        return None, _error("INVALID_RESPONSE", "read target identity: bridge returned no context object")
+    data, state_error = _require_debug_state_payload(result, "read target identity")
+    if state_error:
+        return None, state_error
+    assert data is not None
     missing = [
         field for field in TARGET_IDENTITY_FIELDS
         if not isinstance(data.get(field), str) or not data.get(field)
@@ -388,6 +387,40 @@ def _hex(v: int) -> str:
 
 def _raw_data(result: dict) -> Any:
     return result.get("data") if isinstance(result, dict) and result.get("ok") else None
+
+
+def _require_debug_state_payload(result: dict, operation: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if not result.get("ok"):
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    if not isinstance(data, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no debugger state object")
+    state = data.get("state")
+    if not isinstance(state, str) or state not in DEBUGGER_STATES:
+        return None, _error(
+            "INVALID_RESPONSE",
+            f"{operation}: bridge returned a missing or invalid debugger state",
+            observed_state=state,
+        )
+    return data, None
+
+
+def _require_list_payload(result: dict, key: str,
+                          operation: str) -> tuple[list[Any] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if not result.get("ok"):
+        return None, _remap_bridge_error(result, operation)
+    data = _raw_data(result)
+    if not isinstance(data, dict) or not isinstance(data.get(key), list):
+        return None, _error(
+            "INVALID_RESPONSE",
+            f"{operation}: bridge returned no valid {key} list",
+            required_field=key,
+        )
+    return data[key], None
 
 
 def _state_text(result: dict) -> str:
@@ -750,7 +783,11 @@ def _wait_while_running(bridge: BridgeCall, timeout_ms: int = 30000, poll_ms: in
     while True:
         r = get_debug_state(bridge)
         last = r
-        if _state_text(r) != "running":
+        state_data, state_error = _require_debug_state_payload(r, "wait for debugger state")
+        if state_error:
+            return state_error
+        assert state_data is not None
+        if state_data["state"] != "running":
             return r
         if time.monotonic() >= deadline:
             return r
@@ -796,16 +833,16 @@ def _wait_after_debug_command(bridge: BridgeCall, old_ip: str | None = None,
                 "failed_sources": ["get_debug_state:post_step"],
                 "source_errors": [state_r.get("error")],
             }
-        state_data = _raw_data(state_r)
-        state_value = state_data.get("state") if isinstance(state_data, dict) else None
-        if not isinstance(state_value, str) or not state_value:
+        state_data, state_error = _require_debug_state_payload(state_r, "read post-command debugger state")
+        if state_error:
             return {
                 "state": "unknown", "regs": {}, "ip": None, "saw_running": saw_running,
                 "polls": polls, "timed_out": False, "did_not_advance": False,
                 "failed_sources": ["get_debug_state:post_step"],
-                "source_errors": [{"code": "INVALID_RESPONSE", "message": "debugger state is missing"}],
+                "source_errors": [state_error.get("error")],
             }
-        last_state = state_value
+        assert state_data is not None
+        last_state = state_data["state"]
 
         if last_state == "running":
             saw_running = True
