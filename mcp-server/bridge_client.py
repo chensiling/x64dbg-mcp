@@ -25,6 +25,10 @@ INSTANCE_DIR = Path(tempfile.gettempdir()) / "x64dbg-mcp" / "instances"
 ADDR_KEYS = {"addr", "address", "module_base", "base", "start", "end", "from", "to"}
 ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
 MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
+STRICT_JSON_MAX_INTEGER_DIGITS = 1024
+STRICT_JSON_MAX_CONTAINER_DEPTH = 64
+STRICT_JSON_MAX_CONTAINER_ITEMS = 65536
+STRICT_JSON_ERROR_MESSAGE = "Invalid JSON body"
 
 
 class StrictJsonError(ValueError):
@@ -55,15 +59,65 @@ def _parse_finite_json_float(value: str) -> float:
     return parsed
 
 
+def _parse_bounded_json_int(value: str) -> int:
+    negative = value.startswith("-")
+    digits = value[1:] if negative else value
+    if (
+        not digits
+        or len(digits) > STRICT_JSON_MAX_INTEGER_DIGITS
+        or any(digit < "0" or digit > "9" for digit in digits)
+    ):
+        raise StrictJsonError(STRICT_JSON_ERROR_MESSAGE)
+
+    parsed = 0
+    for digit in digits:
+        parsed = parsed * 10 + (ord(digit) - ord("0"))
+    return -parsed if negative else parsed
+
+
+def _validate_json_resources(value: Any) -> None:
+    if not isinstance(value, (dict, list)):
+        return
+
+    item_count = 0
+    stack: list[tuple[dict | list, int]] = [(value, 1)]
+    while stack:
+        container, depth = stack.pop()
+        if depth > STRICT_JSON_MAX_CONTAINER_DEPTH:
+            raise StrictJsonError(STRICT_JSON_ERROR_MESSAGE)
+
+        item_count += len(container)
+        if item_count > STRICT_JSON_MAX_CONTAINER_ITEMS:
+            raise StrictJsonError(STRICT_JSON_ERROR_MESSAGE)
+
+        children = container.values() if isinstance(container, dict) else container
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, depth + 1))
+
+
 def _strict_json_loads(raw: bytes | str) -> Any:
-    """Decode a UTF-8 JSON body without accepting duplicate object members."""
-    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-    return json.loads(
-        text,
-        object_pairs_hook=_reject_duplicate_json_members,
-        parse_constant=_reject_nonfinite_json_constant,
-        parse_float=_parse_finite_json_float,
-    )
+    """Decode strict UTF-8 JSON with deterministic resource limits."""
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        value = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_members,
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_parse_finite_json_float,
+            parse_int=_parse_bounded_json_int,
+        )
+    except (
+        ValueError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        OverflowError,
+    ):
+        raise StrictJsonError(STRICT_JSON_ERROR_MESSAGE) from None
+
+    _validate_json_resources(value)
+    return value
 
 
 def _error_response(code: str, message: str, bridge_id: Any = None,
@@ -176,7 +230,6 @@ def _normalize_rpc_response(response: Any, expected_id: Any) -> dict:
             details={
                 "expected_id": expected_id,
                 "expected_type": type(expected_id).__name__,
-                "received_id": response_id,
                 "received_type": type(response_id).__name__,
             },
         )

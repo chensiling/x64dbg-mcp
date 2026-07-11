@@ -16,12 +16,22 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
-from bridge_client import BridgeClient  # noqa: E402
+from bridge_client import (  # noqa: E402
+    BridgeClient,
+    STRICT_JSON_MAX_CONTAINER_DEPTH,
+    STRICT_JSON_MAX_CONTAINER_ITEMS,
+    STRICT_JSON_MAX_INTEGER_DIGITS,
+    StrictJsonError,
+    _normalize_rpc_response,
+    _parse_bounded_json_int,
+    _strict_json_loads,
+)
 from server import (  # noqa: E402
     BrokerHandler,
     _call_bridge_tool,
     _create_stdio_mcp_server,
     _forward_rpc_bytes,
+    _make_call_tool_result,
     _rpc_proxy_route,
     _utc_now,
 )
@@ -110,6 +120,42 @@ class BridgeResponseIdContractTests(unittest.TestCase):
             ).encode("utf-8"),
         }
 
+    @staticmethod
+    def _resource_fragments() -> dict[str, str]:
+        return {
+            "positive_5000_digit_integer": "9" * 5000,
+            "negative_5000_digit_integer": "-" + "9" * 5000,
+            "depth_over_limit": (
+                "[" * (STRICT_JSON_MAX_CONTAINER_DEPTH + 1)
+                + "0"
+                + "]" * (STRICT_JSON_MAX_CONTAINER_DEPTH + 1)
+            ),
+            "parser_recursion_depth": "[" * 20000 + "0" + "]" * 20000,
+            "array_over_limit": (
+                "[" + ",".join("0" for _ in range(STRICT_JSON_MAX_CONTAINER_ITEMS + 1)) + "]"
+            ),
+        }
+
+    @classmethod
+    def _resource_response_cases(cls, request_id: str) -> dict[str, bytes]:
+        return {
+            name: (
+                f'{{"id":"{request_id}","result":'
+                f'{{"sibling":"RESOURCE_SIBLING_SENTINEL","payload":{fragment}}}}}'
+            ).encode("utf-8")
+            for name, fragment in cls._resource_fragments().items()
+        }
+
+    @classmethod
+    def _resource_request_cases(cls, request_id: str) -> dict[str, bytes]:
+        return {
+            name: (
+                f'{{"id":"{request_id}","method":"get_debug_state","params":'
+                f'{{"sibling":"RESOURCE_SIBLING_SENTINEL","payload":{fragment}}}}}'
+            ).encode("utf-8")
+            for name, fragment in cls._resource_fragments().items()
+        }
+
     def test_bridge_client_accepts_producer_response_with_exact_id(self):
         client = self._connected_client()
         observed_request = {}
@@ -170,6 +216,127 @@ class BridgeResponseIdContractTests(unittest.TestCase):
                 self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
                 self.assertIsNone(result["data"])
                 self.assertNotIn("secret", json.dumps(result))
+
+    def test_strict_decoder_accepts_exact_resource_boundaries(self):
+        digits = "9" * STRICT_JSON_MAX_INTEGER_DIGITS
+        with patch("builtins.int", side_effect=AssertionError("int(string) is forbidden")):
+            positive = _parse_bounded_json_int(digits)
+            negative = _parse_bounded_json_int("-" + digits)
+        self.assertGreater(positive, 0)
+        self.assertEqual(negative, -positive)
+        self.assertEqual(_strict_json_loads(digits), positive)
+        self.assertEqual(_strict_json_loads("-" + digits), negative)
+
+        nested = _strict_json_loads(
+            "[" * STRICT_JSON_MAX_CONTAINER_DEPTH
+            + "0"
+            + "]" * STRICT_JSON_MAX_CONTAINER_DEPTH
+        )
+        for _ in range(STRICT_JSON_MAX_CONTAINER_DEPTH):
+            self.assertIsInstance(nested, list)
+            nested = nested[0]
+        self.assertEqual(nested, 0)
+
+        array_body = "[" + ",".join(
+            "0" for _ in range(STRICT_JSON_MAX_CONTAINER_ITEMS)
+        ) + "]"
+        object_body = "{" + ",".join(
+            f'"k{index}":0' for index in range(STRICT_JSON_MAX_CONTAINER_ITEMS)
+        ) + "}"
+        self.assertEqual(len(_strict_json_loads(array_body)), STRICT_JSON_MAX_CONTAINER_ITEMS)
+        self.assertEqual(len(_strict_json_loads(object_body)), STRICT_JSON_MAX_CONTAINER_ITEMS)
+
+        object_over_limit = "{" + ",".join(
+            f'"k{index}":0' for index in range(STRICT_JSON_MAX_CONTAINER_ITEMS + 1)
+        ) + "}"
+        with self.assertRaises(StrictJsonError) as raised:
+            _strict_json_loads(object_over_limit)
+        self.assertEqual(str(raised.exception), "Invalid JSON body")
+
+    def test_strict_decoder_rejects_each_resource_boundary_plus_one(self):
+        for name, fragment in self._resource_fragments().items():
+            with self.subTest(name=name), self.assertRaises(StrictJsonError) as raised:
+                _strict_json_loads(
+                    f'{{"sibling":"RESOURCE_SIBLING_SENTINEL","payload":{fragment}}}'
+                )
+            self.assertEqual(str(raised.exception), "Invalid JSON body")
+            self.assertNotIn("RESOURCE_SIBLING_SENTINEL", str(raised.exception))
+
+    def test_resource_limit_responses_are_typed_in_direct_and_broker_calls(self):
+        for name, raw in self._resource_response_cases("1000000").items():
+            with self.subTest(path="direct", case=name):
+                client = self._connected_client()
+                with patch("bridge_client.time.time", return_value=1.0), patch(
+                    "bridge_client.urllib.request.urlopen",
+                    return_value=_BytesResponse(raw),
+                ):
+                    result = client.call("get_debug_state")
+                self.assertFalse(result["ok"])
+                self.assertIsNone(result["data"])
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertNotIn("RESOURCE_SIBLING_SENTINEL", json.dumps(result))
+
+            with self.subTest(path="broker_call", case=name), patch(
+                "server.time.time", return_value=1.0
+            ), patch("server._forward_rpc_bytes", return_value=raw):
+                result = _call_bridge_tool("get_debug_state")
+            self.assertFalse(result["ok"])
+            self.assertIsNone(result["data"])
+            self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+            self.assertNotIn("RESOURCE_SIBLING_SENTINEL", json.dumps(result))
+
+    def test_resource_limit_requests_are_typed_across_raw_asgi_and_legacy_routes(self):
+        sessions = {"plugin-A": self._session()}
+        for name, body in self._resource_request_cases("req-resource").items():
+            with self.subTest(path="raw_request", case=name), patch.dict(
+                "server.BROKER_SESSIONS", sessions, clear=True
+            ), patch("server.urllib.request.urlopen") as urlopen:
+                raw_payload = json.loads(_forward_rpc_bytes("", body).decode("utf-8"))
+            self.assertEqual(raw_payload["error"]["code"], "INVALID_RESPONSE")
+            self.assertNotIn("id", raw_payload)
+            self.assertNotIn("RESOURCE_SIBLING_SENTINEL", json.dumps(raw_payload))
+            urlopen.assert_not_called()
+
+            with self.subTest(path="asgi", case=name), patch.dict(
+                "server.BROKER_SESSIONS", sessions, clear=True
+            ), patch("server.urllib.request.urlopen") as urlopen:
+                response = asyncio.run(_rpc_proxy_route(_RawRouteRequest(body)))
+            asgi_payload = json.loads(response.body.decode("utf-8"))
+            self.assertEqual(asgi_payload["error"]["code"], "INVALID_RESPONSE")
+            self.assertNotIn("id", asgi_payload)
+            self.assertNotIn("RESOURCE_SIBLING_SENTINEL", json.dumps(asgi_payload))
+            urlopen.assert_not_called()
+
+            handler = object.__new__(BrokerHandler)
+            handler.path = "/rpc"
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile = io.BytesIO(body)
+            captured = []
+            handler._send_json_bytes = lambda status, raw: captured.append((status, raw))
+            with self.subTest(path="legacy", case=name), patch.dict(
+                "server.BROKER_SESSIONS", sessions, clear=True
+            ), patch("server.urllib.request.urlopen") as urlopen:
+                handler._handle_rpc_proxy()
+            self.assertEqual(captured[0][0], 200)
+            legacy_payload = json.loads(captured[0][1].decode("utf-8"))
+            self.assertEqual(legacy_payload["error"]["code"], "INVALID_RESPONSE")
+            self.assertNotIn("id", legacy_payload)
+            self.assertNotIn("RESOURCE_SIBLING_SENTINEL", json.dumps(legacy_payload))
+            urlopen.assert_not_called()
+
+    def test_resource_limit_upstream_responses_echo_the_bound_raw_request_id(self):
+        request = b'{"id":"req-resource","method":"get_debug_state","params":{}}'
+        for name, raw in self._resource_response_cases("req-resource").items():
+            with self.subTest(case=name), patch.dict(
+                "server.BROKER_SESSIONS", {"plugin-A": self._session()}, clear=True
+            ), patch(
+                "server.urllib.request.urlopen",
+                return_value=_BytesResponse(raw),
+            ):
+                response = json.loads(_forward_rpc_bytes("", request).decode("utf-8"))
+            self.assertEqual(response["id"], "req-resource")
+            self.assertEqual(response["error"]["code"], "INVALID_RESPONSE")
+            self.assertNotIn("RESOURCE_SIBLING_SENTINEL", json.dumps(response))
 
     def test_bridge_client_classifies_malformed_bodies_and_transport_failures(self):
         malformed_bodies = {
@@ -248,6 +415,74 @@ class BridgeResponseIdContractTests(unittest.TestCase):
                 self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
                 self.assertIsNone(result["data"])
                 self.assertNotIn("bridge_id", result)
+
+    def test_mismatched_ids_never_reveal_unbound_values_in_any_rendering(self):
+        id_cases = {
+            "string": "ID_STRING_SENTINEL",
+            "list": ["ID_LIST_SENTINEL", {"ID_LIST_MEMBER": "ID_LIST_VALUE"}],
+            "object": {
+                "ID_OBJECT_MEMBER": "ID_OBJECT_VALUE",
+                "nested": {"ID_NESTED_MEMBER": "ID_NESTED_VALUE"},
+            },
+            "boolean": True,
+            "null": None,
+        }
+        sibling_sentinels = {
+            "RESULT_MEMBER_SENTINEL",
+            "RESULT_VALUE_SENTINEL",
+            "DATA_MEMBER_SENTINEL",
+            "DATA_VALUE_SENTINEL",
+            "CONTEXT_MEMBER_SENTINEL",
+            "CONTEXT_VALUE_SENTINEL",
+            "ERROR_MEMBER_SENTINEL",
+            "ERROR_VALUE_SENTINEL",
+        }
+        for name, response_id in id_cases.items():
+            response = {
+                "id": response_id,
+                "result": {"RESULT_MEMBER_SENTINEL": "RESULT_VALUE_SENTINEL"},
+                "data": {"DATA_MEMBER_SENTINEL": "DATA_VALUE_SENTINEL"},
+                "context": {"CONTEXT_MEMBER_SENTINEL": "CONTEXT_VALUE_SENTINEL"},
+                "error": {"ERROR_MEMBER_SENTINEL": "ERROR_VALUE_SENTINEL"},
+            }
+            raw = json.dumps(response).encode("utf-8")
+
+            direct = _normalize_rpc_response(response, "1000000")
+            with patch("server.time.time", return_value=1.0), patch(
+                "server._forward_rpc_bytes", return_value=raw
+            ):
+                broker = _call_bridge_tool("get_debug_state")
+
+            id_sentinels = {
+                value
+                for value in (
+                    "ID_STRING_SENTINEL",
+                    "ID_LIST_SENTINEL",
+                    "ID_LIST_MEMBER",
+                    "ID_LIST_VALUE",
+                    "ID_OBJECT_MEMBER",
+                    "ID_OBJECT_VALUE",
+                    "ID_NESTED_MEMBER",
+                    "ID_NESTED_VALUE",
+                )
+                if value in raw.decode("utf-8")
+            }
+            for path, result in (("direct", direct), ("broker", broker)):
+                with self.subTest(path=path, id_type=name):
+                    self.assertFalse(result["ok"])
+                    self.assertIsNone(result["data"])
+                    self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                    self.assertNotIn("received_id", result["error"].get("details", {}))
+
+                    rendered = _make_call_tool_result(result)
+                    serializations = (
+                        json.dumps(result),
+                        json.dumps(rendered.structuredContent),
+                        rendered.content[0].text,
+                    )
+                    for serialized in serializations:
+                        for sentinel in id_sentinels | sibling_sentinels:
+                            self.assertNotIn(sentinel, serialized)
 
     def test_broker_call_path_strictly_rejects_duplicate_members_and_nonfinite_numbers(self):
         for name, raw in self._strict_response_cases("1000000").items():
