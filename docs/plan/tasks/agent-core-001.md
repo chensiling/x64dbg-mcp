@@ -1,7 +1,7 @@
 ---
 id: agent-core-001
 scope: mcp-server-core
-status: in-progress
+status: done
 depends-on: []
 ---
 
@@ -25,6 +25,9 @@ Implement strict Agent Tool inputs, uniform errors, transactional mutations, sta
 - `mcp-server/agent_tools/definitions.py`
 - `mcp-server/agent_tools/dispatch.py`
 - `mcp-server/agent_tools/query.py`
+- `mcp-server/agent_tools/discover.py`
+- `mcp-server/agent_tools/examine.py`
+- `mcp-server/agent_tools/state.py`
 - `mcp-server/agent_tools/modify.py`
 - `mcp-server/agent_tools/movement.py`
 - `mcp-server/tests/test_contract_core.py`

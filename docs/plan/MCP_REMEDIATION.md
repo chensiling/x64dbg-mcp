@@ -18,14 +18,14 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 
 | ID | Status | Task | Required Fix | Acceptance |
 |---|---|---|---|---|
-| F-01 | in-progress | bridge-001 / agent-core-001 | Strict address normalization and equality | Bare, signed, boolean, whitespace, and overflow addresses fail; equivalent canonical addresses compare equal |
-| F-02 | in-progress | agent-core-001 | Strict quantity and boolean parsing | Present invalid or out-of-range values return typed errors; no silent default or clamp |
-| F-03 | in-progress | bridge-001 / agent-core-001 | Expression and register validation | Invalid evaluate/set returns `INVALID_EXPRESSION`; register remains unchanged |
-| F-04 | in-progress | agent-core-001 | Uniform response normalization | `success=false` and domain failures set `ok=false` and MCP `isError=true`; `error:null` stays successful |
-| F-05 | in-progress | agent-core-001 | Empty, failed, and partial results are distinct | Required source failures cannot produce a successful empty result |
-| F-06 | in-progress | agent-core-001 | Transactional patch/set/undo | Success requires independent readback match; undo is retained after failed restore; partial writes are reported |
-| F-07 | in-progress | agent-core-001 | Transactional breakpoint lifecycle | Validate before set; set/delete/toggle/condition are independently verified; partial changes are explicit |
-| F-08 | in-progress | agent-core-001 | Stable movement result | Step/run/go-to retain from/to/target/diffs/watch data when a breakpoint is hit |
+| F-01 | done | bridge-001 / agent-core-001 | Strict address normalization and equality | Bare, signed, boolean, whitespace, and overflow addresses fail; equivalent canonical addresses compare equal |
+| F-02 | done | agent-core-001 | Strict quantity and boolean parsing | Present invalid or out-of-range values return typed errors; no silent default or clamp |
+| F-03 | done | bridge-001 / agent-core-001 | Expression and register validation | Invalid evaluate/set returns `INVALID_EXPRESSION`; register remains unchanged |
+| F-04 | done | agent-core-001 | Uniform response normalization | `success=false` and domain failures set `ok=false` and MCP `isError=true`; `error:null` stays successful |
+| F-05 | done | agent-core-001 | Empty, failed, and partial results are distinct | Required source failures cannot produce a successful empty result |
+| F-06 | done | agent-core-001 | Transactional patch/set/undo | Success requires independent readback match; undo is retained after failed restore; partial writes are reported |
+| F-07 | done | agent-core-001 | Transactional breakpoint lifecycle | Validate before set; set/delete/toggle/condition are independently verified; partial changes are explicit |
+| F-08 | done | agent-core-001 | Stable movement result | Step/run/go-to retain from/to/target/diffs/watch data when a breakpoint is hit |
 | F-09 | in-progress | bridge-001 / agent-analysis-001 | Structured disassembly and operands | Plugin returns structured instruction facts; Agent Tools do not regex-parse display text for deterministic fields |
 | F-10 | in-progress | bridge-001 / agent-analysis-001 | Stable single-target identity and event context | Status distinguishes target image/PID from current module and reports state/event metadata |
 | F-11 | pending | agent-analysis-001 | Evidence class separation | API/RWX/string classifiers emit rule-based signals with limitations, not behavior findings |
@@ -40,6 +40,7 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | Task | Status | Implementation And Review | Merge Verification | Remaining External Check |
 |---|---|---|---|---|
 | `bridge-001` | `done` | Implemented in `936a32d`, `96ad4dd`, and `3936869`; independent reviews blocked two rounds, then passed round 3 at `ac1cfdb` with no findings | VS2022 x64 compile, link, package assembly, four contract harnesses, and 38-command protocol alignment passed | Deploy the final package and validate event timing, structured disassembly, and invalid-expression non-mutation in x64dbg |
+| `agent-core-001` | `done` | Implemented in `d1b3939`, `f38f8b3`, and `1bc9a39`; independent reviews blocked two rounds, then passed round 3 at `b0c4638` with no findings | 38 contract tests, full Python byte-compilation, 25 schema pairs, MCP 1.28 in-memory transport, and `pip check` passed after merge | Deploy the final package and validate mutation readback, target-bound undo, breakpoint rollback, and movement results in x64dbg |
 
 ## Live Baseline Evidence
 
