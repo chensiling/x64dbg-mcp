@@ -23,9 +23,13 @@ BROKER_WEB_ROOT: Path | None = None
 BROKER_STALE_AFTER_SECONDS = 30
 
 SERVER_INSTRUCTIONS = (
+    "Operate only when exactly one active debugger session is unambiguous; this delivery has no MCP tool "
+    "for session selection or switching. "
     "Confirm the debuggee target identity before reporting debugger facts. "
     "Treat observations as direct facts, derivations as reproducible calculations, and signals as rule matches only. "
     "Check limitations and failed_sources before claiming that a search or collection is empty or complete. "
+    "An empty DbgXrefGet result is partial with EMPTY_UNVERIFIED and must not be reported as no xrefs. "
+    "Use tool-returned canonical values and derivations for address or quantity calculations; do not silently correct them. "
     "Obtain user authorization before mutations, execution, stepping, or breakpoint changes. "
     "Report a mutation as successful only when verification.matched is true and include before, requested, and observed values."
 )
@@ -114,7 +118,25 @@ def _select_session(alias: str = "") -> tuple[dict[str, Any] | None, str | None]
 def _forward_rpc_bytes(alias: str, body: bytes) -> bytes:
     session, error = _select_session(alias)
     if not session:
-        return json.dumps({"ok": False, "error": error}, ensure_ascii=False).encode("utf-8")
+        try:
+            request = json.loads((body or b"{}").decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            request = None
+
+        if not isinstance(request, dict) or not isinstance(request.get("id"), str):
+            return json.dumps({
+                "error": {
+                    "code": "INVALID_RESPONSE",
+                    "message": "Broker received an RPC request without a valid string id",
+                },
+            }, ensure_ascii=False).encode("utf-8")
+        return json.dumps({
+            "id": request["id"],
+            "error": {
+                "code": "BRIDGE_UNAVAILABLE",
+                "message": error or "No active debug session",
+            },
+        }, ensure_ascii=False).encode("utf-8")
 
     control_url = str(session.get("control_url", "")).rstrip("/")
     request = urllib.request.Request(
@@ -128,21 +150,32 @@ def _forward_rpc_bytes(alias: str, body: bytes) -> bytes:
 
 
 def _call_bridge_tool(command: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    from bridge_client import _convert_addrs, _normalize_response
+    from bridge_client import _convert_addrs, _normalize_rpc_response
 
     try:
-        request = {
-            "id": str(int(time.time() * 1000000)),
-            "method": command,
-            "params": _convert_addrs(params or {}),
-        }
-        raw = _forward_rpc_bytes("", json.dumps(request).encode("utf-8"))
-        response = json.loads(raw.decode("utf-8")) if raw else {}
-        return _normalize_response(response)
+        converted_params = _convert_addrs(params or {})
     except ValueError as exc:
         return {"ok": False, "data": None, "error": {"code": "INVALID_ADDRESS", "message": str(exc)}}
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+
+    request = {
+        "id": str(int(time.time() * 1000000)),
+        "method": command,
+        "params": converted_params,
+    }
+    try:
+        raw = _forward_rpc_bytes("", json.dumps(request).encode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return {"ok": False, "data": None, "error": {"code": "TRANSPORT_ERROR", "message": str(exc)}}
+
+    try:
+        response = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {
+            "ok": False,
+            "data": None,
+            "error": {"code": "INVALID_RESPONSE", "message": f"Bridge returned malformed JSON: {exc}"},
+        }
+    return _normalize_rpc_response(response, request["id"])
 
 
 def _default_health_html() -> str:

@@ -1,12 +1,12 @@
 # x64dbg-mcp
 
-x64dbg 的 MCP Server——通过 MCP 协议让任意 AI Agent 远程控制 x64dbg 调试器。
+x64dbg 的 MCP Server——通过 MCP 协议让 AI Agent 操作本机 x64dbg 调试器。
 
 ## 架构
 
 ```
 AI Agent (MCP 客户端)
-    │  stdio (JSON-RPC, 十六进制字符串)
+    │  MCP Streamable HTTP :21463 或 stdio
     ▼
 Python Agent 工具层 (agent_tools/)  ← 25 个意图级工具
     │  组合调用
@@ -14,7 +14,7 @@ Python Agent 工具层 (agent_tools/)  ← 25 个意图级工具
 Python 桥命令 SDK (bridge_commands.py)  ← 38 个内部原子操作
     │  HTTP localhost:21463 (broker) 或 :21464-21564 (直连)
     ▼
-C 桥接插件 (mcp_bridge.dp64)
+C++ 桥接插件 (mcp_bridge.dp64)
     │  x64dbg Bridge API
     ▼
 x64dbg 调试引擎
@@ -25,6 +25,13 @@ x64dbg 调试引擎
 - **桥命令 SDK**（内部，不暴露）：38 个原子操作函数（`read_memory`、`get_registers`、`disassemble` 等），仅供 Agent 工具层组合编织
 
 全链路十六进制字符串传递，任意 MCP 客户端零精度丢失。插件默认只监听 `127.0.0.1`，从 `21464` 开始自动选择可用端口。Broker 默认监听 `127.0.0.1:21463`，`/health` 提供可视化状态页，`/api/health` 提供 watchdog JSON 状态。
+
+## 结果合同与 LLM 分工
+
+- MCP 层负责地址规范化、进制/数量解析、范围计算、读取覆盖、来源绑定和变更读回验证；LLM 不应自行修正这些确定性结果。
+- 每个工具返回结构化 `ok/data/error`，并区分直接 `observations`、可复算 `derivations`、规则命中 `signals` 和 `limitations`。LLM 只基于这些证据提出语义假设，并说明置信度与限制。
+- 当前交付只支持一个明确的活动目标。Broker 保留实例发现、alias 和原始 RPC 路由，但 MCP 层没有 session 选择/切换工具；多 session 行为已延期。
+- `DbgXrefGet` 无法区分“没有记录”和内部失败。空 xref 集合必须返回 `partial=true` 和 `EMPTY_UNVERIFIED`，不能表述为“没有 xrefs”。
 
 ## 编译与安装
 
@@ -93,8 +100,10 @@ pip install -r requirements.txt
 依赖清单 (`requirements.txt`)：
 
 ```
-mcp>=1.0.0
+mcp>=1.28.0,<1.29.0
 ```
+
+构建脚本只复制依赖清单，不会安装 Python 包；源码环境和最终部署环境都必须安装该固定范围。
 
 ### 3. 部署插件
 
@@ -173,7 +182,7 @@ mcp-server\                        ← 复制到 build\x64dbg-mcp\
     modify.py                     set / patch / undo / breakpoint
     discover.py                   search / symbols / strings
     query.py                      evaluate / labels / comments
-  requirements.txt                唯一依赖：mcp>=1.0.0
+  requirements.txt                运行时依赖：mcp>=1.28.0,<1.29.0
   web\health.html                 Broker健康状态可视化页面
 
 mcp-server\tool_registry.py 是旧版工具映射，仅在源码中保留参考，不会复制到 `build\x64dbg-mcp\`；构建脚本会在组包时删除历史残留的 `tool_registry.py`、旧版 `agent_tools.py` 和 Python `__pycache__` 缓存目录。
@@ -208,7 +217,7 @@ C++ 后端已完成 `BACKEND_REFACTOR.md` 的 primitive 化：文件按领域拆
 - `run`/`step_*` 只发起调试命令，不在 C++ 等待；Python 负责 poll、diff 和摘要。
 - `set_breakpoint_condition` 只接受最终 `condition` 字符串；多条件拼接在 Python 完成。
 
-`config.json` 中的 `server_script` 默认是相对路径 `server.py`，C 插件会按 `x64dbg\plugins\x64dbg-mcp` 目录解析。`server.py --broker` 模式只启动 HTTP broker；作为 MCP 客户端入口运行时才会加载 `mcp` 包。
+`config.json` 中的 `server_script` 默认是相对路径 `server.py`，C++ 插件会按 `x64dbg\plugins\x64dbg-mcp` 目录解析。`python server.py --broker` 同时提供 Streamable HTTP MCP、健康检查和 broker 路由；不带 `--broker` 时运行 stdio MCP，并由 `BridgeClient` 连接一个插件实例。
 
 重启 x64dbg，插件加载后会在 **Plugins 菜单** 中显示 `MCP Bridge Plugin`，其下有两个菜单项：
 
@@ -263,9 +272,9 @@ http://127.0.0.1:21463/api/sessions
 %TEMP%\x64dbg-mcp\instances\<x64dbg_pid>.json
 ```
 
-文件中包含 `pid`、`port`、`url`、`state` 和 `target_hint`。打开文件或 attach 进程后，插件会向 broker 注册 active session；stop/detach 后注销 session。Broker 会分配 alias，例如 `A`、`B`，并支持 `POST http://127.0.0.1:21463/A/rpc`。
+文件中包含 `pid`、`port`、`url`、`state` 和 `target_hint`。打开文件或 attach 进程后，插件会向 broker 注册 active session；stop/detach 后注销 session。Broker 会分配 alias，例如 `A`、`B`，并保留 `POST http://127.0.0.1:21463/A/rpc` 原始 bridge RPC 路由。该路由不是独立的 MCP Streamable HTTP endpoint。
 
-如果只打开一个 x64dbg 实例，Python MCP server 会自动连接。如果同时打开多个实例，需要在 MCP 配置中指定目标：
+当前 MCP 调用只在恰好一个 active session 时自动路由；同时存在多个 session 时会拒绝猜测目标。尚未提供 MCP session 列表、选择或切换工具。需要使用多个实例时，应分别启动 stdio `python server.py`，并用以下环境变量将每个进程固定到一个插件端口：
 
 ```json
 {
@@ -275,7 +284,7 @@ http://127.0.0.1:21463/api/sessions
 }
 ```
 
-也可以直接指定完整 URL：
+也可以为该 stdio 进程直接指定完整 URL：
 
 ```json
 {
@@ -285,6 +294,21 @@ http://127.0.0.1:21463/api/sessions
 }
 ```
 
+这些环境变量不改变 `http://127.0.0.1:21463` 的 MCP 路由选择；本版本的统一验收使用单一 active session。
+
+## 开发验证
+
+从仓库根目录执行：
+
+```powershell
+python -m unittest discover -s mcp-server\tests -p "test_*.py"
+python -m compileall -q mcp-server
+python -c "import sys; sys.path.insert(0, 'mcp-server'); from agent_tools import get_tools; from jsonschema.validators import validator_for; tools=get_tools(); [validator_for(s).check_schema(s) for t in tools for s in (t.inputSchema, t.outputSchema)]; print(f'{len(tools)} tools / {len(tools) * 2} schemas OK')"
+python -m pip check
+```
+
+当前 discovery 基线为 136 项测试；schema 命令应输出 `25 tools / 50 schemas OK`。真机验证仍需将最终 `build\mcp_bridge.dp64` 和 `build\x64dbg-mcp\` 一起部署到 x64dbg。
+
 ## Agent 工具列表 (25)
 
 ### 定位与恢复
@@ -293,7 +317,7 @@ http://127.0.0.1:21463/api/sessions
 |------|------|-------|
 | `status` | 轻量状态探测——无需暂停，返回 running/paused/stopped、当前 IP（可用时）、模块/线程/断点数量和下一步建议 | ~300 |
 | `pause` | 暂停正在运行的 debuggee，等待进入 paused 后返回紧凑 state；用于从 `DEBUGGER_RUNNING` 自恢复 | ~800 |
-| `state` | 完整调试上下文——状态、全部寄存器(去零XMM)、反汇编、调用栈、线程摘要、断点列表 | ~1000 |
+| `state` | 完整调试上下文——状态、通用寄存器/flags、非零 XMM、反汇编、调用栈、线程摘要、断点列表 | ~1000 |
 
 ### 移动
 
@@ -311,23 +335,23 @@ http://127.0.0.1:21463/api/sessions
 |------|------|
 | `examine` | 检查地址内容——自动识别代码/字符串/数据，返回对应格式 |
 | `stack` | 调用栈（精简版，每帧仅返回地址+符号+模块） |
-| `xrefs` | 交叉引用——谁调用了/引用了这个地址，每条标注指令文本 |
+| `xrefs` | 返回已记录交叉引用并尽力补充模块/指令；空集合标记 `partial + EMPTY_UNVERIFIED`，不等同于“没有引用” |
 | `info` | 地址元数据——模块、标签、注释、函数边界、内存页权限 |
 
 ### 逆向分析
 
 | 工具 | 说明 |
 |------|------|
-| `module_summary` | 模块信息、imports/exports（枚举失败时从 symbols fallback）、符号数量、字符串样本、可执行/RWX页、API行为分类、证据和下一步 |
-| `analyze_function` | 函数语义摘要——函数边界来源/置信度、调用/API面、字符串引用、xrefs、当前调用参数、证据和下一步 |
+| `module_summary` | 模块信息、imports/exports（枚举失败时从 symbols fallback）、符号数量、字符串样本、可执行/RWX 页、API 规则信号、证据和下一步 |
+| `analyze_function` | 函数证据摘要——边界来源/覆盖范围、结构化调用目标、字符串引用、xref 样本、当前调用参数、规则信号和限制 |
 | `current_call_args` | 按 Win64 调用约定解释当前 RCX/RDX/R8/R9 和栈参数；当前指令非 CALL 时返回寄存器/栈快照 warning |
 
 ### 修改
 
 | 工具 | 说明 |
 |------|------|
-| `set` | 设置寄存器值或 EIP/RIP（自动判断类型） |
-| `patch` | 写入汇编指令或原始字节，自动保存旧值到撤销栈 |
+| `set` | 用 x64dbg 表达式设置寄存器（含 EIP/RIP），成功前独立读回校验 |
+| `patch` | 写入一条汇编、原始字节或 NOP 序列；成功前读回校验并维护目标绑定的撤销记录 |
 | `undo` | 撤销最近一次 patch，恢复原始字节 |
 | `breakpoint` | 统一断点管理：action=set/delete/toggle/list/condition/clear_all |
 
@@ -336,8 +360,8 @@ http://127.0.0.1:21463/api/sessions
 | 工具 | 说明 |
 |------|------|
 | `search` | 统一搜索：find=bytes(hex字节) 或 find=string(文本)，结果自带上下文 |
-| `symbols` | 跨模块模糊搜索函数/符号名 |
-| `strings` | 列出模块或地址范围内的可读字符串 |
+| `symbols` | 跨模块按大小写不敏感子串搜索函数/符号名，最多返回 50 项 |
+| `strings` | 扫描完整模块或显式地址范围内的 ASCII/UTF-16LE 字符串，返回覆盖、歧义和分页信息 |
 
 ### 查询
 
@@ -390,11 +414,11 @@ breakpoint action="set" addr="0x7FFC91037160" type="hardware" hw_type="write" hw
 
 - **意图驱动工具**——Agent 工具回答 LLM 的调试意图(如 "看看这个地址是什么")，而非暴露底层 API("read_memory + disassemble + get_label")
 - **LLM 自恢复**——`status` 可在任意状态探测会话；`pause` 让模型遇到 `DEBUGGER_RUNNING` 后能自行拉回 paused 状态
-- **逆向任务摘要**——`module_summary` 聚合 imports/exports/strings/可执行页/API分类，并在 import/export 枚举失败时从 symbols fallback；`analyze_function` 聚合函数边界、calls、字符串引用、xrefs 和证据
+- **逆向证据摘要**——`module_summary` 聚合 imports/exports/strings/可执行页和精确名称规则信号；`analyze_function` 聚合结构化指令事实、边界覆盖、xref 限制和证据，不直接宣称程序行为
 - **机器可读推进字段**——任务级工具返回 `findings`、`evidence`、`next_actions`、`warnings`、`truncated`，让 LLM 能基于证据继续推进
 - **字符串误报过滤**——指针解释默认不把可执行页机器码解码成字符串；严格过滤短 UTF-16 随机文本，降低乱码对逆向判断的干扰
 - **C++ 后端 primitive 化**——C++ 只做基础 x64dbg 操作；等待、搜索、字符串解码、临时断点、条件组合和撤销逻辑都在 Python Agent 层完成
-- **全链路十六进制字符串**——无 JSON 整数传递，任意 MCP 客户端（JavaScript / Python / C++）零精度丢失
+- **全链路地址字符串**——地址以规范 `0x...` 字符串跨 JSON 边界传递；数量参数在 MCP schema 中也是字符串，避免客户端数值精度丢失
 - **自动类型检测**——`examine` 工具自动判断地址内容是代码/字符串/数据，LLM 无需猜测该用哪个工具
 - **自动求值内存操作数**——`state` 反汇编行的内存引用（如 `ds:[0x...]`、`[rsp+0x18]`）自动标注解析值，LLM 无需手动计算
 - **操作返回变化摘要**——`step_into`/`step_over` 自动 diff 寄存器，标注哪些寄存器变了、从哪变到哪
@@ -409,7 +433,7 @@ breakpoint action="set" addr="0x7FFC91037160" type="hardware" hw_type="write" hw
 - **状态前置检查**——需要暂停状态的工具自动检测，运行中调用返回 `DEBUGGER_RUNNING`(可操作：调用 `pause`)、已停止返回 `DEBUGGER_STOPPED`
 - **Token 优化**——XMM 全零寄存器不返回、调用栈去冗余嵌套、flags 只传 bitfield；大结果返回 `truncated`
 - **统一参数命名**——数量类参数统一用 `count`；地址类统一用 `addr`；模块标识统一用 `module`
-- **C 插件 + localhost HTTP**——支持多个 x64dbg 实例按端口区分，直接访问 x64dbg Bridge API
+- **C++ 插件 + localhost HTTP**——插件实例按端口区分；当前 MCP 交付只自动路由一个明确的 active session
 - **菜单控制启停**——插件加载后不自动启动；通过 Plugins 菜单手动启动/关闭 MCP 服务，无 CMD 窗口
 - **Broker health 页面**——`/health` 返回可视化 HTML，`/api/health` 返回 watchdog 使用的 JSON
 - **插件 watchdog**——C 插件定期检查 broker，不可用时尝试重启，连续失败后弹窗提醒
@@ -435,5 +459,5 @@ breakpoint action="set" addr="0x7FFC91037160" type="hardware" hw_type="write" hw
 
 - Windows 10/11 x64
 - x64dbg（2024 及以后版本）
-- Python 3.10+，安装 `mcp`
+- Python 3.10+，安装 `mcp>=1.28.0,<1.29.0`
 - Visual Studio 2022 Build Tools（编译插件用）

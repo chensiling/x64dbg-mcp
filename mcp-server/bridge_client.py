@@ -114,6 +114,35 @@ def _normalize_response(response: Any) -> dict:
     return normalized
 
 
+def _normalize_rpc_response(response: Any, expected_id: Any) -> dict:
+    """Bind an RPC response to its request before consuming its payload."""
+    if not isinstance(response, dict):
+        return _error_response(
+            "INVALID_RESPONSE",
+            f"Expected object, got {type(response).__name__}",
+        )
+    if "id" not in response:
+        return _error_response(
+            "INVALID_RESPONSE",
+            "Bridge response is missing its request id",
+            details={"expected_id": expected_id},
+        )
+
+    response_id = response["id"]
+    if type(response_id) is not type(expected_id) or response_id != expected_id:
+        return _error_response(
+            "INVALID_RESPONSE",
+            "Bridge response id does not exactly match the request id",
+            details={
+                "expected_id": expected_id,
+                "expected_type": type(expected_id).__name__,
+                "received_id": response_id,
+                "received_type": type(response_id).__name__,
+            },
+        )
+    return _normalize_response(response)
+
+
 def _normalize_base_url(value: str) -> str:
     value = value.strip().rstrip("/")
     if value.startswith("http://") or value.startswith("https://"):
@@ -282,7 +311,7 @@ class BridgeClient:
 
         try:
             response = self._http_json("POST", "/rpc", request, timeout_ms=timeout_ms)
-            return _normalize_response(response)
+            return _normalize_rpc_response(response, request["id"])
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, RuntimeError) as exc:
             self.disconnect()
             return _error_response("TRANSPORT_ERROR", str(exc))

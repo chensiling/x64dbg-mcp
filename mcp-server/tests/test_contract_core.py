@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from jsonschema import validate
+from jsonschema.exceptions import ValidationError
+from jsonschema.validators import validator_for
 from mcp.types import CallToolRequest, CallToolRequestParams
 
 
@@ -1033,6 +1035,44 @@ class MovementAndMcpTests(unittest.TestCase):
                     annotations.openWorldHint,
                 )
                 self.assertEqual(actual, hints)
+
+    def test_tool_metadata_and_conditional_schemas_match_handlers(self):
+        tools = {tool.name: tool for tool in get_tools()}
+        self.assertEqual(len(tools), 25)
+        schemas = [schema for tool in tools.values()
+                   for schema in (tool.inputSchema, tool.outputSchema)]
+        self.assertEqual(len(schemas), 50)
+        for schema in schemas:
+            validator_for(schema).check_schema(schema)
+
+        self.assertIn("EMPTY_UNVERIFIED", tools["xrefs"].description)
+        self.assertIn("substring matching", tools["symbols"].description)
+        self.assertIn("valid x64dbg expression", tools["set"].description)
+        self.assertIn("action='list' is read-only", tools["breakpoint"].description)
+        self.assertIn("exactly one active debugger session", SERVER_INSTRUCTIONS)
+        self.assertIn("empty DbgXrefGet result is partial with EMPTY_UNVERIFIED", SERVER_INSTRUCTIONS)
+
+        cases = {
+            "patch": (
+                ({"addr": "0x1000", "bytes": "90"}, True),
+                ({"addr": "0x1000"}, False),
+                ({"addr": "0x1000", "bytes": "90", "instruction": "nop"}, False),
+            ),
+            "strings": (
+                ({"module": "sample.exe"}, True),
+                ({"addr": "0x1000", "size": "256"}, True),
+                ({}, False),
+                ({"module": "sample.exe", "addr": "0x1000", "size": "256"}, False),
+            ),
+        }
+        for name, schema_cases in cases.items():
+            for instance, valid in schema_cases:
+                with self.subTest(tool=name, instance=instance):
+                    if valid:
+                        validate(instance, tools[name].inputSchema)
+                    else:
+                        with self.assertRaises(ValidationError):
+                            validate(instance, tools[name].inputSchema)
 
     def test_dispatch_collects_context_for_read_only_handler_without_state_call(self):
         result = execute_agent_tool("breakpoint", {"action": "list"}, self.bridge)

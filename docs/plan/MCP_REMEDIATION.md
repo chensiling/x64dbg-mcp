@@ -31,8 +31,8 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | F-11 | done | agent-analysis-001 | Evidence class separation | API/RWX/string classifiers emit rule-based signals with limitations, not behavior findings |
 | F-12 | done | agent-analysis-001 | Complete search/string coverage contract | Module base scans module size; UTF-16 and dedup supported; coverage, truncation, and cursor are explicit |
 | F-13 | in-progress | agent-core-001 / integration-001 | Native MCP structured output | Non-null structured content, output schema, domain `isError`, server instructions, and tool annotations |
-| F-14 | pending | integration-001 | Dependency, docs, and descriptions align | Runtime dependency is pinned to a verified range; schemas/descriptions match behavior; README is current |
-| F-15 | pending | integration-001 | Automated regression and package verification | Contract tests, error tests, py_compile, C++ build, and packaged-server smoke checks pass |
+| F-14 | in-progress | integration-001 | Dependency, docs, and descriptions align | Runtime dependency is pinned to a verified range; schemas/descriptions match behavior; README is current |
+| F-15 | in-progress | integration-001 | Automated regression and package verification | Contract tests, error tests, py_compile, C++ build, and packaged-server smoke checks pass |
 | F-16 | deferred | backlog | Multi-session selection and switching | Deferred by user; no current implementation requirement |
 
 ## Task Completion Log
