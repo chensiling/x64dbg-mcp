@@ -33,6 +33,7 @@ SCHEMA_VERSION = "1"
 MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
 ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
 QUANTITY_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9A-Fa-f]+)$")
+CANONICAL_DECIMAL_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 TARGET_IDENTITY_FIELDS = ("plugin_id", "target_pid", "target_image", "target_generation")
 ANALYSIS_CONTEXT_FIELDS = (
     "plugin_id", "target_pid", "target_image", "target_generation", "event_seq", "state",
@@ -291,30 +292,32 @@ def _require_paused(bridge: BridgeCall) -> dict | None:
     return _error("UNEXPECTED_STATE", f"Unexpected debugger state '{st}'. Cannot proceed.")
 
 
-def _read_target_identity(bridge: BridgeCall) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
+def _read_target_identity(bridge: BridgeCall) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     result = get_debug_state(bridge)
     data, state_error = _require_debug_state_payload(result, "read target identity")
     if state_error:
         return None, state_error
     assert data is not None
-    missing = [
-        field for field in TARGET_IDENTITY_FIELDS
-        if not isinstance(data.get(field), str) or not data.get(field)
-    ]
+    missing = [field for field in ("plugin_id", "target_pid", "target_generation")
+               if not isinstance(data.get(field), str) or not data.get(field)]
     if missing:
         return None, _error(
             "TARGET_IDENTITY_UNAVAILABLE",
             "Debugger target identity is incomplete",
             missing_fields=missing,
         )
-    return {field: str(data[field]) for field in TARGET_IDENTITY_FIELDS}, None
+    return {field: data[field] for field in TARGET_IDENTITY_FIELDS}, None
 
 
-def _target_key(identity: dict[str, Any] | None) -> tuple[str, ...] | None:
+def _target_key(identity: dict[str, Any] | None) -> tuple[Any, ...] | None:
     if not isinstance(identity, dict):
         return None
     values = tuple(identity.get(field) for field in TARGET_IDENTITY_FIELDS)
-    if any(not isinstance(value, str) or not value for value in values):
+    if (any(not isinstance(identity.get(field), str) or not identity.get(field)
+            for field in ("plugin_id", "target_pid", "target_generation"))
+            or (identity.get("target_image") is not None
+                and (not isinstance(identity.get("target_image"), str)
+                     or not identity.get("target_image")))):
         return None
     return values
 
@@ -331,17 +334,16 @@ def _read_analysis_context(bridge: BridgeCall,
     if state_error:
         return None, state_error
     assert data is not None
-    missing = [
-        field for field in ANALYSIS_CONTEXT_FIELDS
-        if not isinstance(data.get(field), str) or not data.get(field)
-    ]
+    required_text = tuple(field for field in ANALYSIS_CONTEXT_FIELDS if field != "target_image")
+    missing = [field for field in required_text
+               if not isinstance(data.get(field), str) or not data.get(field)]
     if missing:
         return None, _error(
             "TARGET_IDENTITY_UNAVAILABLE",
             f"{operation}: debugger target/event identity is incomplete",
             missing_fields=missing,
         )
-    snapshot = {field: str(data[field]) for field in ANALYSIS_CONTEXT_FIELDS}
+    snapshot = {field: data[field] for field in ANALYSIS_CONTEXT_FIELDS}
     if snapshot["state"] != "paused":
         return None, _error(
             "CONTEXT_CHANGED",
@@ -351,11 +353,15 @@ def _read_analysis_context(bridge: BridgeCall,
     return snapshot, None
 
 
-def _analysis_context_key(snapshot: dict[str, Any] | None) -> tuple[str, ...] | None:
+def _analysis_context_key(snapshot: dict[str, Any] | None) -> tuple[Any, ...] | None:
     if not isinstance(snapshot, dict):
         return None
     values = tuple(snapshot.get(field) for field in ANALYSIS_CONTEXT_FIELDS)
-    if any(not isinstance(value, str) or not value for value in values):
+    if (any(not isinstance(snapshot.get(field), str) or not snapshot.get(field)
+            for field in ANALYSIS_CONTEXT_FIELDS if field != "target_image")
+            or (snapshot.get("target_image") is not None
+                and (not isinstance(snapshot.get("target_image"), str)
+                     or not snapshot.get("target_image")))):
         return None
     return values
 
@@ -439,7 +445,10 @@ def _decode_analysis_cursor(cursor: str) -> dict[str, Any] | None:
     if not isinstance(payload, dict) or set(payload) != _CURSOR_FIELDS:
         return None
     if any(not isinstance(payload.get(field), str) for field in _CURSOR_BINDING_FIELDS
-           if field not in {"scope", "encodings"}):
+           if field not in {"scope", "encodings", "target_image"}):
+        return None
+    if (payload.get("target_image") is not None
+            and not isinstance(payload.get("target_image"), str)):
         return None
     if not isinstance(payload.get("scope"), dict):
         return None
@@ -572,31 +581,123 @@ def _raw_data(result: dict) -> Any:
     return result.get("data") if isinstance(result, dict) and result.get("ok") else None
 
 
+def _object_shape_error(
+        value: Any, required: set[str] | frozenset[str], optional: set[str] | frozenset[str],
+        operation: str, subject: str,
+        ) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return _error("INVALID_RESPONSE", f"{operation}: {subject} is not an object")
+    missing = sorted(set(required) - set(value))
+    unknown = sorted(set(value) - set(required) - set(optional))
+    if missing or unknown:
+        return _error(
+            "INVALID_RESPONSE", f"{operation}: {subject} has an invalid producer shape",
+            missing_fields=missing, unknown_fields=unknown,
+        )
+    return None
+
+
+def _canonical_decimal_to_int(value: Any, maximum: int = MAX_X64_ADDRESS) -> int | None:
+    if not isinstance(value, str) or CANONICAL_DECIMAL_RE.fullmatch(value) is None:
+        return None
+    parsed = int(value, 10)
+    return parsed if parsed <= maximum else None
+
+
+def _debug_context_payload_checked(
+        data: Any, operation: str,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    required = frozenset({
+        "state", "plugin_id", "target_active", "target_pid", "target_image",
+        "target_generation", "event_seq", "thread_id", "last_event",
+    })
+    shape_error = _object_shape_error(data, required, {"current"}, operation, "debug context")
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
+    state = data["state"]
+    plugin_id = data["plugin_id"]
+    active = data["target_active"]
+    if (not isinstance(state, str) or state not in DEBUGGER_STATES
+            or not isinstance(plugin_id, str)
+            or re.fullmatch(r"(?:0|[1-9][0-9]*):(?:0|[1-9][0-9]*)", plugin_id) is None
+            or not isinstance(active, bool)):
+        return None, _error("INVALID_RESPONSE", f"{operation}: debugger identity is malformed")
+    plugin_pid_text, plugin_port_text = plugin_id.split(":", 1)
+    plugin_pid = _canonical_decimal_to_int(plugin_pid_text, 0xFFFFFFFF)
+    plugin_port = _canonical_decimal_to_int(plugin_port_text, 0xFFFF)
+    generation = _canonical_decimal_to_int(data["target_generation"])
+    event_seq = _canonical_decimal_to_int(data["event_seq"])
+    if (plugin_pid is None or plugin_pid <= 0 or plugin_port is None or plugin_port <= 0
+            or generation is None or event_seq is None):
+        return None, _error("INVALID_RESPONSE", f"{operation}: debugger counters are malformed")
+
+    last_event = data["last_event"]
+    event_shape_error = _object_shape_error(
+        last_event,
+        {"name", "debug_event_code", "process_id", "thread_id"},
+        set(), operation, "last_event",
+    )
+    if event_shape_error:
+        return None, event_shape_error
+    assert isinstance(last_event, dict)
+    if (not isinstance(last_event["name"], str) or not last_event["name"]
+            or any(_canonical_decimal_to_int(last_event[field], 0xFFFFFFFF) is None
+                   for field in ("debug_event_code", "process_id", "thread_id"))):
+        return None, _error("INVALID_RESPONSE", f"{operation}: last_event is malformed")
+
+    should_be_active = state in {"paused", "running"}
+    if active is not should_be_active:
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: target_active contradicts debugger state"
+        )
+    current = data.get("current")
+    if should_be_active:
+        pid = _canonical_decimal_to_int(data["target_pid"], 0xFFFFFFFF)
+        raw_thread_id = data["thread_id"]
+        thread_id = (_canonical_decimal_to_int(raw_thread_id, 0xFFFFFFFF)
+                     if raw_thread_id is not None else None)
+        image = data["target_image"]
+        if (pid is None or pid <= 0 or generation <= 0
+                or (raw_thread_id is not None and (thread_id is None or thread_id <= 0))
+                or (image is not None and (not isinstance(image, str) or not image))):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: active target identity is incomplete or malformed"
+            )
+    elif (data["target_pid"] is not None or data["target_image"] is not None
+          or data["thread_id"] is not None or current is not None):
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: stopped debugger retained active target fields"
+        )
+
+    if state == "paused" and current is not None:
+        current_error = _object_shape_error(
+            current, {"ip"}, {"module", "module_path"}, operation, "current location",
+        )
+        if current_error:
+            return None, current_error
+        assert isinstance(current, dict)
+        if (_canonical_hex_to_int(current["ip"]) is None
+                or any(field in current and (
+                    not isinstance(current[field], str) or not current[field]
+                ) for field in ("module", "module_path"))):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: current debugger location is malformed"
+            )
+    elif state != "paused" and current is not None:
+        return None, _error(
+            "INVALID_RESPONSE", f"{operation}: current location is only valid while paused"
+        )
+    return data, None
+
+
 def _require_debug_state_payload(result: dict, operation: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     if not isinstance(result, dict):
         return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
     if not result.get("ok"):
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
-    if not isinstance(data, dict):
-        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no debugger state object")
-    state = data.get("state")
-    if not isinstance(state, str) or state not in DEBUGGER_STATES:
-        return None, _error(
-            "INVALID_RESPONSE",
-            f"{operation}: bridge returned a missing or invalid debugger state",
-            observed_state=state,
-        )
-    current = data.get("current")
-    if current is not None:
-        if (not isinstance(current, dict)
-                or ("ip" in current and _canonical_hex_to_int(current.get("ip")) is None)
-                or any(field in current and not isinstance(current.get(field), str)
-                       for field in ("module", "module_path"))):
-            return None, _error(
-                "INVALID_RESPONSE", f"{operation}: current debugger location is malformed"
-            )
-    return data, None
+    return _debug_context_payload_checked(data, operation)
 
 
 def _require_list_payload(result: dict, key: str,
@@ -606,13 +707,38 @@ def _require_list_payload(result: dict, key: str,
     if not result.get("ok"):
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
-    if not isinstance(data, dict) or not isinstance(data.get(key), list):
+    if key not in {"labels", "comments"}:
+        return None, _error("INVALID_RESPONSE", f"{operation}: unsupported collection {key}")
+    shape_error = _object_shape_error(
+        data, {"count", key}, set(), operation, f"{key} envelope",
+    )
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
+    values = data[key]
+    count = data["count"]
+    if (not isinstance(values, list) or isinstance(count, bool)
+            or not isinstance(count, int) or count < 0 or count != len(values)):
         return None, _error(
             "INVALID_RESPONSE",
-            f"{operation}: bridge returned no valid {key} list",
+            f"{operation}: bridge returned no valid {key} collection",
             required_field=key,
         )
-    return data[key], None
+    for index, item in enumerate(values):
+        item_error = _object_shape_error(
+            item, {"module", "rva", "text", "manual"}, set(), operation,
+            f"{key} entry {index}",
+        )
+        if item_error:
+            return None, item_error
+        assert isinstance(item, dict)
+        if (not isinstance(item["module"], str) or not isinstance(item["text"], str)
+                or not isinstance(item["manual"], bool)
+                or _canonical_hex_to_int(item["rva"]) is None):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: {key} entry {index} is malformed"
+            )
+    return values, None
 
 
 def _state_text(result: dict) -> str:
@@ -649,24 +775,28 @@ def _module_list_checked(result: dict[str, Any], operation: str) -> tuple[
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
+    shape_error = _object_shape_error(data, {"modules"}, set(), operation, "module envelope")
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
     modules = data.get("modules") if isinstance(data, dict) else None
     if not isinstance(modules, list):
         return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no module list")
     validated: list[dict[str, Any]] = []
     seen_bases: set[int] = set()
     for index, module in enumerate(modules):
-        if not isinstance(module, dict):
-            return None, _error(
-                "INVALID_RESPONSE", f"{operation}: module entry {index} is not an object"
-            )
+        shape_error = _object_shape_error(
+            module, {"base", "size", "name"}, set(), operation, f"module entry {index}",
+        )
+        if shape_error:
+            return None, shape_error
+        assert isinstance(module, dict)
         base = _canonical_hex_to_int(module.get("base"))
         size = _canonical_hex_to_int(module.get("size"))
         name = module.get("name")
-        path = module.get("path")
         if (base is None or size is None or size <= 0
                 or base > MAX_X64_ADDRESS - (size - 1)
-                or not isinstance(name, str) or not name
-                or (path is not None and (not isinstance(path, str) or not path))):
+                or not isinstance(name, str) or not name):
             return None, _error(
                 "INVALID_RESPONSE", f"{operation}: module entry {index} is malformed"
             )
@@ -689,8 +819,12 @@ def _module_info_data_checked(
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
-    if not isinstance(data, dict):
-        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no module object")
+    shape_error = _object_shape_error(
+        data, {"base", "size", "name", "path"}, set(), operation, "module metadata",
+    )
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
     base = _canonical_hex_to_int(data.get("base"))
     size = _canonical_hex_to_int(data.get("size"))
     name = data.get("name")
@@ -740,6 +874,15 @@ def _module_bound_collection_checked(
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
+    if key not in {"imports", "exports"}:
+        return None, _error("INVALID_RESPONSE", f"{operation}: unknown module collection {key}")
+    shape_error = _object_shape_error(
+        data, {"module", "module_base", "count", key}, set(), operation,
+        f"{key} envelope",
+    )
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
     values = data.get(key) if isinstance(data, dict) else None
     base = _canonical_hex_to_int(module.get("base"))
     size = _canonical_hex_to_int(module.get("size"))
@@ -760,11 +903,14 @@ def _module_bound_collection_checked(
 
     validated: list[dict[str, Any]] = []
     for index, item in enumerate(values):
-        if not isinstance(item, dict):
-            return None, _error(
-                "INVALID_RESPONSE", f"{operation}: {key} entry {index} is not an object"
-            )
         if key == "imports":
+            shape_error = _object_shape_error(
+                item, {"iat_rva", "iat_va", "ordinal", "name", "undecorated_name"},
+                set(), operation, f"imports entry {index}",
+            )
+            if shape_error:
+                return None, shape_error
+            assert isinstance(item, dict)
             iat_rva = _canonical_hex_to_int(item.get("iat_rva"))
             iat_va = _canonical_hex_to_int(item.get("iat_va"))
             ordinal = _canonical_hex_to_int(item.get("ordinal"))
@@ -775,6 +921,15 @@ def _module_bound_collection_checked(
                 or not isinstance(item.get("undecorated_name"), str)
             )
         elif key == "exports":
+            shape_error = _object_shape_error(
+                item,
+                {"ordinal", "rva", "va", "forwarded", "forward_name", "name",
+                 "undecorated_name"},
+                set(), operation, f"exports entry {index}",
+            )
+            if shape_error:
+                return None, shape_error
+            assert isinstance(item, dict)
             rva = _canonical_hex_to_int(item.get("rva"))
             va = _canonical_hex_to_int(item.get("va"))
             ordinal = _canonical_hex_to_int(item.get("ordinal"))
@@ -786,8 +941,6 @@ def _module_bound_collection_checked(
                 or not isinstance(item.get("name"), str)
                 or not isinstance(item.get("undecorated_name"), str)
             )
-        else:
-            return None, _error("INVALID_RESPONSE", f"{operation}: unknown module collection {key}")
         if malformed:
             return None, _error(
                 "INVALID_RESPONSE", f"{operation}: {key} entry {index} is malformed or out of module scope"
@@ -804,6 +957,12 @@ def _symbols_response_checked(
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
+    shape_error = _object_shape_error(
+        data, {"module_base", "symbols"}, set(), operation, "symbol envelope",
+    )
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
     symbols = data.get("symbols") if isinstance(data, dict) else None
     base = _canonical_hex_to_int(module.get("base"))
     size = _canonical_hex_to_int(module.get("size"))
@@ -817,11 +976,17 @@ def _symbols_response_checked(
         )
     validated: list[dict[str, Any]] = []
     for index, symbol in enumerate(symbols):
+        shape_error = _object_shape_error(
+            symbol, {"address", "type"}, {"undecorated", "decorated"},
+            operation, f"symbol entry {index}",
+        )
+        if shape_error:
+            return None, shape_error
+        assert isinstance(symbol, dict)
         address = _canonical_hex_to_int(symbol.get("address")) if isinstance(symbol, dict) else None
         if (not isinstance(symbol, dict) or address is None
                 or not (base <= address < base + size)
                 or symbol.get("type") not in {"import", "export", "symbol"}
-                or not set(symbol).issubset({"address", "undecorated", "decorated", "type"})
                 or any(field in symbol and not isinstance(symbol.get(field), str)
                        for field in ("undecorated", "decorated"))):
             return None, _error(
@@ -839,35 +1004,55 @@ def _registers_response_checked(
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
-    if not isinstance(data, dict):
-        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no register object")
-    scalar_fields = {
+    x64_fields = frozenset({
         "rax", "rbx", "rcx", "rdx", "rsp", "rbp", "rsi", "rdi",
         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
-        "eax", "ebx", "ecx", "edx", "esp", "ebp", "esi", "edi", "eip", "eflags", "mxcsr",
-    }
+    })
+    scalar_fields = x64_fields | {"eflags", "mxcsr"}
+    required = set(scalar_fields) | {"segments", "debug_regs", "xmm", "flags"}
+    shape_error = _object_shape_error(data, required, set(), operation, "x64 register dump")
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
     malformed = [field for field in scalar_fields
-                 if field in data and _canonical_hex_to_int(data.get(field)) is None]
-    for group in ("segments", "debug_regs"):
-        nested = data.get(group)
-        if nested is not None and (not isinstance(nested, dict)
-                                   or any(_canonical_hex_to_int(value) is None
-                                          for value in nested.values())):
+                 if _canonical_hex_to_int(data.get(field)) is None]
+    nested_shapes = {
+        "segments": {"cs", "ds", "es", "fs", "gs", "ss"},
+        "debug_regs": {"dr0", "dr1", "dr2", "dr3", "dr6", "dr7"},
+    }
+    for group, fields in nested_shapes.items():
+        nested = data[group]
+        nested_error = _object_shape_error(nested, fields, set(), operation, group)
+        if nested_error:
+            return None, nested_error
+        assert isinstance(nested, dict)
+        if any(_canonical_hex_to_int(nested[field]) is None for field in fields):
             malformed.append(group)
-    xmm = data.get("xmm")
-    if xmm is not None and (not isinstance(xmm, dict) or any(
-            not isinstance(value, str) or re.fullmatch(r"0x[0-9A-F]{32}", value) is None
-            for value in xmm.values())):
+    xmm = data["xmm"]
+    xmm_fields = {f"xmm{index}" for index in range(16)}
+    xmm_error = _object_shape_error(xmm, xmm_fields, set(), operation, "xmm register group")
+    if xmm_error:
+        return None, xmm_error
+    assert isinstance(xmm, dict)
+    if any(not isinstance(xmm[field], str)
+           or re.fullmatch(r"0x[0-9A-F]{32}", xmm[field]) is None for field in xmm_fields):
         malformed.append("xmm")
-    flags = data.get("flags")
-    if flags is not None and (not isinstance(flags, dict)
-                              or any(not isinstance(value, bool) for value in flags.values())):
+    flags = data["flags"]
+    flag_fields = {"cf", "pf", "af", "zf", "sf", "tf", "if_", "df", "of"}
+    flags_error = _object_shape_error(flags, flag_fields, set(), operation, "flags")
+    if flags_error:
+        return None, flags_error
+    assert isinstance(flags, dict)
+    if any(not isinstance(flags[field], bool) for field in flag_fields):
         malformed.append("flags")
-    ip = data.get("rip") or data.get("eip")
-    if "rip" in data and "eip" in data:
-        malformed.append("rip/eip")
-    if require_ip and _canonical_hex_to_int(ip) is None:
-        malformed.append("rip/eip")
+    eflags = _canonical_hex_to_int(data["eflags"])
+    flag_bits = {"cf": 1, "pf": 4, "af": 16, "zf": 64, "sf": 128,
+                 "tf": 256, "if_": 512, "df": 1024, "of": 2048}
+    if eflags is not None and any(flags[name] is not bool(eflags & bit)
+                                   for name, bit in flag_bits.items()):
+        malformed.append("flags/eflags")
+    if require_ip and _canonical_hex_to_int(data["rip"]) is None:
+        malformed.append("rip")
     if malformed:
         return None, _error(
             "INVALID_RESPONSE", f"{operation}: register fields are missing or malformed",
@@ -883,12 +1068,21 @@ def _memory_map_pages_checked(result: dict[str, Any], operation: str) -> tuple[
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
+    shape_error = _object_shape_error(data, {"pages"}, set(), operation, "memory-map envelope")
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
     pages = data.get("pages") if isinstance(data, dict) else None
     if not isinstance(pages, list):
         return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned no page list")
     for index, page in enumerate(pages):
-        if not isinstance(page, dict):
-            return None, _error("INVALID_RESPONSE", f"{operation}: page {index} is not an object")
+        shape_error = _object_shape_error(
+            page, {"base", "size", "state", "protect", "type", "info"}, set(),
+            operation, f"memory-map page {index}",
+        )
+        if shape_error:
+            return None, shape_error
+        assert isinstance(page, dict)
         base = _canonical_hex_to_int(page.get("base"))
         size = _canonical_hex_to_int(page.get("size"))
         if (base is None or size is None or size <= 0
@@ -908,16 +1102,30 @@ def _threads_response_checked(result: dict[str, Any], operation: str) -> tuple[
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
+    shape_error = _object_shape_error(
+        data, {"threads", "current_thread"}, set(), operation, "thread envelope",
+    )
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
     threads = data.get("threads") if isinstance(data, dict) else None
-    if (not isinstance(threads, list)
-            or _canonical_hex_to_int(data.get("current_thread")) is None):
+    current_index = _canonical_hex_to_int(data.get("current_thread"))
+    if (not isinstance(threads, list) or current_index is None
+            or (not threads and current_index != 0)
+            or (threads and current_index >= len(threads))):
         return None, _error("INVALID_RESPONSE", f"{operation}: thread response is malformed")
     address_fields = (
         "number", "thread_id", "handle", "start_addr", "local_base", "cip",
         "suspend_count", "priority", "wait_reason",
     )
     for index, thread in enumerate(threads):
-        if (not isinstance(thread, dict) or not isinstance(thread.get("name"), str)
+        shape_error = _object_shape_error(
+            thread, set(address_fields) | {"name"}, set(), operation, f"thread entry {index}",
+        )
+        if shape_error:
+            return None, shape_error
+        assert isinstance(thread, dict)
+        if (not isinstance(thread.get("name"), str)
                 or any(_canonical_hex_to_int(thread.get(field)) is None
                        for field in address_fields)):
             return None, _error("INVALID_RESPONSE", f"{operation}: thread entry {index} is malformed")
@@ -939,9 +1147,15 @@ def _breakpoints_response_checked(result: dict[str, Any], operation: str) -> tup
         "name", "module", "break_condition", "log_text", "log_condition",
         "command_text", "command_condition",
     )
+    required_fields = set(address_fields) | set(bool_fields) | set(text_fields) | {"type"}
     for index, item in enumerate(items):
-        if (not isinstance(item, dict)
-                or any(_canonical_hex_to_int(item.get(field)) is None for field in address_fields)
+        shape_error = _object_shape_error(
+            item, required_fields, set(), operation, f"breakpoint entry {index}",
+        )
+        if shape_error:
+            return None, shape_error
+        assert isinstance(item, dict)
+        if (any(_canonical_hex_to_int(item.get(field)) is None for field in address_fields)
                 or any(not isinstance(item.get(field), bool) for field in bool_fields)
                 or any(not isinstance(item.get(field), str) for field in text_fields)
                 or item.get("type") not in {
@@ -1024,6 +1238,12 @@ def _read_memory_bytes_checked(bridge: BridgeCall, addr: str | int, size: int,
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
+    shape_error = _object_shape_error(
+        data, {"addr", "size", "data"}, set(), operation, "memory-read envelope",
+    )
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
     returned_addr = _canonical_hex_to_int(data.get("addr")) if isinstance(data, dict) else None
     returned_size = _canonical_hex_to_int(data.get("size")) if isinstance(data, dict) else None
     if (returned_addr != addr_value or returned_size != size
@@ -3077,16 +3297,22 @@ def _string_signals(item: dict[str, Any], source: str) -> list[dict[str, Any]]:
     ]
 
 
-def _pick_name(item: dict[str, Any]) -> str:
-    return str(item.get("undecorated_name") or item.get("undecorated") or item.get("name") or item.get("decorated") or "")
+def _pick_name(item: dict[str, Any], producer: str) -> str:
+    if producer in {"import", "export"}:
+        return str(item.get("undecorated_name") or item.get("name") or "")
+    if producer == "symbol":
+        return str(item.get("undecorated") or item.get("decorated") or "")
+    return ""
 
 
-def _limited_named_items(items: list[Any], limit: int, addr_key: str) -> list[dict[str, Any]]:
+def _limited_named_items(
+        items: list[Any], limit: int, addr_key: str, producer: str,
+        ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        name = _pick_name(item)
+        name = _pick_name(item, producer)
         if not name:
             continue
         entry = {"name": name}
@@ -3106,13 +3332,19 @@ def _limited_named_items(items: list[Any], limit: int, addr_key: str) -> list[di
 
 
 def _memory_read_fact_error(read: Any, operation: str) -> dict[str, Any] | None:
-    if not isinstance(read, dict):
-        return _error("INVALID_RESPONSE", f"{operation}: memory read fact is missing")
+    shape_error = _object_shape_error(
+        read, {"method", "width", "available", "scalar_available"},
+        {"limitation", "bytes", "scalar_value", "byte_order"}, operation,
+        "memory read fact",
+    )
+    if shape_error:
+        return shape_error
+    assert isinstance(read, dict)
     required = {"method": str, "width": str, "available": bool, "scalar_available": bool}
     malformed = [field for field, expected in required.items()
                  if not isinstance(read.get(field), expected)]
     width = _canonical_hex_to_int(read.get("width"))
-    if malformed or width not in SDK_MEMORY_WIDTHS or not read.get("method"):
+    if malformed or width not in SDK_MEMORY_WIDTHS or read.get("method") != "DbgMemRead":
         return _error("INVALID_RESPONSE", f"{operation}: memory read fact is malformed",
                       fields=malformed)
     available = read["available"]
@@ -3122,7 +3354,8 @@ def _memory_read_fact_error(read: Any, operation: str) -> dict[str, Any] | None:
         if "limitation" in read:
             return _error("INVALID_RESPONSE", f"{operation}: available memory read has a limitation")
         raw = _hex_to_bytes(read.get("bytes")) if isinstance(read.get("bytes"), str) else None
-        if width <= 0 or raw is None or len(raw) != width:
+        if (width <= 0 or raw is None or len(raw) != width
+                or read.get("bytes") != _bytes_to_hex(raw)):
             return _error("INVALID_RESPONSE", f"{operation}: available memory bytes do not match width")
     else:
         if "bytes" in read:
@@ -3150,9 +3383,94 @@ def _memory_read_fact_error(read: Any, operation: str) -> dict[str, Any] | None:
     return None
 
 
+def _disasm_address_details_error(
+        details: Any, expected: str, operation: str,
+        ) -> dict[str, Any] | None:
+    required = {"address", "address_text", "display"}
+    optional = {
+        "module", "module_base", "rva", "symbol", "symbol_name", "symbol_addr",
+        "symbol_displacement", "symbol_ordinal", "decorated", "undecorated", "label",
+        "comment",
+    }
+    shape_error = _object_shape_error(
+        details, required, optional, operation, "disassembly address details",
+    )
+    if shape_error:
+        return shape_error
+    assert isinstance(details, dict)
+    address = _canonical_hex_to_int(expected)
+    if (address is None or details["address"] != expected
+            or details["address_text"] != f"{address:016X}"
+            or not isinstance(details["display"], str)):
+        return _error(
+            "INVALID_RESPONSE", f"{operation}: disassembly address details are malformed or unbound"
+        )
+
+    module_fields = {"module", "module_base", "rva"}
+    present_module_fields = module_fields & set(details)
+    if present_module_fields and present_module_fields != module_fields:
+        return _error("INVALID_RESPONSE", f"{operation}: module address details are incomplete")
+    if present_module_fields:
+        base = _canonical_hex_to_int(details["module_base"])
+        rva = _canonical_hex_to_int(details["rva"])
+        if (not isinstance(details["module"], str) or base is None or rva is None
+                or base > address or address - base != rva):
+            return _error("INVALID_RESPONSE", f"{operation}: module address details are inconsistent")
+
+    symbol_fact_fields = {
+        "symbol_name", "symbol_addr", "symbol_displacement", "symbol_ordinal",
+        "decorated", "undecorated",
+    }
+    has_symbol_fact = "symbol_name" in details
+    has_label_fact = "label" in details
+    if has_symbol_fact:
+        required_symbol_fields = {"symbol", "symbol_name", "symbol_addr",
+                                  "symbol_displacement", "symbol_ordinal"}
+        if (has_label_fact or not required_symbol_fields.issubset(details)
+                or not isinstance(details["symbol"], str) or not details["symbol"]
+                or not isinstance(details["symbol_name"], str) or not details["symbol_name"]
+                or not ({"decorated", "undecorated"} & set(details))
+                or any(not isinstance(details[field], str) or not details[field]
+                       for field in ("decorated", "undecorated") if field in details)
+                or isinstance(details["symbol_ordinal"], bool)
+                or not isinstance(details["symbol_ordinal"], int)
+                or details["symbol_ordinal"] < 0):
+            return _error("INVALID_RESPONSE", f"{operation}: symbol address details are malformed")
+        symbol_addr = _canonical_hex_to_int(details["symbol_addr"])
+        displacement = _canonical_hex_to_int(details["symbol_displacement"])
+        if (symbol_addr is None or displacement is None or symbol_addr > address
+                or address - symbol_addr != displacement):
+            return _error("INVALID_RESPONSE", f"{operation}: symbol address details are inconsistent")
+    elif has_label_fact:
+        if ("symbol" not in details or not isinstance(details["symbol"], str)
+                or not details["symbol"] or not isinstance(details["label"], str)
+                or not details["label"] or symbol_fact_fields & set(details)):
+            return _error("INVALID_RESPONSE", f"{operation}: label address details are malformed")
+    elif "symbol" in details or symbol_fact_fields & set(details):
+        return _error("INVALID_RESPONSE", f"{operation}: incomplete symbol address details")
+
+    if "comment" in details and (
+            not isinstance(details["comment"], str) or not details["comment"]):
+        return _error("INVALID_RESPONSE", f"{operation}: address comment is malformed")
+    return None
+
+
 def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] | None:
-    if not isinstance(instruction, dict):
-        return _error("INVALID_RESPONSE", f"{operation}: instruction is not an object")
+    required_fields = {
+        "address", "address_text", "display", "symbol_details", "instruction", "mnemonic",
+        "mnemonic_source", "prefixes", "instruction_type", "decoded", "size", "branch",
+        "call", "branch_kind", "has_branch_target", "operands", "line",
+    }
+    optional_fields = {
+        "symbol", "branch_target", "branch_dest", "immediate", "memory", "bytes_ok",
+        "bytes", "bytes_text",
+    }
+    shape_error = _object_shape_error(
+        instruction, required_fields, optional_fields, operation, "instruction",
+    )
+    if shape_error:
+        return shape_error
+    assert isinstance(instruction, dict)
     required_types = {
         "address": str,
         "instruction": str,
@@ -3166,6 +3484,10 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
         "branch_kind": str,
         "has_branch_target": bool,
         "operands": list,
+        "address_text": str,
+        "display": str,
+        "mnemonic_source": str,
+        "line": str,
     }
     malformed = [field for field, expected in required_types.items()
                  if not isinstance(instruction.get(field), expected)]
@@ -3176,22 +3498,44 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
             fields=malformed,
         )
     size = _canonical_hex_to_int(instruction.get("size"))
-    if (_canonical_hex_to_int(instruction.get("address")) is None or size is None
+    address = _canonical_hex_to_int(instruction.get("address"))
+    if (address is None or size is None
             or (instruction["decoded"] is True and size <= 0)):
         return _error("INVALID_RESPONSE", f"{operation}: instruction address/size is malformed")
+    if (instruction["address_text"] != f"{address:016X}"
+            or instruction["mnemonic_source"] != "instruction_text_after_prefixes"
+            or instruction["instruction_type"] not in {"normal", "branch", "stack"}):
+        return _error("INVALID_RESPONSE", f"{operation}: instruction decoder metadata is inconsistent")
+    if (details_error := _disasm_address_details_error(
+            instruction["symbol_details"], instruction["address"], operation)):
+        return details_error
+    details = instruction["symbol_details"]
+    assert isinstance(details, dict)
+    if (instruction["display"] != details["display"]
+            or (("symbol" in instruction) != ("symbol" in details))
+            or ("symbol" in instruction and (
+                not isinstance(instruction["symbol"], str)
+                or instruction["symbol"] != details["symbol"]
+            ))):
+        return _error("INVALID_RESPONSE", f"{operation}: instruction symbol metadata is inconsistent")
     bytes_ok = instruction.get("bytes_ok")
-    if bytes_ok is not None and not isinstance(bytes_ok, bool):
-        return _error("INVALID_RESPONSE", f"{operation}: instruction byte availability is malformed")
-    if size > 0 and size <= 32 and not isinstance(bytes_ok, bool):
-        return _error("INVALID_RESPONSE", f"{operation}: instruction byte availability is missing")
+    expects_byte_status = 0 < size <= 32
+    if expects_byte_status is not isinstance(bytes_ok, bool):
+        return _error("INVALID_RESPONSE", f"{operation}: instruction byte availability has an invalid shape")
     if bytes_ok is True:
         raw_instruction = _hex_to_bytes(instruction.get("bytes")) \
             if isinstance(instruction.get("bytes"), str) else None
-        if size <= 0 or raw_instruction is None or len(raw_instruction) != size:
+        expected_text = " ".join(f"{byte:02X}" for byte in raw_instruction) \
+            if raw_instruction is not None else None
+        if (size <= 0 or raw_instruction is None or len(raw_instruction) != size
+                or instruction.get("bytes") != _bytes_to_hex(raw_instruction)
+                or instruction.get("bytes_text") != expected_text):
             return _error("INVALID_RESPONSE", f"{operation}: instruction bytes do not match size")
-    elif instruction.get("bytes") is not None:
+    elif "bytes" in instruction or "bytes_text" in instruction:
         return _error("INVALID_RESPONSE", f"{operation}: unavailable instruction bytes must be omitted")
-    if any(not isinstance(prefix, str) for prefix in instruction["prefixes"]):
+    if (len(instruction["prefixes"]) > 8
+            or any(not isinstance(prefix, str) or not prefix
+                   or prefix != prefix.lower() for prefix in instruction["prefixes"])):
         return _error("INVALID_RESPONSE", f"{operation}: instruction prefixes are malformed")
     if instruction["branch_kind"] not in {"none", "branch", "call"}:
         return _error("INVALID_RESPONSE", f"{operation}: unknown branch_kind")
@@ -3216,12 +3560,24 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
         return _error("INVALID_RESPONSE", f"{operation}: branch target fields are present without availability")
     memory_operand_count = 0
     for index, operand in enumerate(instruction["operands"]):
-        if not isinstance(operand, dict):
-            return _error("INVALID_RESPONSE", f"{operation}: operand {index} is not an object")
+        if index >= 3:
+            return _error("INVALID_RESPONSE", f"{operation}: bridge returned too many operands")
+        operand_type = operand.get("type") if isinstance(operand, dict) else None
+        required_operand_fields = {"index", "type", "text", "segment", "constant"}
+        if operand_type == "memory":
+            required_operand_fields |= {"effective_address", "read"}
+        elif operand_type == "normal":
+            required_operand_fields.add("value")
+        operand_error = _object_shape_error(
+            operand, required_operand_fields, set(), operation, f"operand {index}",
+        )
+        if operand_error:
+            return operand_error
+        assert isinstance(operand, dict)
         if (isinstance(operand.get("index"), bool) or operand.get("index") != index
                 or operand.get("type") not in {"normal", "memory"}
                 or not isinstance(operand.get("text"), str)
-                or not isinstance(operand.get("segment"), str)
+                or operand.get("segment") not in {"default", "es", "ds", "fs", "gs", "ss", "cs"}
                 or _canonical_hex_to_int(operand.get("constant")) is None):
             return _error("INVALID_RESPONSE", f"{operation}: operand {index} is malformed")
         if operand["type"] == "memory":
@@ -3248,17 +3604,31 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
 
     immediate = instruction.get("immediate")
     if immediate is not None:
+        immediate_error = _object_shape_error(
+            immediate, {"value", "size"}, set(), operation, "immediate fact",
+        )
+        if immediate_error:
+            return immediate_error
+        assert isinstance(immediate, dict)
         immediate_size = _canonical_hex_to_int(immediate.get("size")) \
             if isinstance(immediate, dict) else None
-        if (not isinstance(immediate, dict)
-                or _canonical_hex_to_int(immediate.get("value")) is None
+        if (_canonical_hex_to_int(immediate.get("value")) is None
                 or immediate_size not in SDK_VALUE_SIZES):
             return _error("INVALID_RESPONSE", f"{operation}: immediate fact is malformed")
     memory = instruction.get("memory")
     if memory is not None:
-        if (not isinstance(memory, dict) or not isinstance(memory.get("expression"), str)
+        memory_error = _object_shape_error(
+            memory,
+            {"expression", "displacement_or_address", "size",
+             "has_displacement_metadata", "read"},
+            {"effective_address"}, operation, "memory fact",
+        )
+        if memory_error:
+            return memory_error
+        assert isinstance(memory, dict)
+        if (not isinstance(memory.get("expression"), str)
                 or _canonical_hex_to_int(memory.get("displacement_or_address")) is None
-                or _canonical_hex_to_int(memory.get("size")) is None
+                or _canonical_hex_to_int(memory.get("size")) not in SDK_MEMORY_WIDTHS
                 or not isinstance(memory.get("has_displacement_metadata"), bool)):
             return _error("INVALID_RESPONSE", f"{operation}: memory fact is malformed")
         if memory.get("effective_address") is not None \
@@ -3338,10 +3708,11 @@ def _function_info_response_checked(
     if not isinstance(inner_ok, bool):
         return None, _error("INVALID_RESPONSE", f"{operation}: function availability is malformed")
     if inner_ok is False:
-        if any(field in data for field in ("start", "end", "size")):
-            return None, _error(
-                "INVALID_RESPONSE", f"{operation}: unavailable function contains boundary fields"
-            )
+        shape_error = _object_shape_error(
+            data, {"ok"}, set(), operation, "unavailable function object",
+        )
+        if shape_error:
+            return None, shape_error
         if result.get("ok") is True:
             return None, None
         error = result.get("error") if isinstance(result.get("error"), dict) else {}
@@ -3351,12 +3722,18 @@ def _function_info_response_checked(
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
 
+    shape_error = _object_shape_error(
+        data, {"ok", "start", "end", "size"}, set(), operation, "function object",
+    )
+    if shape_error:
+        return None, shape_error
+
     requested = _canonical_hex_to_int(requested_addr)
     start = _canonical_hex_to_int(data.get("start"))
     end = _canonical_hex_to_int(data.get("end"))
     size = _canonical_hex_to_int(data.get("size"))
     if (requested is None or start is None or end is None or size is None
-            or start >= end or size != end - start or not (start <= requested < end)):
+            or start > end or size != end - start or not (start <= requested <= end)):
         return None, _error(
             "INVALID_RESPONSE", f"{operation}: function bounds are malformed or unbound",
             requested_addr=requested_addr, start=data.get("start"), end=data.get("end"),
@@ -3367,20 +3744,29 @@ def _function_info_response_checked(
 
 def _disassembly_response_checked(
         result: dict[str, Any], requested_start: str, requested_count: int, operation: str,
-        *, requested_end: str | None = None, require_nonempty: bool = True,
+        *, requested_end: str | None = None, requested_inclusive_end: str | None = None,
+        require_nonempty: bool = True,
         ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
     if not isinstance(result, dict):
         return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
-    instructions = data.get("instructions") if isinstance(data, dict) else None
+    shape_error = _object_shape_error(
+        data, {"address", "count", "instructions"}, {"text"}, operation,
+        "disassembly envelope",
+    )
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
+    instructions = data["instructions"]
     start = _canonical_hex_to_int(requested_start)
     returned_start = _canonical_hex_to_int(data.get("address")) if isinstance(data, dict) else None
     returned_count = _canonical_hex_to_int(data.get("count")) if isinstance(data, dict) else None
     if (start is None or requested_count < 1 or requested_count > 256
             or returned_start != start or data.get("address") != requested_start
             or returned_count != requested_count or data.get("count") != _hex(requested_count)
+            or ("text" in data and not isinstance(data["text"], str))
             or not isinstance(instructions, list) or len(instructions) > requested_count
             or (require_nonempty and not instructions)):
         return None, _error(
@@ -3392,10 +3778,16 @@ def _disassembly_response_checked(
     effective_end = None
     if requested_end is not None:
         parsed_end = _canonical_hex_to_int(requested_end)
-        if parsed_end is None:
-            return None, _error("INVALID_RESPONSE", f"{operation}: requested end is not canonical")
-        if parsed_end > start:
-            effective_end = parsed_end
+        if parsed_end is None or parsed_end <= start:
+            return None, _error("INVALID_RESPONSE", f"{operation}: requested end is not a valid exclusive bound")
+        effective_end = parsed_end
+    inclusive_end = None
+    if requested_inclusive_end is not None:
+        inclusive_end = _canonical_hex_to_int(requested_inclusive_end)
+        if inclusive_end is None or inclusive_end < start:
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: requested inclusive end is not a valid bound"
+            )
 
     previous_address = None
     previous_size = None
@@ -3408,8 +3800,13 @@ def _disassembly_response_checked(
         size = _canonical_hex_to_int(instruction.get("size"))
         assert address is not None and size is not None
         expected = start if index == 0 else previous_address + previous_size
+        byte_range_overflows = size > 0 and address > MAX_X64_ADDRESS - (size - 1)
+        next_address_overflows = index + 1 < len(instructions) and (
+            size <= 0 or address > MAX_X64_ADDRESS - size
+        )
         if (address != expected or (effective_end is not None and address >= effective_end)
-                or (size > 0 and address > MAX_X64_ADDRESS - size)):
+                or (inclusive_end is not None and address > inclusive_end)
+                or byte_range_overflows or next_address_overflows):
             return None, _error(
                 "INVALID_RESPONSE", f"{operation}: instruction sequence is unbound or noncontiguous",
                 instruction_index=index, expected_address=_hex(expected),
@@ -3433,7 +3830,13 @@ def _xrefs_response_checked(
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
-    xrefs = data.get("xrefs") if isinstance(data, dict) else None
+    shape_error = _object_shape_error(
+        data, {"addr", "count", "xrefs"}, set(), operation, "xref envelope",
+    )
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
+    xrefs = data["xrefs"]
     requested = _canonical_hex_to_int(requested_addr)
     returned = _canonical_hex_to_int(data.get("addr")) if isinstance(data, dict) else None
     count = _canonical_hex_to_int(data.get("count")) if isinstance(data, dict) else None
@@ -3444,7 +3847,13 @@ def _xrefs_response_checked(
             requested_addr=requested_addr,
         )
     for index, xref in enumerate(xrefs):
-        if (not isinstance(xref, dict) or _canonical_hex_to_int(xref.get("addr")) is None
+        item_error = _object_shape_error(
+            xref, {"addr", "type"}, set(), operation, f"xref entry {index}",
+        )
+        if item_error:
+            return None, item_error
+        assert isinstance(xref, dict)
+        if (_canonical_hex_to_int(xref.get("addr")) is None
                 or xref.get("type") not in {"unknown", "data", "jump", "call"}):
             return None, _error("INVALID_RESPONSE", f"{operation}: xref entry {index} is malformed")
     return xrefs, None
@@ -3461,17 +3870,31 @@ def _record_empty_xref_uncertainty(
 
 
 def _stack_address_details_error(details: Any, expected: str, operation: str) -> dict[str, Any] | None:
-    if (not isinstance(details, dict) or details.get("address") != expected
-            or _canonical_hex_to_int(details.get("address")) is None
+    shape_error = _object_shape_error(
+        details, {"address", "display"},
+        {"module", "module_base", "rva", "label", "comment"}, operation,
+        "stack address details",
+    )
+    if shape_error:
+        return shape_error
+    assert isinstance(details, dict)
+    address = _canonical_hex_to_int(expected)
+    if (address is None or details.get("address") != expected
             or not isinstance(details.get("display"), str)
-            or any(field in details and not isinstance(details.get(field), str)
-                   for field in ("module", "label", "comment"))):
+            or (address == 0 and details.get("display") != "")
+            or any(field in details and (
+                not isinstance(details.get(field), str) or not details.get(field)
+            ) for field in ("label", "comment"))):
         return _error("INVALID_RESPONSE", f"{operation}: stack address details are malformed or unbound")
-    if "module_base" in details or "rva" in details:
+    module_fields = {"module", "module_base", "rva"}
+    present_module_fields = module_fields & set(details)
+    if present_module_fields and present_module_fields != module_fields:
+        return _error("INVALID_RESPONSE", f"{operation}: stack module details are incomplete")
+    if present_module_fields:
         base = _canonical_hex_to_int(details.get("module_base"))
         rva = _canonical_hex_to_int(details.get("rva"))
-        address = _canonical_hex_to_int(expected)
-        if base is None or rva is None or address is None or base + rva != address:
+        if (not isinstance(details.get("module"), str) or base is None or rva is None
+                or base > address or address - base != rva):
             return _error("INVALID_RESPONSE", f"{operation}: stack module details are inconsistent")
     return None
 
@@ -3484,9 +3907,16 @@ def _call_stack_response_checked(
     if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
-    frames = data.get("callstack") if isinstance(data, dict) else None
-    total = data.get("total") if isinstance(data, dict) else None
-    stack_words = _canonical_hex_to_int(data.get("stack_words")) if isinstance(data, dict) else None
+    shape_error = _object_shape_error(
+        data, {"total", "stack_words", "callstack"}, set(), operation,
+        "call-stack envelope",
+    )
+    if shape_error:
+        return None, shape_error
+    assert isinstance(data, dict)
+    frames = data["callstack"]
+    total = data["total"]
+    stack_words = _canonical_hex_to_int(data["stack_words"])
     expected_words = min(max(requested_stack_words, 0), 16)
     if (not isinstance(frames, list) or isinstance(total, bool) or not isinstance(total, int)
             or total < 0 or total != len(frames) or stack_words != expected_words
@@ -3495,8 +3925,15 @@ def _call_stack_response_checked(
             "INVALID_RESPONSE", f"{operation}: call-stack envelope is malformed or unbound"
         )
     for index, frame in enumerate(frames):
-        if not isinstance(frame, dict):
-            return None, _error("INVALID_RESPONSE", f"{operation}: frame {index} is not an object")
+        frame_error = _object_shape_error(
+            frame,
+            {"addr", "from", "to", "index", "current", "stack_addr", "return_to",
+             "from_details", "to_details", "stack_words"},
+            {"comment", "next_stack_addr", "frame_size"}, operation, f"frame {index}",
+        )
+        if frame_error:
+            return None, frame_error
+        assert isinstance(frame, dict)
         addr = _canonical_hex_to_int(frame.get("addr"))
         from_addr = _canonical_hex_to_int(frame.get("from"))
         to_addr = _canonical_hex_to_int(frame.get("to"))
@@ -3507,7 +3944,9 @@ def _call_stack_response_checked(
                 or isinstance(frame.get("index"), bool) or frame.get("index") != index
                 or frame.get("current") is not (index == 0)
                 or not isinstance(words, list) or len(words) != expected_words
-                or ("comment" in frame and not isinstance(frame.get("comment"), str))):
+                or ("comment" in frame and (
+                    not isinstance(frame.get("comment"), str) or not frame.get("comment")
+                ))):
             return None, _error("INVALID_RESPONSE", f"{operation}: frame {index} is malformed")
         if (detail_error := _stack_address_details_error(
                 frame.get("from_details"), str(frame.get("from")), f"{operation} frame {index} from")):
@@ -3515,17 +3954,36 @@ def _call_stack_response_checked(
         if (detail_error := _stack_address_details_error(
                 frame.get("to_details"), str(frame.get("to")), f"{operation} frame {index} to")):
             return None, detail_error
-        if "next_stack_addr" in frame or "frame_size" in frame:
+        next_frame_addr = (_canonical_hex_to_int(frames[index + 1].get("addr"))
+                           if index + 1 < len(frames)
+                           and isinstance(frames[index + 1], dict) else None)
+        should_have_size = next_frame_addr is not None and next_frame_addr > addr
+        has_size = "next_stack_addr" in frame or "frame_size" in frame
+        if has_size is not should_have_size or (
+                has_size and not {"next_stack_addr", "frame_size"}.issubset(frame)):
+            return None, _error(
+                "INVALID_RESPONSE", f"{operation}: frame {index} size metadata has an invalid shape"
+            )
+        if has_size:
             next_addr = _canonical_hex_to_int(frame.get("next_stack_addr"))
             frame_size = _canonical_hex_to_int(frame.get("frame_size"))
             if (next_addr is None or frame_size is None or next_addr <= addr
-                    or next_addr - addr != frame_size):
+                    or next_addr != next_frame_addr or next_addr - addr != frame_size):
                 return None, _error(
                     "INVALID_RESPONSE", f"{operation}: frame {index} size metadata is inconsistent"
                 )
         for word_index, word in enumerate(words):
             expected_addr = addr + word_index * 8
-            if (not isinstance(word, dict) or expected_addr > MAX_X64_ADDRESS
+            word_required = {"addr", "value", "ok"}
+            word_optional = {"details"}
+            word_error = _object_shape_error(
+                word, word_required, word_optional, operation,
+                f"frame {index} stack word {word_index}",
+            )
+            if word_error:
+                return None, word_error
+            assert isinstance(word, dict)
+            if (expected_addr > MAX_X64_ADDRESS
                     or word.get("addr") != _hex(expected_addr)
                     or _canonical_hex_to_int(word.get("value")) is None
                     or not isinstance(word.get("ok"), bool)):
@@ -3533,6 +3991,11 @@ def _call_stack_response_checked(
                     "INVALID_RESPONSE", f"{operation}: frame {index} stack word {word_index} is malformed"
                 )
             if word["ok"] is True:
+                if "details" not in word:
+                    return None, _error(
+                        "INVALID_RESPONSE",
+                        f"{operation}: successful frame {index} stack word {word_index} lacks details",
+                    )
                 if (detail_error := _stack_address_details_error(
                         word.get("details"), str(word.get("value")),
                         f"{operation} frame {index} stack word {word_index}")):
@@ -3690,6 +4153,13 @@ def _exact_metadata_text_checked(
     source = f"{command}:{target}"
     data = result.get("data") if isinstance(result, dict) else None
     if isinstance(data, dict):
+        shape_error = _object_shape_error(
+            data, {"addr", field, "ok"}, set(), command, f"{field} lookup",
+        )
+        if shape_error:
+            return None, _invalid_resolver_failure(
+                source, f"{field} resolver returned an invalid producer shape",
+            )
         address = _canonical_hex_to_int(data.get("addr"))
         value = data.get(field)
         inner_ok = data.get("ok")
@@ -3792,10 +4262,12 @@ def _resolve_exact_target_name(bridge: BridgeCall, target: str,
     symbols = cached_symbols["symbols"]
     if isinstance(symbols, list):
         exact = [symbol for symbol in symbols if isinstance(symbol, dict)
-                 and symbol.get("address") == target and _pick_name(symbol)]
+                 and symbol.get("address") == target and _pick_name(symbol, "symbol")]
         if exact and not failures:
-            exact.sort(key=lambda symbol: (_pick_name(symbol).casefold(), _pick_name(symbol)))
-            resolved = (_pick_name(exact[0]), "get_symbols_exact_address", failures)
+            exact.sort(key=lambda symbol: (
+                _pick_name(symbol, "symbol").casefold(), _pick_name(symbol, "symbol")
+            ))
+            resolved = (_pick_name(exact[0], "symbol"), "get_symbols_exact_address", failures)
             target_cache[target] = resolved
             return resolved
     resolved = (None, None, failures)
@@ -4018,7 +4490,7 @@ def _symbol_bounds_for_addr_checked(bridge: BridgeCall, addr: str) -> tuple[
         if not isinstance(sym, dict):
             continue
         sym_addr = _canonical_hex_to_int(sym.get("address"))
-        name = _pick_name(sym)
+        name = _pick_name(sym, "symbol")
         if sym_addr is None or not name:
             continue
         symbols.append((sym_addr, sym))
@@ -4050,7 +4522,7 @@ def _symbol_bounds_for_addr_checked(bridge: BridgeCall, addr: str) -> tuple[
         "size": _hex(end_addr - start_addr) if end_addr else None,
         "source": "symbols",
         "confidence": confidence,
-        "symbol": _pick_name(start_sym),
+        "symbol": _pick_name(start_sym, "symbol"),
     }
     return result, failures
 

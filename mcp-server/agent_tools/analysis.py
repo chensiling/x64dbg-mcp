@@ -91,16 +91,22 @@ def _module_summary(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
 
     import_addr_key = "iat_va" if imports_source == "enum_imports" else "address"
     export_addr_key = "va" if exports_source == "enum_exports" else "address"
-    import_sample = _limited_named_items(imports_raw, limit, import_addr_key)
-    export_sample = _limited_named_items(exports_raw, limit, export_addr_key)
-    symbols_sample = _limited_named_items(symbols_raw, limit, "address")
+    import_name_producer = "import" if imports_source == "enum_imports" else "symbol"
+    export_name_producer = "export" if exports_source == "enum_exports" else "symbol"
+    import_sample = _limited_named_items(
+        imports_raw, limit, import_addr_key, import_name_producer,
+    )
+    export_sample = _limited_named_items(
+        exports_raw, limit, export_addr_key, export_name_producer,
+    )
+    symbols_sample = _limited_named_items(symbols_raw, limit, "address", "symbol")
     interesting_imports: list[dict[str, Any]] = []
     category_counts: dict[str, int] = {}
     api_signals_returned = 0
     for item in imports_raw:
         if not isinstance(item, dict):
             continue
-        api_name = _pick_name(item)
+        api_name = _pick_name(item, import_name_producer)
         address = item.get(import_addr_key) or item.get("iat_va") or item.get("address")
         item_signals = _api_signals(api_name, {"module": name, "address": address, "source": "import"},
                                     imports_source)
@@ -298,10 +304,17 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
         "module": module_display,
         "source": function.get("source"),
     })
-    disasm_result = disassemble(bridge, start, count=max_instr, end=end)
+    inclusive_function_end = end if function.get("source") == "x64dbg" else None
+    disasm_end = end
+    if inclusive_function_end is not None:
+        inclusive_end_value = _canonical_hex_to_int(inclusive_function_end)
+        assert inclusive_end_value is not None
+        disasm_end = (_hex(inclusive_end_value + 1)
+                      if inclusive_end_value < MAX_X64_ADDRESS else None)
+    disasm_result = disassemble(bridge, start, count=max_instr, end=disasm_end)
     instructions, disasm_error = _disassembly_response_checked(
         disasm_result, start, max_instr, f"analyze function disassembly at {start}",
-        requested_end=end,
+        requested_end=disasm_end, requested_inclusive_end=inclusive_function_end,
     )
     if disasm_error:
         return disasm_error
@@ -436,8 +449,12 @@ def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any
     start_int = _addr_to_int(start)
     end_int = _addr_to_int(end) if end else None
     ip_int = _addr_to_int(current_ip)
+    current_in_bound = (
+        end_int is None
+        or (ip_int <= end_int if function.get("source") == "x64dbg" else ip_int < end_int)
+    ) if ip_int is not None else False
     if (ip_int is not None and start_int is not None and start_int <= ip_int
-            and (end_int is None or ip_int < end_int)):
+            and current_in_bound):
         current_args, args_error, args_failures, args_warnings = _current_call_args_data(bridge, stack_args=4)
         if args_error:
             failure = _resolver_failure("current_call_args", args_error)

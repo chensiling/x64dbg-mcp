@@ -24,6 +24,11 @@
 - Invalid expressions return `INVALID_EXPRESSION` and do not change debugger state.
 - Successful values are returned as canonical hex strings. Optional decimal display is derived by the MCP layer.
 
+### Native Producer Semantics
+
+- `DbgFunctionGet` returns an inclusive `start`/`end` range. A one-byte function has `start == end`; the bridge-compatible `size` field is the span `end - start`, not a byte count. Disassembly consumers convert the inclusive end to an overflow-safe exclusive bound.
+- `THREADLIST.CurrentThread` is a zero-based index into `threads`; it is independent of each entry's `ThreadNumber`. The producer's empty-list `0x0` sentinel does not identify a current thread and must be reported as unverified or partial.
+
 ## Output Envelope
 
 Every tool retains the stable `ok`, `data`, and `error` fields and adds structured metadata:

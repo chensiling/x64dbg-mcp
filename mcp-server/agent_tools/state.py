@@ -26,17 +26,6 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         return state_error
     assert state_d is not None
     st = state_d["state"]
-    if st != "stopped":
-        missing_identity = [
-            field for field in TARGET_IDENTITY_FIELDS
-            if not isinstance(state_d.get(field), str) or not state_d.get(field)
-        ]
-        if missing_identity:
-            return _error(
-                "INVALID_RESPONSE",
-                "status: active debugger target identity is incomplete",
-                missing_fields=missing_identity,
-            )
     warnings: list[str] = []
     failed_sources: list[str] = []
     evidence: list[dict[str, Any]] = [{"type": "debugger_state", "state": st}]
@@ -68,7 +57,10 @@ def _status(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if threads_error is None and thr_d is not None:
         threads = thr_d["threads"]
         thread_count = len(threads)
-        current_thread = thr_d.get("current_thread")
+        if threads:
+            current_thread = thr_d.get("current_thread")
+        else:
+            failed_sources.append("get_threads:EMPTY_UNVERIFIED")
     else:
         failed_sources.append("get_threads")
 
@@ -312,7 +304,7 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         thr_data, threads_error = _threads_response_checked(thr_r, "state threads")
         if threads_error is None and thr_data is not None:
             threads_raw = thr_data["threads"]
-            current_thr = thr_data.get("current_thread")
+            current_thr = thr_data.get("current_thread") if threads_raw else None
             threads_summary = {
                 "count": len(threads_raw) if isinstance(threads_raw, list) else 0,
                 "current": current_thr,
@@ -323,6 +315,8 @@ def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
                     if isinstance(t, dict)
                 ],
             }
+            if not threads_raw:
+                failed_sources.append("get_threads:EMPTY_UNVERIFIED")
         else:
             failed_sources.append("get_threads")
 

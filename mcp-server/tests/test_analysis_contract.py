@@ -17,10 +17,27 @@ from agent_tools import execute_agent_tool  # noqa: E402
 from agent_tools.common import (  # noqa: E402
     MAX_MEMORY_CHUNK,
     _CURSOR_BINDING_FIELDS,
+    _breakpoints_response_checked,
+    _call_stack_response_checked,
     _decode_analysis_cursor,
+    _debug_context_payload_checked,
+    _disassembly_response_checked,
     _encode_analysis_cursor,
+    _exact_comment_checked,
+    _exact_label_checked,
+    _function_info_response_checked,
+    _instruction_fact_error,
     _instruction_is_return,
+    _memory_map_pages_checked,
+    _module_bound_collection_checked,
+    _module_info_data_checked,
+    _module_list_checked,
+    _read_memory_bytes_checked,
+    _registers_response_checked,
     _stop_reason,
+    _symbols_response_checked,
+    _threads_response_checked,
+    _xrefs_response_checked,
 )
 
 
@@ -39,13 +56,130 @@ def string_record_signature(item):
     ))
 
 
+def x64_register_dump(*, rip: str, rsp: str, rcx: str = "0x0", rdx: str = "0x0",
+                      r8: str = "0x0", r9: str = "0x0"):
+    registers = {
+        name: "0x0" for name in (
+            "rax", "rbx", "rcx", "rdx", "rsp", "rbp", "rsi", "rdi",
+            "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
+        )
+    }
+    registers.update({
+        "rip": rip,
+        "rsp": rsp,
+        "rcx": rcx,
+        "rdx": rdx,
+        "r8": r8,
+        "r9": r9,
+        "eflags": "0x202",
+        "mxcsr": "0x1F80",
+        "segments": {name: "0x0" for name in ("cs", "ds", "es", "fs", "gs", "ss")},
+        "debug_regs": {name: "0x0" for name in ("dr0", "dr1", "dr2", "dr3", "dr6", "dr7")},
+        "xmm": {f"xmm{index}": "0x" + "0" * 32 for index in range(16)},
+        "flags": {
+            "cf": False, "pf": False, "af": False, "zf": False, "sf": False,
+            "tf": False, "if_": True, "df": False, "of": False,
+        },
+    })
+    return registers
+
+
+def thread_record(*, number: str = "0x7", thread_id: str = "0x9",
+                  cip: str = "0x700123"):
+    return {
+        "number": number,
+        "thread_id": thread_id,
+        "handle": "0x44",
+        "start_addr": "0x100000",
+        "local_base": "0x800000",
+        "name": "main",
+        "cip": cip,
+        "suspend_count": "0x0",
+        "priority": "0x8",
+        "wait_reason": "0x0",
+    }
+
+
+def breakpoint_record(*, address: str = "0x700123"):
+    return {
+        "address": address,
+        "enabled": True,
+        "active": True,
+        "singleshoot": False,
+        "name": "entry",
+        "module": "ntdll.dll",
+        "slot": "0x0",
+        "type_ex": "0x0",
+        "hw_size": "0x0",
+        "hit_count": "0x0",
+        "fast_resume": False,
+        "silent": False,
+        "break_condition": "",
+        "log_text": "",
+        "log_condition": "",
+        "command_text": "",
+        "command_condition": "",
+        "type": "normal",
+    }
+
+
+def stack_details(address: str):
+    return {"address": address, "display": address}
+
+
+def stack_frame(*, stack_words: int = 0):
+    words = []
+    for index in range(stack_words):
+        address = f"0x{0x800000 + index * 8:X}"
+        value = f"0x{0x100000 + index:X}"
+        words.append({
+            "addr": address,
+            "value": value,
+            "ok": True,
+            "details": stack_details(value),
+        })
+    return {
+        "addr": "0x800000",
+        "from": "0x100000",
+        "to": "0x100001",
+        "index": 0,
+        "current": True,
+        "stack_addr": "0x800000",
+        "return_to": "0x100001",
+        "from_details": stack_details("0x100000"),
+        "to_details": stack_details("0x100001"),
+        "stack_words": words,
+    }
+
+
+def with_unknown(value, *path):
+    cloned = copy.deepcopy(value)
+    target = cloned
+    for component in path:
+        target = target[component]
+    target["unexpected"] = "forged"
+    return cloned
+
+
 def instruction(address: int, mnemonic: str, *, display: str = "", call: bool = False,
                 branch: bool = False, target: int | None = None, operands=None,
                 immediate=None, memory=None, decoded: bool = True):
+    address_text = f"{address:016X}"
+    address_hex = f"0x{address:X}"
+    instruction_text = display
+    raw = "C3" if mnemonic.casefold() in {"ret", "retn", "retf"} else "90"
     return {
-        "address": f"0x{address:X}",
-        "instruction": display,
+        "address": address_hex,
+        "address_text": address_text,
+        "display": address_text,
+        "symbol_details": {
+            "address": address_hex,
+            "address_text": address_text,
+            "display": address_text,
+        },
+        "instruction": instruction_text,
         "mnemonic": mnemonic,
+        "mnemonic_source": "instruction_text_after_prefixes",
         "prefixes": [],
         "instruction_type": "branch" if call or branch else "normal",
         "decoded": decoded,
@@ -60,8 +194,9 @@ def instruction(address: int, mnemonic: str, *, display: str = "", call: bool = 
         **({"immediate": immediate} if immediate is not None else {}),
         **({"memory": memory} if memory is not None else {}),
         "bytes_ok": True,
-        "bytes": "90",
-        "bytes_text": "90",
+        "bytes": raw,
+        "bytes_text": raw,
+        "line": f"{address_text}  {raw}  {instruction_text}",
     }
 
 
@@ -100,15 +235,14 @@ class AnalysisBridge:
         self.current_ip = "0x700123"
         self.current_module = "ntdll.dll"
         self.current_path = r"C:\Windows\System32\ntdll.dll"
-        self.regs = {
-            "rip": self.current_ip,
-            "rsp": "0x800000",
-            "rcx": "0x1",
-            "rdx": "0x2",
-            "r8": "0x3",
-            "r9": "0x4",
-            "eflags": "0x202",
-        }
+        self.regs = x64_register_dump(
+            rip=self.current_ip,
+            rsp="0x800000",
+            rcx="0x1",
+            rdx="0x2",
+            r8="0x3",
+            r9="0x4",
+        )
         self.modules = [
             {"base": "0x100000", "size": "0x20020", "name": "notepad.exe",
              "path": r"C:\Windows\System32\notepad.exe"},
@@ -126,6 +260,8 @@ class AnalysisBridge:
         self.imports: dict[str, list[dict]] = {}
         self.exports: dict[str, list[dict]] = {}
         self.xrefs: list[dict] = []
+        self.threads = [thread_record()]
+        self.current_thread = "0x0"
         self.fail_commands: dict[str, tuple[str, str]] = {}
         self.fail_read_addresses: set[int] = set()
         self.change_on_read: str | None = None
@@ -168,20 +304,26 @@ class AnalysisBridge:
             code, message = self.fail_commands[command]
             return failure(code, message)
         if command == "get_debug_state":
-            return ok({
+            active = self.state in {"paused", "running"}
+            data = {
                 "state": self.state,
                 "plugin_id": self.plugin_id,
-                "target_active": True,
-                "target_pid": self.target_pid,
-                "target_image": self.target_image,
+                "target_active": active,
+                "target_pid": self.target_pid if active else None,
+                "target_image": self.target_image if active else None,
                 "target_generation": self.target_generation,
                 "event_seq": self.event_seq,
-                "thread_id": "9",
+                "thread_id": "9" if active else None,
                 "last_event": {"name": "pause", "debug_event_code": "1",
                                "process_id": self.target_pid, "thread_id": "9"},
-                "current": {"ip": self.current_ip, "module": self.current_module,
-                            "module_path": self.current_path},
-            })
+            }
+            if self.state == "paused" and self.current_ip is not None:
+                data["current"] = {
+                    "ip": self.current_ip,
+                    "module": self.current_module,
+                    "module_path": self.current_path,
+                }
+            return ok(data)
         if command == "get_registers":
             return ok(dict(self.regs))
         if command == "get_modules":
@@ -254,7 +396,8 @@ class AnalysisBridge:
             return ok({"module": module["name"] if module else "", "module_base": base,
                        "count": len(values), "exports": values})
         if command == "get_threads":
-            return ok({"threads": [], "current_thread": "0x9"})
+            return ok({"threads": copy.deepcopy(self.threads),
+                       "current_thread": self.current_thread})
         if command == "get_breakpoints":
             return ok([])
         if command == "get_call_stack":
@@ -972,7 +1115,7 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertTrue(any(item.startswith("read_memory:string_probe:0x110000:READ_FAILED")
                             for item in result["limitations"]["failed_sources"]))
         warning_text = " ".join(result["limitations"]["warnings"])
-        self.assertIn("xref response is malformed or unbound", warning_text)
+        self.assertIn("xref envelope has an invalid producer shape", warning_text)
         self.assertIn("simulated read failure", warning_text)
 
     def test_current_call_args_uses_structured_call_and_target(self):
@@ -2452,6 +2595,291 @@ class SourceBindingClosureTests(unittest.TestCase):
             return ok(copy.deepcopy(payload))
         return mutate
 
+    def _assert_invalid_response(self, error):
+        self.assertIsNotNone(error)
+        nested = error.get("error") if isinstance(error, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        if code is None and isinstance(nested, dict):
+            code = nested.get("code")
+        self.assertEqual(code, "INVALID_RESPONSE", error)
+
+    def test_collection_validators_reject_unknown_envelope_item_and_nested_keys(self):
+        module = {
+            "base": "0x100000", "size": "0x20020", "name": "notepad.exe",
+            "path": r"C:\Windows\System32\notepad.exe",
+        }
+        module_list = {
+            "modules": [{"base": module["base"], "size": module["size"],
+                         "name": module["name"]}],
+        }
+        imports = {
+            "module": module["name"], "module_base": module["base"], "count": 1,
+            "imports": [import_record(0x100000, 0x1000, "send")],
+        }
+        exports = {
+            "module": module["name"], "module_base": module["base"], "count": 1,
+            "exports": [export_record(0x100000, 0x1100, "Exported")],
+        }
+        symbols = {
+            "module_base": module["base"],
+            "symbols": [{"address": "0x101200", "undecorated": "send", "type": "import"}],
+        }
+        memory_map = {"pages": [{
+            "base": "0x100000", "size": "0x20020", "state": "0x1000",
+            "protect": "0x4", "type": "0x20000", "info": "notepad.exe",
+        }]}
+        threads = {"threads": [thread_record()], "current_thread": "0x0"}
+        breakpoints = [breakpoint_record()]
+        memory_read = {"addr": "0x100000", "size": "0x4", "data": "00000000"}
+
+        def read_error(payload):
+            _, error = _read_memory_bytes_checked(
+                lambda command, params: ok(copy.deepcopy(payload)),
+                "0x100000", 4, "test memory read",
+            )
+            return error
+
+        cases = [
+            (
+                "module-envelope",
+                lambda: _module_list_checked(ok(module_list), "modules")[1],
+                lambda: _module_list_checked(ok(with_unknown(module_list)), "modules")[1],
+            ),
+            (
+                "module-item",
+                lambda: _module_list_checked(ok(module_list), "modules")[1],
+                lambda: _module_list_checked(
+                    ok(with_unknown(module_list, "modules", 0)), "modules",
+                )[1],
+            ),
+            (
+                "module-info",
+                lambda: _module_info_data_checked(
+                    ok(module), "module info", requested_addr="0x100000",
+                )[1],
+                lambda: _module_info_data_checked(
+                    ok(with_unknown(module)), "module info", requested_addr="0x100000",
+                )[1],
+            ),
+            (
+                "imports-envelope",
+                lambda: _module_bound_collection_checked(
+                    ok(imports), module, "imports", "imports",
+                )[1],
+                lambda: _module_bound_collection_checked(
+                    ok(with_unknown(imports)), module, "imports", "imports",
+                )[1],
+            ),
+            (
+                "imports-item",
+                lambda: _module_bound_collection_checked(
+                    ok(imports), module, "imports", "imports",
+                )[1],
+                lambda: _module_bound_collection_checked(
+                    ok(with_unknown(imports, "imports", 0)), module, "imports", "imports",
+                )[1],
+            ),
+            (
+                "exports-envelope",
+                lambda: _module_bound_collection_checked(
+                    ok(exports), module, "exports", "exports",
+                )[1],
+                lambda: _module_bound_collection_checked(
+                    ok(with_unknown(exports)), module, "exports", "exports",
+                )[1],
+            ),
+            (
+                "exports-item",
+                lambda: _module_bound_collection_checked(
+                    ok(exports), module, "exports", "exports",
+                )[1],
+                lambda: _module_bound_collection_checked(
+                    ok(with_unknown(exports, "exports", 0)), module, "exports", "exports",
+                )[1],
+            ),
+            (
+                "symbols-envelope",
+                lambda: _symbols_response_checked(ok(symbols), module, "symbols")[1],
+                lambda: _symbols_response_checked(
+                    ok(with_unknown(symbols)), module, "symbols",
+                )[1],
+            ),
+            (
+                "symbols-item",
+                lambda: _symbols_response_checked(ok(symbols), module, "symbols")[1],
+                lambda: _symbols_response_checked(
+                    ok(with_unknown(symbols, "symbols", 0)), module, "symbols",
+                )[1],
+            ),
+            (
+                "memory-map-envelope",
+                lambda: _memory_map_pages_checked(ok(memory_map), "memory map")[1],
+                lambda: _memory_map_pages_checked(
+                    ok(with_unknown(memory_map)), "memory map",
+                )[1],
+            ),
+            (
+                "memory-map-item",
+                lambda: _memory_map_pages_checked(ok(memory_map), "memory map")[1],
+                lambda: _memory_map_pages_checked(
+                    ok(with_unknown(memory_map, "pages", 0)), "memory map",
+                )[1],
+            ),
+            (
+                "thread-envelope",
+                lambda: _threads_response_checked(ok(threads), "threads")[1],
+                lambda: _threads_response_checked(ok(with_unknown(threads)), "threads")[1],
+            ),
+            (
+                "thread-item",
+                lambda: _threads_response_checked(ok(threads), "threads")[1],
+                lambda: _threads_response_checked(
+                    ok(with_unknown(threads, "threads", 0)), "threads",
+                )[1],
+            ),
+            (
+                "breakpoint-item",
+                lambda: _breakpoints_response_checked(ok(breakpoints), "breakpoints")[1],
+                lambda: _breakpoints_response_checked(
+                    ok(with_unknown(breakpoints, 0)), "breakpoints",
+                )[1],
+            ),
+            (
+                "memory-read-envelope",
+                lambda: read_error(memory_read),
+                lambda: read_error(with_unknown(memory_read)),
+            ),
+        ]
+        for case, valid_error, forged_error in cases:
+            with self.subTest(case=case, shape="producer"):
+                self.assertIsNone(valid_error())
+            with self.subTest(case=case, shape="unknown-key"):
+                self._assert_invalid_response(forged_error())
+
+    def test_register_and_context_validators_reject_all_nested_unknown_keys(self):
+        registers = x64_register_dump(rip="0x100000", rsp="0x800000")
+        for path in ((), ("segments",), ("debug_regs",), ("xmm",), ("flags",)):
+            with self.subTest(producer="registers", path=path):
+                self.assertIsNone(_registers_response_checked(
+                    ok(registers), "registers", require_ip=True,
+                )[1])
+                self._assert_invalid_response(_registers_response_checked(
+                    ok(with_unknown(registers, *path)), "registers", require_ip=True,
+                )[1])
+
+        context = AnalysisBridge()("get_debug_state")["data"]
+        for path in ((), ("last_event",), ("current",)):
+            with self.subTest(producer="context", path=path):
+                self.assertIsNone(_debug_context_payload_checked(context, "context")[1])
+                self._assert_invalid_response(_debug_context_payload_checked(
+                    with_unknown(context, *path), "context",
+                )[1])
+
+    def test_instruction_metadata_and_stack_validators_reject_unknown_keys(self):
+        memory_read = {
+            "method": "DbgMemRead",
+            "width": "0x8",
+            "available": True,
+            "scalar_available": True,
+            "bytes": "0001200000000000",
+            "scalar_value": "0x200100",
+            "byte_order": "little",
+        }
+        fact = instruction(
+            0x100000,
+            "mov",
+            operands=[{
+                "index": 0, "type": "memory", "text": "[rax]", "segment": "default",
+                "constant": "0x0", "effective_address": "0x200100",
+                "read": copy.deepcopy(memory_read),
+            }],
+            immediate={"value": "0x200100", "size": "0x8"},
+            memory={
+                "expression": "[rax]", "displacement_or_address": "0x0", "size": "0x8",
+                "has_displacement_metadata": True, "effective_address": "0x200100",
+                "read": copy.deepcopy(memory_read),
+            },
+        )
+        instruction_cases = [
+            ("instruction", with_unknown(fact)),
+            ("symbol-details", with_unknown(fact, "symbol_details")),
+            ("operand", with_unknown(fact, "operands", 0)),
+            ("immediate", with_unknown(fact, "immediate")),
+            ("memory", with_unknown(fact, "memory")),
+        ]
+        unknown_read = copy.deepcopy(fact)
+        unknown_read["operands"][0]["read"]["unexpected"] = "forged"
+        unknown_read["memory"]["read"]["unexpected"] = "forged"
+        instruction_cases.append(("memory-read", unknown_read))
+        self.assertIsNone(_instruction_fact_error(fact, "instruction"))
+        for case, forged in instruction_cases:
+            with self.subTest(producer="instruction", path=case):
+                self._assert_invalid_response(_instruction_fact_error(forged, "instruction"))
+
+        disassembly = {
+            "address": "0x100000", "count": "0x1", "text": "",
+            "instructions": [fact],
+        }
+        self.assertIsNone(_disassembly_response_checked(
+            ok(disassembly), "0x100000", 1, "disassembly",
+        )[1])
+        self._assert_invalid_response(_disassembly_response_checked(
+            ok(with_unknown(disassembly)), "0x100000", 1, "disassembly",
+        )[1])
+
+        function = {"ok": True, "start": "0x100000", "end": "0x100001", "size": "0x1"}
+        self.assertIsNone(_function_info_response_checked(
+            ok(function), "0x100000", "function",
+        )[1])
+        self._assert_invalid_response(_function_info_response_checked(
+            ok(with_unknown(function)), "0x100000", "function",
+        )[1])
+
+        xrefs = {"addr": "0x100000", "count": "0x1",
+                 "xrefs": [{"addr": "0x100010", "type": "call"}]}
+        for case, forged in (
+                ("envelope", with_unknown(xrefs)),
+                ("item", with_unknown(xrefs, "xrefs", 0))):
+            with self.subTest(producer="xrefs", path=case):
+                self.assertIsNone(_xrefs_response_checked(
+                    ok(xrefs), "0x100000", "xrefs",
+                )[1])
+                self._assert_invalid_response(_xrefs_response_checked(
+                    ok(forged), "0x100000", "xrefs",
+                )[1])
+
+        for field, checker in (("label", _exact_label_checked),
+                               ("comment", _exact_comment_checked)):
+            producer = {"addr": "0x100000", field: "entry", "ok": True}
+            with self.subTest(producer=field):
+                self.assertIsNone(checker(ok(producer), "0x100000")[1])
+                failure_data = checker(ok(with_unknown(producer)), "0x100000")[1]
+                self._assert_invalid_response(failure_data)
+
+        callstack = {
+            "total": 1,
+            "stack_words": "0x1",
+            "callstack": [stack_frame(stack_words=1)],
+        }
+        stack_cases = [
+            ("envelope", with_unknown(callstack)),
+            ("frame", with_unknown(callstack, "callstack", 0)),
+            ("from-details", with_unknown(callstack, "callstack", 0, "from_details")),
+            ("to-details", with_unknown(callstack, "callstack", 0, "to_details")),
+            ("word", with_unknown(callstack, "callstack", 0, "stack_words", 0)),
+            ("word-details", with_unknown(
+                callstack, "callstack", 0, "stack_words", 0, "details",
+            )),
+        ]
+        self.assertIsNone(_call_stack_response_checked(
+            ok(callstack), 1, "callstack",
+        )[1])
+        for case, forged in stack_cases:
+            with self.subTest(producer="callstack", path=case):
+                self._assert_invalid_response(_call_stack_response_checked(
+                    ok(forged), 1, "callstack",
+                )[1])
+
     def test_module_bound_collection_matrix_and_legal_controls(self):
         legal_import = import_record(0x100000, 0x1000, "send")
         legal_export = export_record(0x100000, 0x1100, "Exported")
@@ -2520,6 +2948,122 @@ class SourceBindingClosureTests(unittest.TestCase):
                 self.assertFalse(any(signal["rule_id"].startswith("api.")
                                      for signal in result["signals"]))
 
+    def test_forged_import_alias_is_rejected_before_signal_generation(self):
+        bridge = AnalysisBridge()
+        bridge.imports["0x100000"] = [{
+            **import_record(0x100000, 0x1000, "MessageBoxW"),
+            "undecorated_name": "",
+            "undecorated": "send",
+        }]
+
+        result = execute_agent_tool("module_summary", {"module": "notepad.exe"}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["limitations"]["partial"])
+        self.assertTrue(any(
+            source.startswith("enum_imports:0x100000:INVALID_RESPONSE")
+            for source in result["limitations"]["failed_sources"]
+        ))
+        self.assertFalse(any(
+            signal["rule_id"].startswith("api.") for signal in result["signals"]
+        ))
+
+    def test_debug_context_consistency_and_start_final_capture_are_strict(self):
+        valid = AnalysisBridge()("get_debug_state")["data"]
+
+        allowed = []
+        for field in ("target_image", "thread_id"):
+            payload = copy.deepcopy(valid)
+            payload[field] = None
+            allowed.append((f"null-{field}", payload))
+        no_current = copy.deepcopy(valid)
+        no_current.pop("current")
+        allowed.append(("paused-without-current", no_current))
+        running = copy.deepcopy(valid)
+        running["state"] = "running"
+        running.pop("current")
+        allowed.append(("running", running))
+        stopped = copy.deepcopy(valid)
+        stopped.update({
+            "state": "stopped", "target_active": False, "target_pid": None,
+            "target_image": None, "thread_id": None,
+        })
+        stopped.pop("current")
+        allowed.append(("stopped", stopped))
+        for case, payload in allowed:
+            with self.subTest(case=case, expected="accepted-producer-shape"):
+                self.assertIsNone(_debug_context_payload_checked(payload, "context")[1])
+
+        malformed = []
+        for field, value in (
+                ("target_active", False), ("target_pid", "01111"),
+                ("target_generation", "04"), ("event_seq", "not-a-sequence"),
+                ("thread_id", {}), ("target_image", {}),
+                ("plugin_id", "04321:21464")):
+            payload = copy.deepcopy(valid)
+            payload[field] = value
+            malformed.append((field, payload))
+        bad_event = copy.deepcopy(valid)
+        bad_event["last_event"]["process_id"] = "01111"
+        malformed.append(("last-event", bad_event))
+        running_with_current = copy.deepcopy(valid)
+        running_with_current["state"] = "running"
+        malformed.append(("running-current", running_with_current))
+        stopped_with_target = copy.deepcopy(valid)
+        stopped_with_target.update({"state": "stopped", "target_active": False})
+        malformed.append(("stopped-target", stopped_with_target))
+
+        for case, payload in malformed:
+            with self.subTest(case=case, phase="start"):
+                bridge = MutatingAnalysisBridge({
+                    "get_debug_state": self._replace_data(payload),
+                })
+                result = execute_agent_tool("status", {}, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+
+        unknown_context = with_unknown(valid, "last_event")
+
+        def final_context_bridge(command, params=None):
+            if command == "evaluate":
+                return ok({"value": "0x1", "success": True})
+            if command == "get_debug_state":
+                return ok(copy.deepcopy(unknown_context))
+            return failure("UNKNOWN_METHOD", command)
+
+        final = execute_agent_tool("evaluate", {"expression": "1"}, final_context_bridge)
+        self.assertFalse(final["ok"], final)
+        self.assertEqual(final["error"]["code"], "INVALID_RESPONSE")
+        self.assertNotIn("unexpected", final["context"])
+
+    def test_invalid_and_empty_current_thread_are_never_complete_observations(self):
+        for tool, arguments in (("status", {}), ("state", {"include_breakpoints": False})):
+            with self.subTest(tool=tool, case="invalid-index"):
+                invalid = MutatingAnalysisBridge({
+                    "get_threads": self._replace_data({
+                        "threads": [thread_record(number="0x7")],
+                        "current_thread": "0x1",
+                    }),
+                })
+                result = execute_agent_tool(tool, arguments, invalid)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertIn("get_threads", result["limitations"]["failed_sources"])
+
+            with self.subTest(tool=tool, case="empty-sentinel"):
+                empty = MutatingAnalysisBridge({
+                    "get_threads": self._replace_data({
+                        "threads": [], "current_thread": "0x0",
+                    }),
+                })
+                result = execute_agent_tool(tool, arguments, empty)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(result["limitations"]["partial"])
+                self.assertIn(
+                    "get_threads:EMPTY_UNVERIFIED",
+                    result["limitations"]["failed_sources"],
+                )
+
     def test_selected_module_identity_cannot_redirect_or_resize_scans(self):
         foreign = {
             "base": "0x200000", "size": "0x10000", "name": "user32.dll",
@@ -2577,7 +3121,7 @@ class SourceBindingClosureTests(unittest.TestCase):
         self.assertEqual(accepted["data"]["coverage"]["scope"]["base"], "0x100000")
         self.assertEqual(accepted["data"]["coverage"]["scope"]["size"], "0x20020")
 
-    def test_function_info_is_bound_to_requested_address_and_exclusive_end(self):
+    def test_function_info_is_bound_to_requested_address_and_inclusive_end(self):
         valid = AnalysisBridge()
         accepted = execute_agent_tool("analyze_function", {"addr": "0x100000"}, valid)
         self.assertTrue(accepted["ok"], accepted)
@@ -2603,6 +3147,59 @@ class SourceBindingClosureTests(unittest.TestCase):
                 self.assertTrue(any(source == "get_function_info:0x100000:INVALID_RESPONSE"
                                     for source in result["limitations"]["failed_sources"]))
                 self.assertEqual(result["signals"], [])
+
+    def test_inclusive_function_end_preserves_terminal_ret_and_single_byte_functions(self):
+        cases = (
+            (
+                "terminal-ret",
+                {"ok": True, "start": "0x100000", "end": "0x100001", "size": "0x1"},
+                [instruction(0x100000, "nop", display="nop"),
+                 instruction(0x100001, "ret", display="ret")],
+                "0x100002",
+                "0x100001",
+            ),
+            (
+                "single-byte",
+                {"ok": True, "start": "0x100000", "end": "0x100000", "size": "0x0"},
+                [instruction(0x100000, "ret", display="ret")],
+                "0x100001",
+                "0x100000",
+            ),
+        )
+        for case, function, instructions, expected_end, return_addr in cases:
+            with self.subTest(case=case):
+                bridge = AnalysisBridge()
+                bridge.function = function
+                bridge.instructions = instructions
+
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["data"]["function"]["source"], "x64dbg")
+                self.assertIn(
+                    {"addr": return_addr, "mnemonic": "ret"},
+                    result["data"]["returns"],
+                )
+                disasm_params = next(
+                    params for command, params in bridge.calls if command == "disassemble"
+                )
+                self.assertEqual(disasm_params["end"], expected_end)
+
+    def test_uint64_max_inclusive_function_omits_overflowing_exclusive_end(self):
+        maximum = "0xFFFFFFFFFFFFFFFF"
+        bridge = AnalysisBridge()
+        bridge.function = {"ok": True, "start": maximum, "end": maximum, "size": "0x0"}
+        bridge.instructions = [instruction(0xFFFFFFFFFFFFFFFF, "ret", display="ret")]
+
+        result = execute_agent_tool("analyze_function", {"addr": maximum}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["function"]["source"], "x64dbg")
+        self.assertEqual(result["data"]["returns"], [{"addr": maximum, "mnemonic": "ret"}])
+        disasm_params = next(
+            params for command, params in bridge.calls if command == "disassemble"
+        )
+        self.assertNotIn("end", disasm_params)
 
     def test_required_disassembly_envelope_and_sequence_matrix(self):
         def mutation(case):
@@ -2638,7 +3235,10 @@ class SourceBindingClosureTests(unittest.TestCase):
 
         bridge = AnalysisBridge()
         bridge.function = {"ok": True, "start": "0x100000", "end": "0x100001", "size": "0x1"}
-        bridge.instructions = [instruction(0x100000, "nop"), instruction(0x100001, "nop")]
+        bridge.instructions = [
+            instruction(0x100000, "nop"), instruction(0x100001, "nop"),
+            instruction(0x100002, "nop"),
+        ]
         out_of_range = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
         self.assertFalse(out_of_range["ok"], out_of_range)
         self.assertEqual(out_of_range["error"]["code"], "INVALID_RESPONSE")
@@ -2727,6 +3327,7 @@ class SourceBindingClosureTests(unittest.TestCase):
                 self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
 
         for register_mutation in (
+                {"rip": "0x100000"},
                 {"rip": "0X100000"},
                 {"rip": "0x100000", "rcx": "0X1"},
                 {"rip": "0x100000", "eip": "0x200000"},
@@ -2779,12 +3380,7 @@ class SourceBindingClosureTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "CONTEXT_CHANGED")
 
     def test_thread_breakpoint_and_movement_watch_sources_are_checked(self):
-        thread = {
-            "number": "0x1", "thread_id": "0x9", "handle": "0x44",
-            "start_addr": "0x100000", "local_base": "0x800000", "name": "main",
-            "cip": "0x700123", "suspend_count": "0x0", "priority": "0x8",
-            "wait_reason": "0x0",
-        }
+        thread = thread_record(number="0x1")
         breakpoint = {
             "address": "0x700123", "enabled": True, "active": True,
             "singleshoot": False, "name": "entry", "module": "ntdll.dll",
@@ -2794,7 +3390,7 @@ class SourceBindingClosureTests(unittest.TestCase):
             "command_condition": "", "type": "normal",
         }
         control = MutatingAnalysisBridge({
-            "get_threads": self._replace_data({"threads": [thread], "current_thread": "0x1"}),
+            "get_threads": self._replace_data({"threads": [thread], "current_thread": "0x0"}),
             "get_breakpoints": self._replace_data([breakpoint]),
         })
         control.instructions = [instruction(0x700123, "nop")]
@@ -2805,7 +3401,7 @@ class SourceBindingClosureTests(unittest.TestCase):
 
         bad_thread = MutatingAnalysisBridge({
             "get_threads": self._replace_data({
-                "threads": [{**thread, "cip": "0X700123"}], "current_thread": "0x1",
+                "threads": [{**thread, "cip": "0X700123"}], "current_thread": "0x0",
             }),
         })
         bad_thread.instructions = [instruction(0x700123, "nop")]
