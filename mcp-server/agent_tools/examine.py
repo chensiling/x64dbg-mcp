@@ -102,22 +102,12 @@ def _examine(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
                        ))
 
     # Fallback: hex dump
-    mem_r = read_memory(bridge, addr, size=size)
-    if not mem_r.get("ok"):
-        return _remap_bridge_error(mem_r, f"read data at {addr}")
-    mem_d = _raw_data(mem_r)
-    hex_str = ""
-    ascii_str = ""
-    if isinstance(mem_d, dict) and mem_d.get("data"):
-        try:
-            hex_data = mem_d["data"]
-            raw = bytes.fromhex(hex_data[2:] if hex_data.startswith("0x") else hex_data)
-            hex_str = " ".join(f"{b:02X}" for b in raw[:min(len(raw), 128)])
-            ascii_str = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in raw[:min(len(raw), 128)])
-        except (ValueError, TypeError):
-            return _error("INVALID_RESPONSE", f"read data at {addr}: bridge returned invalid hexadecimal data")
-    else:
-        return _error("INVALID_RESPONSE", f"read data at {addr}: bridge returned no memory data")
+    raw, read_error = _read_memory_bytes_checked(bridge, addr, size, f"read data at {addr}")
+    if read_error:
+        return read_error
+    assert raw is not None
+    hex_str = " ".join(f"{b:02X}" for b in raw[:min(len(raw), 128)])
+    ascii_str = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in raw[:min(len(raw), 128)])
     summary = f"Data at {addr}"
     if module_display:
         summary += f" ({module_display})"

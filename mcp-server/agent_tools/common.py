@@ -654,6 +654,7 @@ MAX_SCAN_PENDING_STRING_RECORDS = 16
 MAX_SCAN_READY_STRING_RECORDS = 8
 MAX_SCAN_OPEN_OVERLAP_GROUPS = 2
 SDK_MEMORY_WIDTHS = frozenset({0, 1, 2, 4, 8, 16, 32, 64})
+SDK_VALUE_SIZES = frozenset({1, 2, 4, 8, 16, 32, 64})
 AMBIGUOUS_STRING_LIMITATION = (
     "Overlapping bytes have multiple valid string decodings; no semantic preference was applied."
 )
@@ -685,24 +686,38 @@ def _read_memory_bytes(bridge: BridgeCall, addr: str | int, size: int) -> bytes 
         return b""
     if size > MAX_MEMORY_CHUNK:
         return None
-    addr_text = _hex(addr) if isinstance(addr, int) else str(addr)
-    mem_r = read_memory(bridge, addr_text, size=size)
-    mem_d = _raw_data(mem_r)
-    if not isinstance(mem_d, dict) or not mem_d.get("data"):
-        return None
-    return _hex_to_bytes(str(mem_d["data"]))
+    raw, error = _read_memory_bytes_checked(bridge, addr, size, "read memory bytes")
+    return None if error else raw
 
 
 def _read_memory_bytes_checked(bridge: BridgeCall, addr: str | int, size: int,
                                operation: str) -> tuple[bytes | None, dict[str, Any] | None]:
     if size <= 0 or size > MAX_MEMORY_CHUNK:
         return None, _error("INVALID_PARAM", f"{operation}: size must be between 1 and {MAX_MEMORY_CHUNK}")
-    addr_text = _hex(addr) if isinstance(addr, int) else str(addr)
+    addr_value = _addr_to_int(addr)
+    if addr_value is None:
+        return None, _error("INVALID_ADDRESS", f"{operation}: requested address is malformed")
+    addr_text = _hex(addr_value)
     result = read_memory(bridge, addr_text, size=size)
-    if not result.get("ok"):
+    if not isinstance(result, dict):
+        return None, _error("INVALID_RESPONSE", f"{operation}: bridge returned a non-object response")
+    if result.get("ok") is not True:
         return None, _remap_bridge_error(result, operation)
     data = _raw_data(result)
-    raw = _hex_to_bytes(str(data.get("data", ""))) if isinstance(data, dict) else None
+    returned_addr = _canonical_hex_to_int(data.get("addr")) if isinstance(data, dict) else None
+    returned_size = _canonical_hex_to_int(data.get("size")) if isinstance(data, dict) else None
+    if (returned_addr != addr_value or returned_size != size
+            or data.get("addr") != addr_text or data.get("size") != _hex(size)):
+        return None, _error(
+            "INVALID_RESPONSE",
+            f"{operation}: memory response address/size does not match the request",
+            requested_addr=addr_text,
+            requested_size=_hex(size),
+            returned_addr=data.get("addr") if isinstance(data, dict) else None,
+            returned_size=data.get("size") if isinstance(data, dict) else None,
+        )
+    raw_text = data.get("data") if isinstance(data, dict) else None
+    raw = _hex_to_bytes(raw_text) if isinstance(raw_text, str) else None
     if raw is None or len(raw) != size:
         return None, _error(
             "INVALID_RESPONSE",
@@ -1227,8 +1242,9 @@ def _scan_bytes_ranges(bridge: BridgeCall, ranges: list[tuple[int, int, str]], n
         "complete": outcome["reason"] == "complete" and not failed_sources,
     })
     if failed_sources and not matches:
+        failure_code = failure_details[0].get("code", "READ_FAILED") if failure_details else "READ_FAILED"
         return _error(
-            "READ_FAILED", "Required byte scan coverage failed before any result was collected",
+            failure_code, "Required byte scan coverage failed before any result was collected",
             failed_sources=failed_sources, failed_intervals=failure_details, retry_required=True,
         )
     return matches, failed_sources, failure_details, coverage, outcome
@@ -2120,8 +2136,9 @@ def _scan_string_ranges(
         "complete": outcome["reason"] == "complete" and not failed_sources,
     })
     if failed_sources and not records:
+        failure_code = failure_details[0].get("code", "READ_FAILED") if failure_details else "READ_FAILED"
         return _error(
-            "READ_FAILED",
+            failure_code,
             "Required string scan coverage failed before any result was collected",
             failed_sources=failed_sources,
             failed_intervals=failure_details,
@@ -2986,9 +3003,11 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
 
     immediate = instruction.get("immediate")
     if immediate is not None:
+        immediate_size = _canonical_hex_to_int(immediate.get("size")) \
+            if isinstance(immediate, dict) else None
         if (not isinstance(immediate, dict)
                 or _canonical_hex_to_int(immediate.get("value")) is None
-                or (_canonical_hex_to_int(immediate.get("size")) or 0) <= 0):
+                or immediate_size not in SDK_VALUE_SIZES):
             return _error("INVALID_RESPONSE", f"{operation}: immediate fact is malformed")
     memory = instruction.get("memory")
     if memory is not None:
@@ -3185,72 +3204,140 @@ def _resolver_failure(source: str, result: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _invalid_resolver_failure(source: str, message: str) -> dict[str, str]:
+    return {"source": source, "code": "INVALID_RESPONSE", "message": message}
+
+
+def _exact_label_checked(result: dict[str, Any], target: str) -> tuple[
+        str | None, dict[str, str] | None]:
+    source = f"get_label:{target}"
+    data = result.get("data") if isinstance(result, dict) else None
+    if isinstance(data, dict):
+        address = _canonical_hex_to_int(data.get("addr"))
+        label = data.get("label")
+        inner_ok = data.get("ok")
+        if (address != _canonical_hex_to_int(target) or data.get("addr") != target
+                or not isinstance(label, str) or not isinstance(inner_ok, bool)
+                or inner_ok != bool(label)):
+            return None, _invalid_resolver_failure(
+                source, "label resolver returned malformed or unbound data",
+            )
+        if inner_ok is False:
+            if result.get("ok") is True:
+                return None, None
+            error = result.get("error") if isinstance(result.get("error"), dict) else {}
+            if (str(error.get("code")) == "COMMAND_FAILED"
+                    and str(error.get("message")) == "Bridge command failed"):
+                return None, None
+            return None, _resolver_failure(source, result)
+        if result.get("ok") is not True:
+            return None, _resolver_failure(source, result)
+        return label, None
+    if result.get("ok") is not True:
+        return None, _resolver_failure(source, result)
+    return None, _invalid_resolver_failure(source, "label resolver returned no data object")
+
+
+def _exact_module_checked(result: dict[str, Any], target: str) -> tuple[
+        dict[str, Any] | None, dict[str, str] | None]:
+    source = f"get_module_info:{target}"
+    if result.get("ok") is not True:
+        error = result.get("error") if isinstance(result.get("error"), dict) else {}
+        if str(error.get("code")) == "NOT_FOUND":
+            return None, None
+        return None, _resolver_failure(source, result)
+    data = _raw_data(result)
+    target_value = _canonical_hex_to_int(target)
+    base = _canonical_hex_to_int(data.get("base")) if isinstance(data, dict) else None
+    size = _canonical_hex_to_int(data.get("size")) if isinstance(data, dict) else None
+    if (target_value is None or base is None or base == 0 or size is None or size <= 0
+            or base > MAX_X64_ADDRESS - (size - 1)
+            or not (base <= target_value < base + size)
+            or not isinstance(data.get("name"), str) or not data.get("name")
+            or not isinstance(data.get("path"), str) or not data.get("path")):
+        return None, _invalid_resolver_failure(
+            source, "module resolver returned malformed or unbound metadata",
+        )
+    return data, None
+
+
+def _exact_symbols_checked(result: dict[str, Any], module_base: str) -> tuple[
+        list[dict[str, Any]] | None, dict[str, str] | None]:
+    source = f"get_symbols:{module_base}"
+    if result.get("ok") is not True:
+        return None, _resolver_failure(source, result)
+    data = _raw_data(result)
+    returned_base = _canonical_hex_to_int(data.get("module_base")) \
+        if isinstance(data, dict) else None
+    symbols = data.get("symbols") if isinstance(data, dict) else None
+    if (returned_base != _canonical_hex_to_int(module_base)
+            or data.get("module_base") != module_base or not isinstance(symbols, list)):
+        return None, _invalid_resolver_failure(
+            source, "symbol resolver returned malformed or unbound metadata",
+        )
+    validated: list[dict[str, Any]] = []
+    for index, symbol in enumerate(symbols):
+        if (not isinstance(symbol, dict)
+                or _canonical_hex_to_int(symbol.get("address")) is None
+                or symbol.get("type") not in {"import", "export", "symbol"}
+                or any(field in symbol and not isinstance(symbol.get(field), str)
+                       for field in ("name", "undecorated_name", "undecorated", "decorated"))):
+            return None, _invalid_resolver_failure(
+                source, f"symbol resolver entry {index} is malformed",
+            )
+        validated.append(symbol)
+    return validated, None
+
+
 def _resolve_exact_target_name(bridge: BridgeCall, target: str,
                                cache: dict[str, Any] | None = None) -> tuple[
                                    str | None, str | None, list[dict[str, str]]]:
     cache = cache if cache is not None else {}
-    target = _hex(_addr_to_int(target) or 0)
+    target_value = _canonical_hex_to_int(target)
+    if target_value is None:
+        return None, None, [_invalid_resolver_failure(
+            f"exact_target:{target}", "exact target is not a canonical bridge address",
+        )]
+    target = _hex(target_value)
     target_cache = cache.setdefault("targets", {})
     if target in target_cache:
         return target_cache[target]
 
     failures: list[dict[str, str]] = []
     label_result = get_label(bridge, target)
-    label_data = _raw_data(label_result)
-    label = label_data.get("label") if isinstance(label_data, dict) else None
-    if isinstance(label, str) and label:
+    label, label_failure = _exact_label_checked(label_result, target)
+    if label_failure:
+        failures.append(label_failure)
+    if label and not failures:
         resolved = (label, "get_label", failures)
         target_cache[target] = resolved
         return resolved
-    if not label_result.get("ok"):
-        if not (isinstance(label_data, dict) and label_data.get("label") == ""):
-            failures.append(_resolver_failure(f"get_label:{target}", label_result))
-    elif not isinstance(label_data, dict) or not isinstance(label_data.get("label"), str):
-        failures.append({
-            "source": f"get_label:{target}",
-            "code": "INVALID_RESPONSE",
-            "message": "label resolver returned malformed data",
-        })
 
     module_result = get_module_info(bridge, addr=target)
-    module_data = _raw_data(module_result)
-    if not module_result.get("ok"):
-        error = module_result.get("error") if isinstance(module_result.get("error"), dict) else {}
-        if str(error.get("code")) != "NOT_FOUND":
-            failures.append(_resolver_failure(f"get_module_info:{target}", module_result))
-        resolved = (None, None, failures)
-        target_cache[target] = resolved
-        return resolved
-    if not isinstance(module_data, dict) or _addr_to_int(module_data.get("base")) is None:
-        failures.append({"source": f"get_module_info:{target}", "code": "INVALID_RESPONSE",
-                         "message": "module resolver returned malformed metadata"})
+    module_data, module_failure = _exact_module_checked(module_result, target)
+    if module_failure:
+        failures.append(module_failure)
+    if module_data is None:
         resolved = (None, None, failures)
         target_cache[target] = resolved
         return resolved
 
-    module_base = _hex(_addr_to_int(module_data["base"]) or 0)
+    module_base = str(module_data["base"])
     symbol_cache = cache.setdefault("symbols", {})
     if module_base not in symbol_cache:
         symbols_result = get_symbols(bridge, module_base)
-        symbols_data = _raw_data(symbols_result)
-        symbols = symbols_data.get("symbols") if isinstance(symbols_data, dict) else None
-        if not symbols_result.get("ok"):
-            failures.append(_resolver_failure(f"get_symbols:{module_base}", symbols_result))
-            symbol_cache[module_base] = None
-        elif not isinstance(symbols, list):
-            failures.append({
-                "source": f"get_symbols:{module_base}",
-                "code": "INVALID_RESPONSE",
-                "message": "symbol resolver returned no symbol list",
-            })
-            symbol_cache[module_base] = None
-        else:
-            symbol_cache[module_base] = symbols
-    symbols = symbol_cache[module_base]
+        symbols, symbol_failure = _exact_symbols_checked(symbols_result, module_base)
+        symbol_cache[module_base] = {
+            "symbols": symbols,
+            "failures": [symbol_failure] if symbol_failure else [],
+        }
+    cached_symbols = symbol_cache[module_base]
+    failures.extend(cached_symbols["failures"])
+    symbols = cached_symbols["symbols"]
     if isinstance(symbols, list):
         exact = [symbol for symbol in symbols if isinstance(symbol, dict)
-                 and _addresses_equal(symbol.get("address"), target) and _pick_name(symbol)]
-        if exact:
+                 and symbol.get("address") == target and _pick_name(symbol)]
+        if exact and not failures:
             exact.sort(key=lambda symbol: (_pick_name(symbol).casefold(), _pick_name(symbol)))
             resolved = (_pick_name(exact[0]), "get_symbols_exact_address", failures)
             target_cache[target] = resolved

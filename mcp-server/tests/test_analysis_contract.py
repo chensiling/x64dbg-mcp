@@ -209,7 +209,9 @@ class AnalysisBridge:
         if command == "get_comment":
             return ok({"addr": params["addr"], "comment": "", "ok": False})
         if command == "get_symbols":
-            return ok({"symbols": copy.deepcopy(self.symbols.get(str(params["module_base"]), []))})
+            module_base = str(params["module_base"])
+            return ok({"module_base": module_base,
+                       "symbols": copy.deepcopy(self.symbols.get(module_base, []))})
         if command == "enum_imports":
             base = str(params.get("addr"))
             values = copy.deepcopy(self.imports.get(base, []))
@@ -225,6 +227,17 @@ class AnalysisBridge:
         if command == "get_call_stack":
             return ok({"callstack": [], "total": 0})
         return failure("UNKNOWN_METHOD", command)
+
+
+class MutatingAnalysisBridge(AnalysisBridge):
+    def __init__(self, mutators):
+        super().__init__()
+        self.mutators = mutators
+
+    def __call__(self, command: str, params: dict | None = None):
+        result = super().__call__(command, params)
+        mutator = self.mutators.get(command)
+        return mutator(copy.deepcopy(result), copy.deepcopy(params or {})) if mutator else result
 
 
 class StructuredFactAndEvidenceTests(unittest.TestCase):
@@ -278,6 +291,113 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertTrue(result["data"]["calls"][0]["target"]["resolution_errors"])
         self.assertTrue(any(source.startswith("get_label:0x200100") for source in
                             result["limitations"]["failed_sources"]))
+
+    def test_exact_resolver_rejects_unbound_or_malformed_optional_sources(self):
+        target = "0x200100"
+
+        def replace(command, payload):
+            parameter = "module_base" if command == "get_symbols" else "addr"
+            expected = "0x200000" if command == "get_symbols" else target
+
+            def mutate(result, params):
+                return ok(copy.deepcopy(payload)) if str(params.get(parameter)) == expected else result
+
+            return mutate
+
+        valid_symbol = {
+            "address": target, "undecorated": "send", "type": "symbol",
+        }
+        cases = [
+            ("label-wrong-address", "get_label",
+             {"addr": "0xDEADBEEF", "label": "send", "ok": True}),
+            ("label-inner-false", "get_label",
+             {"addr": target, "label": "send", "ok": False}),
+            ("module-noncanonical-base", "get_module_info",
+             {"base": "0X200000", "size": "0x10000", "name": "user32.dll", "path": "user32.dll"}),
+            ("module-noncanonical-size", "get_module_info",
+             {"base": "0x200000", "size": "0x010000", "name": "user32.dll", "path": "user32.dll"}),
+            ("module-out-of-range", "get_module_info",
+             {"base": "0x300000", "size": "0x10000", "name": "wrong.dll", "path": "wrong.dll"}),
+            ("module-name-type", "get_module_info",
+             {"base": "0x200000", "size": "0x10000", "name": 7, "path": "user32.dll"}),
+            ("symbols-wrong-module", "get_symbols",
+             {"module_base": "0x100000", "symbols": [valid_symbol]}),
+            ("symbols-noncanonical-address", "get_symbols",
+             {"module_base": "0x200000",
+              "symbols": [{**valid_symbol, "address": "0X200100"}]}),
+            ("symbols-name-type", "get_symbols",
+             {"module_base": "0x200000",
+              "symbols": [{**valid_symbol, "undecorated": 7}]}),
+            ("symbols-type", "get_symbols",
+             {"module_base": "0x200000",
+              "symbols": [{**valid_symbol, "type": "unknown"}]}),
+        ]
+        for case, command, payload in cases:
+            with self.subTest(case=case):
+                bridge = MutatingAnalysisBridge({command: replace(command, payload)})
+                bridge.instructions = [instruction(0x100000, "call", call=True, target=0x200100)]
+                bridge.symbols["0x200000"] = [valid_symbol]
+
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(result["limitations"]["partial"])
+                resolved = result["data"]["calls"][0]["target"]
+                self.assertEqual(resolved["address"], target)
+                self.assertNotIn("name", resolved)
+                self.assertTrue(any(item["code"] == "INVALID_RESPONSE"
+                                    for item in resolved["resolution_errors"]))
+                self.assertFalse(any(signal["rule_id"].startswith("api.")
+                                     for signal in result["signals"]))
+
+    def test_exact_symbol_resolution_accepts_bound_producer_facts(self):
+        def normalized_label_miss(result, params):
+            return failure(
+                "COMMAND_FAILED", "Bridge command failed",
+                {"addr": str(params["addr"]), "label": "", "ok": False},
+            )
+
+        for case, bridge in (
+                ("direct-inner-miss", AnalysisBridge()),
+                ("normalized-outer-miss",
+                 MutatingAnalysisBridge({"get_label": normalized_label_miss}))):
+            with self.subTest(case=case):
+                bridge.instructions = [instruction(0x100000, "call", call=True, target=0x200100)]
+                bridge.symbols["0x200000"] = [{
+                    "address": "0x200100", "undecorated": "send", "type": "symbol",
+                }]
+
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+                self.assertTrue(result["ok"], result)
+                self.assertFalse(result["limitations"]["partial"])
+                self.assertEqual(result["data"]["calls"][0]["target"]["name"], "send")
+                self.assertTrue(any(signal["rule_id"] == "api.network.socket"
+                                    for signal in result["signals"]))
+
+    def test_current_call_args_uses_the_same_bound_exact_resolver(self):
+        target = "0x200100"
+
+        def malformed_label(result, params):
+            if str(params.get("addr")) == target:
+                return ok({"addr": "0xDEADBEEF", "label": "send", "ok": True})
+            return result
+
+        bridge = MutatingAnalysisBridge({"get_label": malformed_label})
+        bridge.current_ip = "0x100000"
+        bridge.regs["rip"] = bridge.current_ip
+        bridge.instructions = [instruction(0x100000, "call", call=True, target=0x200100)]
+
+        result = execute_agent_tool("current_call_args", {"stack_args": "0"}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["limitations"]["partial"])
+        resolved = result["data"]["call_target"]
+        self.assertEqual(resolved["value"], target)
+        self.assertNotIn("name", resolved)
+        self.assertTrue(any(item["code"] == "INVALID_RESPONSE"
+                            for item in resolved["resolution_errors"]))
+        self.assertFalse(any(signal["rule_id"].startswith("api.") for signal in result["signals"]))
 
     def test_required_disassembly_failure_and_malformed_facts_are_typed(self):
         bridge = AnalysisBridge()
@@ -617,6 +737,85 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
                 self.assertFalse(result["ok"], result)
                 self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
                 self.assertNotIn('"target": {', json.dumps(result))
+
+    def test_immediate_size_must_match_the_sdk_size_set(self):
+        for size in (0, 3, 5):
+            with self.subTest(size=size):
+                bridge = AnalysisBridge()
+                bridge.instructions = [instruction(
+                    0x100000, "mov", immediate={"value": "0x110000", "size": f"0x{size:X}"},
+                )]
+                bridge.write(0x110000, b"https://invalid-immediate.example\x00" + bytes(480))
+
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertEqual(result["signals"], [])
+
+    def test_memory_read_response_is_bound_to_requested_address_and_size(self):
+        base = 0xE60000
+        raw = b"BOUND-READ\x00" + bytes(5)
+
+        def mutation(case):
+            def mutate(result, params):
+                if result.get("ok") is not True:
+                    return result
+                if case == "missing-addr":
+                    result["data"].pop("addr", None)
+                elif case == "wrong-addr":
+                    result["data"]["addr"] = "0xDEADBEEF"
+                elif case == "noncanonical-addr":
+                    result["data"]["addr"] = f"0X{int(str(params['addr']), 16):X}"
+                elif case == "missing-size":
+                    result["data"].pop("size", None)
+                elif case == "wrong-size":
+                    result["data"]["size"] = "0x1"
+                elif case == "noncanonical-size":
+                    result["data"]["size"] = f"0x0{int(str(params['size']), 10):X}"
+                return result
+
+            return mutate
+
+        for case in (
+                "missing-addr", "wrong-addr", "noncanonical-addr",
+                "missing-size", "wrong-size", "noncanonical-size"):
+            with self.subTest(case=case):
+                bridge = MutatingAnalysisBridge({"read_memory": mutation(case)})
+                bridge.memory_regions = []
+                bridge.pages = []
+                bridge.add_region(base, raw, "bound-read")
+
+                result = execute_agent_tool(
+                    "strings",
+                    {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "10"},
+                    bridge,
+                )
+
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+                self.assertEqual(result["signals"], [])
+
+    def test_unbound_optional_read_is_partial_and_cannot_supply_string_evidence(self):
+        def wrong_read_address(result, params):
+            if result.get("ok") is True and str(params.get("addr")) == "0x110000":
+                result["data"]["addr"] = "0xDEADBEEF"
+            return result
+
+        bridge = MutatingAnalysisBridge({"read_memory": wrong_read_address})
+        bridge.instructions = [instruction(
+            0x100000, "mov", immediate={"value": "0x110000", "size": "0x8"},
+        )]
+        bridge.write(0x110000, b"https://foreign-bytes.example\x00" + bytes(480))
+
+        result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["limitations"]["partial"])
+        self.assertEqual(result["data"]["string_refs"], [])
+        self.assertFalse(any(signal["rule_id"] == "string.url.scheme" for signal in result["signals"]))
+        self.assertTrue(any("read_memory:string_probe:0x110000:INVALID_RESPONSE" in source
+                            for source in result["limitations"]["failed_sources"]))
 
     def test_branch_target_availability_requires_both_canonical_equal_fields(self):
         cases = []
