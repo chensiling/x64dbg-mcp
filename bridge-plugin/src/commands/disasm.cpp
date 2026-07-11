@@ -4,6 +4,59 @@
 // Disassembly helpers
 // ---------------------------------------------------------------------------
 
+static const char* disasm_instruction_type_name(DISASM_INSTRTYPE type)
+{
+    switch(type)
+    {
+    case instr_branch:
+        return "branch";
+    case instr_stack:
+        return "stack";
+    default:
+        return "normal";
+    }
+}
+
+static const char* disasm_segment_name(SEGMENTREG segment)
+{
+    switch(segment)
+    {
+    case SEG_ES:
+        return "es";
+    case SEG_DS:
+        return "ds";
+    case SEG_FS:
+        return "fs";
+    case SEG_GS:
+        return "gs";
+    case SEG_SS:
+        return "ss";
+    case SEG_CS:
+        return "cs";
+    default:
+        return "default";
+    }
+}
+
+static void extract_instruction_mnemonic(const char* instruction, char* out, size_t outSize)
+{
+    if(!out || !outSize)
+        return;
+    out[0] = '\0';
+    if(!instruction)
+        return;
+
+    while(*instruction == ' ' || *instruction == '\t')
+        instruction++;
+    size_t length = 0;
+    while(instruction[length] && instruction[length] != ' ' && instruction[length] != '\t')
+        length++;
+    if(length >= outSize)
+        length = outSize - 1;
+    memcpy(out, instruction, length);
+    out[length] = '\0';
+}
+
 json_t* describe_disasm_address(duint addr, char* outDisplay, size_t displaySize, char* outSymbol, size_t symbolSize)
 {
     char addressText[32] = {0};
@@ -104,22 +157,16 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "disassemble requires addr (hex string)");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
     duint count = 1;
     duint endAddr = 0;
     get_int_param(params, "count", 1, &count);
-    if(json_is_string(json_object_get(params, "end")))
+    if(json_object_get(params, "end"))
     {
         duint e = 0;
-        if(!get_addr_param(params, "end", &e))
-        {
-            *out_resp = build_error_response(id, "disassemble end must be a 0x hex string");
+        if(!require_addr_param(params, "end", id, &e, out_resp))
             return;
-        }
         if(e > addr)
             endAddr = e;
     }
@@ -151,6 +198,7 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
 
         DISASM_INSTR instr = {0};
         DbgDisasmAt(cur, &instr);
+        int instructionSize = basicinfo.size > 0 ? basicinfo.size : instr.instr_size;
 
         json_t* entry = json_object();
         char display[640] = {0};
@@ -165,22 +213,102 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
             json_object_set_new(entry, "symbol", json_string(symbol));
         json_object_set_new(entry, "symbol_details", symbolDetails);
         json_object_set_new(entry, "instruction", json_string(instr.instruction));
-        json_object_set_new(entry, "size", addr_json(basicinfo.size));
+        char mnemonic[64] = {0};
+        extract_instruction_mnemonic(instr.instruction, mnemonic, sizeof(mnemonic));
+        json_object_set_new(entry, "mnemonic", json_string(mnemonic));
+        json_object_set_new(entry, "mnemonic_source", json_string("instruction_text_token"));
+        json_object_set_new(entry, "instruction_type", json_string(disasm_instruction_type_name(instr.type)));
+        bool decoded = instructionSize > 0 && instr.instruction[0] && strcmp(instr.instruction, "???") != 0;
+        json_object_set_new(entry, "decoded", json_boolean(decoded));
+        json_object_set_new(entry, "size", addr_json(instructionSize > 0 ? duint(instructionSize) : 0));
+        json_object_set_new(entry, "branch", json_boolean(basicinfo.branch));
+        json_object_set_new(entry, "call", json_boolean(basicinfo.call));
+        json_object_set_new(entry, "branch_kind", json_string(basicinfo.call ? "call" : basicinfo.branch ? "branch" : "none"));
+        bool hasBranchTarget = (basicinfo.type & TYPE_ADDR) != 0;
+        json_object_set_new(entry, "has_branch_target", json_boolean(hasBranchTarget));
+        if(hasBranchTarget)
+        {
+            json_object_set_new(entry, "branch_target", addr_json(basicinfo.addr));
+            json_object_set_new(entry, "branch_dest", addr_json(basicinfo.addr));
+        }
+
+        json_t* operands = json_array();
+        bool hasMemoryOperand = false;
+        duint memoryEffectiveAddress = 0;
+        duint memoryValue = 0;
+        for(int operandIndex = 0; operandIndex < instr.argcount && operandIndex < 3; operandIndex++)
+        {
+            const DISASM_ARG* argument = &instr.arg[operandIndex];
+            bool isMemory = argument->type == arg_memory;
+            json_t* operand = json_object();
+            json_object_set_new(operand, "index", json_integer(operandIndex));
+            json_object_set_new(operand, "type", json_string(isMemory ? "memory" : "normal"));
+            json_object_set_new(operand, "text", json_string(argument->mnemonic));
+            json_object_set_new(operand, "segment", json_string(disasm_segment_name(argument->segment)));
+            json_object_set_new(operand, "constant", addr_json(argument->constant));
+            json_object_set_new(operand, "value", addr_json(argument->value));
+            if(isMemory)
+            {
+                bool readable = DbgMemIsValidReadPtr(argument->value);
+                json_object_set_new(operand, "effective_address", addr_json(argument->value));
+                json_object_set_new(operand, "valid_read_pointer", json_boolean(readable));
+                if(readable)
+                {
+                    json_object_set_new(operand, "memory_value", addr_json(argument->memvalue));
+                    json_object_set_new(operand, "memory_value_source", json_string("DbgDisasmAt"));
+                }
+                if(!hasMemoryOperand)
+                {
+                    hasMemoryOperand = true;
+                    memoryEffectiveAddress = argument->value;
+                    memoryValue = argument->memvalue;
+                }
+            }
+            json_array_append_new(operands, operand);
+        }
+        json_object_set_new(entry, "operands", operands);
+
+        if((basicinfo.type & TYPE_VALUE) != 0)
+        {
+            json_t* immediate = json_object();
+            json_object_set_new(immediate, "value", addr_json(basicinfo.value.value));
+            json_object_set_new(immediate, "size", addr_json(duint(basicinfo.value.size)));
+            json_object_set_new(entry, "immediate", immediate);
+        }
+        if((basicinfo.type & TYPE_MEMORY) != 0 || hasMemoryOperand)
+        {
+            json_t* memory = json_object();
+            json_object_set_new(memory, "expression", json_string(basicinfo.memory.mnemonic));
+            json_object_set_new(memory, "displacement_or_address", addr_json(basicinfo.memory.value));
+            json_object_set_new(memory, "size", addr_json(duint(basicinfo.memory.size)));
+            if(hasMemoryOperand)
+            {
+                bool readable = DbgMemIsValidReadPtr(memoryEffectiveAddress);
+                json_object_set_new(memory, "effective_address", addr_json(memoryEffectiveAddress));
+                json_object_set_new(memory, "valid_read_pointer", json_boolean(readable));
+                if(readable)
+                {
+                    json_object_set_new(memory, "value", addr_json(memoryValue));
+                    json_object_set_new(memory, "value_source", json_string("DbgDisasmAt"));
+                }
+            }
+            json_object_set_new(entry, "memory", memory);
+        }
         char bytesText[96] = {0};
-        if(basicinfo.size > 0 && basicinfo.size <= 32)
+        if(instructionSize > 0 && instructionSize <= 32)
         {
             unsigned char bytes[32] = {0};
-            bool bytesOk = DbgMemRead(cur, bytes, basicinfo.size);
+            bool bytesOk = DbgMemRead(cur, bytes, duint(instructionSize));
             json_object_set_new(entry, "bytes_ok", json_boolean(bytesOk));
             if(bytesOk)
             {
                 char hex[65] = {0};
                 char spaced[96] = {0};
-                hex_encode(bytes, basicinfo.size, hex);
-                for(int j = 0; j < basicinfo.size; j++)
+                hex_encode(bytes, size_t(instructionSize), hex);
+                for(int j = 0; j < instructionSize; j++)
                 {
                     char* out = spaced + j * 3;
-                    if(j + 1 < basicinfo.size)
+                    if(j + 1 < instructionSize)
                         snprintf(out, 4, "%02X ", bytes[j]);
                     else
                         snprintf(out, 3, "%02X", bytes[j]);
@@ -190,12 +318,6 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
                 snprintf(bytesText, sizeof(bytesText), "%s", spaced);
             }
         }
-        if(basicinfo.branch)
-        {
-            json_object_set_new(entry, "branch", json_true());
-            json_object_set_new(entry, "branch_dest", addr_json(basicinfo.addr));
-        }
-
         char line[1024] = {0};
         snprintf(line, sizeof(line), "%-56s  %-30s  %s",
             display[0] ? display : addressText,
@@ -211,9 +333,9 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
         json_array_append_new(instructions, entry);
 
         i++;
-        if(basicinfo.size <= 0)
+        if(instructionSize <= 0 || cur > ~duint(0) - duint(instructionSize))
             break;
-        cur += basicinfo.size;
+        cur += duint(instructionSize);
     }
 
     json_t* data = json_object();
@@ -236,10 +358,11 @@ void handle_assemble(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr) ||
-       !json_is_string(json_object_get(params, "instruction")))
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
+        return;
+    if(!json_is_string(json_object_get(params, "instruction")))
     {
-        *out_resp = build_error_response(id, "assemble requires addr (hex string) and instruction (string)");
+        *out_resp = build_error_response_code(id, "INVALID_PARAM", "assemble requires instruction (string)");
         return;
     }
     const char* instruction = json_string_value(json_object_get(params, "instruction"));

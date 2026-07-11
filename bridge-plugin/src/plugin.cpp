@@ -136,6 +136,14 @@ extern "C" __declspec(dllexport) void plugsetup(PLUG_SETUPSTRUCT* setupStruct)
     _plugin_menuaddentry(setupStruct->hMenu, MENU_ENTRY_STOP_MCP, "关闭MCP服务器");
 
     _plugin_registercallback(g_pluginHandle, CB_MENUENTRY, mcp_menu_callback);
+    _plugin_registercallback(g_pluginHandle, CB_INITDEBUG, mcp_debug_callback);
+    _plugin_registercallback(g_pluginHandle, CB_CREATEPROCESS, mcp_debug_callback);
+    _plugin_registercallback(g_pluginHandle, CB_ATTACH, mcp_debug_callback);
+    _plugin_registercallback(g_pluginHandle, CB_DEBUGEVENT, mcp_debug_callback);
+    _plugin_registercallback(g_pluginHandle, CB_PAUSEDEBUG, mcp_debug_callback);
+    _plugin_registercallback(g_pluginHandle, CB_RESUMEDEBUG, mcp_debug_callback);
+    _plugin_registercallback(g_pluginHandle, CB_STEPPED, mcp_debug_callback);
+    _plugin_registercallback(g_pluginHandle, CB_STOPDEBUG, mcp_debug_callback);
     log_msg("[MCP Bridge] Plugin loaded successfully. Use Plugins menu to start/stop MCP server.");
 }
 

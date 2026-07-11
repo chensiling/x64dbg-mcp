@@ -4,6 +4,32 @@
 // Registers
 // ---------------------------------------------------------------------------
 
+static bool is_scalar_register_name(const char* name)
+{
+    static const char* names[] = {
+        "rax", "rbx", "rcx", "rdx", "rsp", "rbp", "rsi", "rdi",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
+        "eax", "ebx", "ecx", "edx", "esp", "ebp", "esi", "edi",
+        "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d", "eip",
+        "ax", "bx", "cx", "dx", "sp", "bp", "si", "di",
+        "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w", "ip",
+        "al", "ah", "bl", "bh", "cl", "ch", "dl", "dh", "spl", "bpl", "sil", "dil",
+        "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b",
+        "cax", "cbx", "ccx", "cdx", "csp", "cbp", "csi", "cdi", "cip",
+        "eflags", "rflags", "cs", "ds", "es", "fs", "gs", "ss",
+        "dr0", "dr1", "dr2", "dr3", "dr6", "dr7", "mxcsr",
+    };
+
+    if(!name || !name[0])
+        return false;
+    for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        if(_stricmp(name, names[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
 void handle_get_registers(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
@@ -20,7 +46,18 @@ void handle_get_registers(json_t* req, json_t* params, json_t** out_resp)
 
     if(filterName)
     {
-        duint val = DbgValFromString(filterName);
+        if(!is_scalar_register_name(filterName))
+        {
+            *out_resp = build_error_response_code(id, "INVALID_REGISTER", "name is not a supported scalar register");
+            return;
+        }
+        bool success = false;
+        duint val = DbgEval(filterName, &success);
+        if(!success)
+        {
+            *out_resp = build_error_response_code(id, "INVALID_REGISTER", "register is unavailable in the current debugger state");
+            return;
+        }
         json_t* data = json_object();
         json_object_set_new(data, "name", json_string(filterName));
         json_object_set_new(data, "value", addr_json(val));
@@ -122,12 +159,22 @@ void handle_set_register(json_t* req, json_t* params, json_t** out_resp)
         return;
     }
     const char* name = json_string_value(json_object_get(params, "name"));
-    duint value = DbgValFromString(json_string_value(json_object_get(params, "value")));
+    const char* valueExpression = json_string_value(json_object_get(params, "value"));
+    if(!is_scalar_register_name(name))
+    {
+        *out_resp = build_error_response_code(id, "INVALID_REGISTER", "name is not a supported scalar register");
+        return;
+    }
 
-    char expr[256];
-    snprintf(expr, sizeof(expr), "%s=%llX", name, (unsigned long long)value);
-    bool ok = DbgCmdExecDirect(expr);
-    if(!ok)
+    bool expressionOk = false;
+    duint value = DbgEval(valueExpression, &expressionOk);
+    if(!expressionOk)
+    {
+        *out_resp = build_error_response_code(id, "INVALID_EXPRESSION", "register value is not a valid x64dbg expression");
+        return;
+    }
+
+    if(!DbgValSetScalar(name, value))
     {
         *out_resp = build_error_response_code(id, "COMMAND_FAILED", "failed to set register");
         return;
@@ -135,6 +182,9 @@ void handle_set_register(json_t* req, json_t* params, json_t** out_resp)
 
     json_t* data = json_object();
     json_object_set_new(data, "ok", json_true());
+    json_object_set_new(data, "name", json_string(name));
+    json_object_set_new(data, "expression", json_string(valueExpression));
+    json_object_set_new(data, "value", addr_json(value));
     *out_resp = build_value_response(id, data);
 }
 
@@ -150,10 +200,15 @@ void handle_evaluate(json_t* req, json_t* params, json_t** out_resp)
 
     bool success = false;
     duint value = DbgEval(expr, &success);
+    if(!success)
+    {
+        *out_resp = build_error_response_code(id, "INVALID_EXPRESSION", "expression is not valid in the current debugger context");
+        return;
+    }
 
     json_t* data = json_object();
     json_object_set_new(data, "value", addr_json(value));
-    json_object_set_new(data, "success", json_boolean(success));
+    json_object_set_new(data, "success", json_true());
     *out_resp = build_value_response(id, data);
 }
 

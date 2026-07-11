@@ -38,20 +38,36 @@ void log_msg(const char* format, ...)
 bool get_addr_param(json_t* params, const char* key, duint* out)
 {
     json_t* val = json_object_get(params, key);
-    if(!val) return false;
-    if(json_is_string(val))
+    if(!json_is_string(val) || !out)
+        return false;
+
+    uint64_t parsed = 0;
+    if(!parse_address_text_strict(json_string_value(val), &parsed))
+        return false;
+    if(parsed > uint64_t(~duint(0)))
+        return false;
+    *out = duint(parsed);
+    return true;
+}
+
+bool require_addr_param(json_t* params, const char* key, const char* id, duint* out, json_t** out_resp)
+{
+    json_t* value = json_object_get(params, key);
+    if(!value)
     {
-        const char* text = json_string_value(val);
-        if(!text || !(text[0] == '0' && (text[1] == 'x' || text[1] == 'X')))
-            return false;
-        char* end = NULL;
-        unsigned long long parsed = strtoull(text + 2, &end, 16);
-        if(end == text + 2 || (end && *end != '\0'))
-            return false;
-        *out = (duint)parsed;
-        return true;
+        char message[128] = {0};
+        snprintf(message, sizeof(message), "%s is required", key);
+        *out_resp = build_error_response_code(id, "INVALID_PARAM", message);
+        return false;
     }
-    return false;
+    if(!get_addr_param(params, key, out))
+    {
+        char message[192] = {0};
+        snprintf(message, sizeof(message), "%s must match ^0[xX][0-9A-Fa-f]+$ and fit the target pointer width", key);
+        *out_resp = build_error_response_code(id, "INVALID_ADDRESS", message);
+        return false;
+    }
+    return true;
 }
 
 bool get_int_param(json_t* params, const char* key, duint defaultVal, duint* out)

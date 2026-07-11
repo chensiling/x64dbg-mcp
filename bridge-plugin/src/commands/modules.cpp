@@ -46,13 +46,10 @@ void handle_get_module_info(json_t* req, json_t* params, json_t** out_resp)
     duint addr = 0;
     const char* modname = NULL;
 
-    if(json_is_string(json_object_get(params, "addr")))
+    if(json_object_get(params, "addr"))
     {
-        if(!get_addr_param(params, "addr", &addr))
-        {
-            *out_resp = build_error_response(id, "get_module_info addr must be a 0x hex string");
+        if(!require_addr_param(params, "addr", id, &addr, out_resp))
             return;
-        }
     }
     else if(json_is_string(json_object_get(params, "name")))
         modname = json_string_value(json_object_get(params, "name"));
@@ -87,13 +84,10 @@ void handle_enum_imports(json_t* req, json_t* params, json_t** out_resp)
     duint base = 0;
     const char* modname = NULL;
 
-    if(json_is_string(json_object_get(params, "addr")))
+    if(json_object_get(params, "addr"))
     {
-        if(!get_addr_param(params, "addr", &base))
-        {
-            *out_resp = build_error_response(id, "enum_imports addr must be a 0x hex string");
+        if(!require_addr_param(params, "addr", id, &base, out_resp))
             return;
-        }
     }
     else if(json_is_string(json_object_get(params, "name")))
         modname = json_string_value(json_object_get(params, "name"));
@@ -151,13 +145,10 @@ void handle_enum_exports(json_t* req, json_t* params, json_t** out_resp)
     duint base = 0;
     const char* modname = NULL;
 
-    if(json_is_string(json_object_get(params, "addr")))
+    if(json_object_get(params, "addr"))
     {
-        if(!get_addr_param(params, "addr", &base))
-        {
-            *out_resp = build_error_response(id, "enum_exports addr must be a 0x hex string");
+        if(!require_addr_param(params, "addr", id, &base, out_resp))
             return;
-        }
     }
     else if(json_is_string(json_object_get(params, "name")))
         modname = json_string_value(json_object_get(params, "name"));
