@@ -72,7 +72,8 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "name": "status",
         "description": (
             "Get lightweight debugger/session status without requiring pause. "
-            "Returns debugger state, current IP when safely available, and counts for modules, "
+            "Separates the debuggee target identity from the module containing the current IP, "
+            "and returns debugger event metadata plus counts for modules, "
             "threads, and breakpoints when reachable. Use first when unsure whether the target "
             "is running, paused, stopped, or bridge-connected. Works in any debugger state."
         ),
@@ -311,10 +312,10 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "module_summary",
         "description": (
-            "Build a reverse-engineering summary for one loaded module: module identity, "
+            "Collect a reverse-engineering evidence summary for one loaded module: module identity, "
             "imports/exports samples, symbol counts, string samples, executable/RWX pages, "
-            "findings, evidence, warnings, and suggested next actions. "
-            "Use at the start of triage or when deciding what a module likely does. "
+            "rule signals, limitations, and suggested next actions. The default scope is explicitly "
+            "reported as the module containing the current IP. "
             "Requires debugger paused."
         ),
         "inputSchema": {
@@ -335,9 +336,9 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "name": "analyze_function",
         "description": (
             "Analyze a function around addr: function boundaries, slim disassembly, calls, "
-            "API-looking targets, referenced strings, callers/xrefs, possible current call args, "
-            "findings, evidence, warnings, and next actions. "
-            "Use when you need semantic evidence for what code does instead of stepping line by line. "
+            "exactly resolved API targets, referenced strings, callers/xrefs, possible current call args, "
+            "observations, limited rule signals, warnings, and next actions. Deterministic instruction facts "
+            "come from structured bridge fields; display text is not parsed. "
             "Requires debugger paused."
         ),
         "inputSchema": {
@@ -519,10 +520,19 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "string", "enum": ["bytes", "string"],
                     "description": "What to search for.",
                 },
-                "pattern": {"type": "string", "description": "Search pattern: hex for bytes, text for string."},
+                "pattern": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "description": "Search pattern: up to 256 decoded bytes for hex, or 256 characters for text.",
+                },
                 "count": {
                     "type": "string", "default": "20",
                     "description": "Max matches to return.",
+                },
+                "cursor": {
+                    "type": "string",
+                    "maxLength": 16384,
+                    "description": "Continuation cursor returned by the previous identical search page.",
                 },
             },
             "required": ["find", "pattern"],
@@ -573,6 +583,11 @@ AGENT_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "count": {
                     "type": "string", "default": "100",
                     "description": "Max strings to return.",
+                },
+                "cursor": {
+                    "type": "string",
+                    "maxLength": 16384,
+                    "description": "Continuation cursor returned by the previous identical strings page.",
                 },
             },
         },

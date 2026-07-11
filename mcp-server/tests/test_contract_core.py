@@ -31,6 +31,30 @@ def failure(code: str, message: str, data=None):
     return {"ok": False, "data": data, "error": {"code": code, "message": message}}
 
 
+def x64_register_dump(*, rip: str, rsp: str):
+    registers = {
+        name: "0x0" for name in (
+            "rax", "rbx", "rcx", "rdx", "rsp", "rbp", "rsi", "rdi",
+            "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
+        )
+    }
+    registers.update({
+        "rip": rip,
+        "rsp": rsp,
+        "rax": "0x1",
+        "eflags": "0x202",
+        "mxcsr": "0x1F80",
+        "segments": {name: "0x0" for name in ("cs", "ds", "es", "fs", "gs", "ss")},
+        "debug_regs": {name: "0x0" for name in ("dr0", "dr1", "dr2", "dr3", "dr6", "dr7")},
+        "xmm": {f"xmm{index}": "0x" + "0" * 32 for index in range(16)},
+        "flags": {
+            "cf": False, "pf": False, "af": False, "zf": False, "sf": False,
+            "tf": False, "if_": True, "df": False, "of": False,
+        },
+    })
+    return registers
+
+
 class FakeBridge:
     def __init__(self):
         self.calls: list[tuple[str, dict | None]] = []
@@ -39,7 +63,7 @@ class FakeBridge:
         self.target_pid = "1234"
         self.target_image = "C:\\test\\sample.exe"
         self.target_generation = "1"
-        self.regs = {"rip": "0x1000", "rax": "0x1", "rsp": "0x8000", "eflags": "0x202"}
+        self.regs = x64_register_dump(rip="0x1000", rsp="0x8000")
         self.memory = {"0x1000": bytearray.fromhex("EB009090")}
         self.breakpoints: list[dict] = []
         self.modules: list[dict] = []
@@ -115,14 +139,26 @@ class FakeBridge:
             return queued.pop(0)
 
         if command == "get_debug_state":
-            return ok({
+            active = self.state in {"paused", "running"}
+            data = {
                 "state": self.state,
                 "plugin_id": self.plugin_id,
-                "target_pid": self.target_pid,
-                "target_image": self.target_image,
+                "target_active": active,
+                "target_pid": self.target_pid if active else None,
+                "target_image": self.target_image if active else None,
                 "target_generation": self.target_generation,
                 "event_seq": "7",
-            })
+                "thread_id": "9" if active else None,
+                "last_event": {
+                    "name": "paused",
+                    "debug_event_code": "0",
+                    "process_id": self.target_pid,
+                    "thread_id": "9",
+                },
+            }
+            if self.state == "paused" and isinstance(self.regs.get("rip"), str):
+                data["current"] = {"ip": self.regs["rip"]}
+            return ok(data)
         if command == "evaluate":
             valid, value = self._eval(str(params.get("expression", "")))
             return ok({"success": valid, "value": f"0x{value:X}"})
@@ -235,21 +271,53 @@ class FakeBridge:
             return ok({"state": "paused"})
         if command == "disassemble":
             addr = str(params["addr"])
-            return ok({"instructions": [{"address": addr, "instruction": "nop", "bytes_text": "90"}]})
+            count = int(str(params.get("count", "1")), 0)
+            address = int(addr, 16)
+            address_text = f"{address:016X}"
+            return ok({
+                "address": addr,
+                "count": f"0x{count:X}",
+                "text": "",
+                "instructions": [{
+                    "address": addr, "address_text": address_text,
+                    "display": address_text,
+                    "symbol_details": {
+                        "address": addr, "address_text": address_text,
+                        "display": address_text,
+                    },
+                    "instruction": "nop", "mnemonic": "nop",
+                    "mnemonic_source": "instruction_text_after_prefixes",
+                    "prefixes": [], "instruction_type": "normal", "decoded": True,
+                    "size": "0x1", "branch": False, "call": False,
+                    "branch_kind": "none", "has_branch_target": False,
+                    "operands": [], "bytes_ok": True, "bytes": "90", "bytes_text": "90",
+                    "line": f"{address_text}  90  nop",
+                }],
+            })
         if command == "get_modules":
             return ok({"modules": [dict(item) for item in self.modules]})
         if command == "get_memory_map":
             return ok({"pages": []})
         if command in {"get_label", "get_comment"}:
-            return ok({})
+            field = "label" if command == "get_label" else "comment"
+            return ok({"addr": str(params["addr"]), field: "", "ok": False})
         if command == "get_call_stack":
-            return ok({"callstack": [], "total": 0})
+            words = min(int(str(params.get("stack_words", "4")), 0), 16)
+            return ok({"callstack": [], "total": 0, "stack_words": f"0x{words:X}"})
         if command == "get_threads":
-            return ok({"threads": [], "current_thread": None})
+            return ok({
+                "threads": [{
+                    "number": "0x7", "thread_id": "0x9", "handle": "0x44",
+                    "start_addr": "0x1000", "local_base": "0x8000", "name": "main",
+                    "cip": self.regs.get("rip", "0x0"), "suspend_count": "0x0",
+                    "priority": "0x8", "wait_reason": "0x0",
+                }],
+                "current_thread": "0x0",
+            })
         if command == "get_xrefs":
-            return ok({"xrefs": []})
+            return ok({"addr": str(params["addr"]), "count": "0x0", "xrefs": []})
         if command == "get_symbols":
-            return ok({"symbols": []})
+            return ok({"module_base": str(params["module_base"]), "symbols": []})
         if command in {"get_function_info", "get_module_info"}:
             return ok({"ok": False})
         return failure("UNKNOWN_METHOD", command)
@@ -577,7 +645,7 @@ class SourceFailureTests(unittest.TestCase):
 
             def empty_collection(call, params=None):
                 if call == command:
-                    return ok({key: []})
+                    return ok({"count": 0, key: []})
                 return bridge(call, params)
 
             result = execute_agent_tool(tool, {}, empty_collection)
@@ -679,8 +747,17 @@ class SourceFailureTests(unittest.TestCase):
 
     def test_strings_total_read_failure_is_typed(self):
         self.bridge.queue_failure("read_memory", "READ_FAILED", "strings read failed")
+
+        def bridge_with_readable_page(command, params=None):
+            if command == "get_memory_map":
+                return ok({"pages": [{
+                    "base": "0x1000", "size": "0x4", "state": "0x1000",
+                    "protect": "0x4", "type": "0x20000", "info": "fixture",
+                }]})
+            return self.bridge(command, params)
+
         result = execute_agent_tool(
-            "strings", {"addr": "0x1000", "size": "4"}, self.bridge
+            "strings", {"addr": "0x1000", "size": "4"}, bridge_with_readable_page
         )
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "READ_FAILED")
@@ -845,9 +922,9 @@ class MovementAndMcpTests(unittest.TestCase):
         self.assertIn("snapshot", data)
 
     def test_step_breakpoint_preserves_movement_envelope(self):
-        self.bridge.breakpoints.append({
-            "address": "0x1001", "enabled": True, "type": "normal", "break_condition": ""
-        })
+        self.bridge.breakpoints.append(self.bridge._breakpoint_record({
+            "addr": "0x1001", "type": "normal",
+        }))
         with patch("agent_tools.movement._state", return_value=self._snapshot("0x1001")):
             result = execute_agent_tool("step_into", {}, self.bridge)
         self._assert_movement(result, "step_into", "0x1000", "0x1001", None)

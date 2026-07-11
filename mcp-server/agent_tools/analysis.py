@@ -3,427 +3,748 @@ from __future__ import annotations
 from .common import *
 from .discover import _strings
 
+def _record_source_failure(failure: dict[str, str] | None, failed_sources: list[str],
+                           warnings: list[str]) -> None:
+    if not failure:
+        return
+    failed_sources.append(f"{failure['source']}:{failure['code']}")
+    warnings.append(f"Optional source failed: {failure['source']} ({failure['code']}): {failure['message']}")
+
+
 def _module_summary(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
+    context_before, context_error = _read_analysis_context(bridge, "module summary start context")
+    if context_error:
+        return context_error
+    assert context_before is not None
 
     module_arg = _str_arg(args, "module")
     limit = _int_arg(args, "count", 25, 1, 100)
-    module = _resolve_module_arg(bridge, module_arg)
-    if not module or not module.get("base"):
-        target = module_arg or "current IP module"
-        return _error("NOT_FOUND", f"Module not found: {target}")
+    module, resolution_source, module_error = _resolve_module_arg_checked(
+        bridge, module_arg,
+        require_base_match=bool(module_arg and module_arg.lower().startswith("0x")),
+        current_context=context_before,
+    )
+    if module_error:
+        return module_error
+    assert module is not None
+    base = str(module["base"])
+    name = str(module["name"])
+    size = str(module["size"])
 
-    module = _merge_module_info(bridge, module)
-    base = str(module.get("base"))
-    name = str(module.get("name") or base)
-    size = module.get("size")
     warnings: list[str] = []
-    findings: list[dict[str, Any]] = []
-    evidence: list[dict[str, Any]] = [
-        {"type": "module", "name": name, "base": base, "size": size, "path": module.get("path")}
-    ]
+    failed_sources: list[str] = []
+    observations: list[dict[str, Any]] = [{
+        "type": "module",
+        "name": name,
+        "base": base,
+        "size": size,
+        "path": module.get("path"),
+        "selection": resolution_source,
+    }]
+    derivations: list[dict[str, Any]] = []
+    signals: list[dict[str, Any]] = []
 
-    imports_raw: list[Any] = []
-    imports_count = 0
+    imports_source_name = f"enum_imports:{base}"
+    exports_source_name = f"enum_exports:{base}"
+    symbols_source_name = f"get_symbols:{base}"
+    imports_checked, imports_error = _module_bound_collection_checked(
+        enum_imports(bridge, addr=base), module, "imports", imports_source_name,
+    )
+    exports_checked, exports_error = _module_bound_collection_checked(
+        enum_exports(bridge, addr=base), module, "exports", exports_source_name,
+    )
+    symbols_checked, symbols_error = _symbols_response_checked(
+        get_symbols(bridge, base), module, symbols_source_name,
+    )
+    imports_raw = imports_checked or []
+    exports_raw = exports_checked or []
+    symbols_raw = symbols_checked or []
+    imports_failure = _resolver_failure(imports_source_name, imports_error) if imports_error else None
+    exports_failure = _resolver_failure(exports_source_name, exports_error) if exports_error else None
+    symbols_failure = _resolver_failure(symbols_source_name, symbols_error) if symbols_error else None
+    _record_source_failure(imports_failure, failed_sources, warnings)
+    _record_source_failure(exports_failure, failed_sources, warnings)
+    _record_source_failure(symbols_failure, failed_sources, warnings)
+
     imports_source = "enum_imports"
-    imports_r = enum_imports(bridge, addr=base)
-    imports_d = _raw_data(imports_r)
-    imports_enum_ok = isinstance(imports_d, dict)
-    if isinstance(imports_d, dict):
-        imports_raw = imports_d.get("imports", []) if isinstance(imports_d.get("imports"), list) else []
-        imports_count = _count_value(imports_d.get("count"), len(imports_raw))
-
-    exports_raw: list[Any] = []
-    exports_count = 0
     exports_source = "enum_exports"
-    exports_r = enum_exports(bridge, addr=base)
-    exports_d = _raw_data(exports_r)
-    exports_enum_ok = isinstance(exports_d, dict)
-    if isinstance(exports_d, dict):
-        exports_raw = exports_d.get("exports", []) if isinstance(exports_d.get("exports"), list) else []
-        exports_count = _count_value(exports_d.get("count"), len(exports_raw))
+    if imports_failure and not symbols_failure:
+        imports_raw = [item for item in symbols_raw if isinstance(item, dict)
+                       and str(item.get("type") or "").casefold() == "import"]
+        imports_source = "symbols_exact_type"
+        derivations.append({
+            "type": "import_fallback",
+            "method": "filter exact symbol type 'import'",
+            "inputs": {"symbols": len(symbols_raw)},
+            "result_count": len(imports_raw),
+        })
+    if exports_failure and not symbols_failure:
+        exports_raw = [item for item in symbols_raw if isinstance(item, dict)
+                       and str(item.get("type") or "").casefold() == "export"]
+        exports_source = "symbols_exact_type"
+        derivations.append({
+            "type": "export_fallback",
+            "method": "filter exact symbol type 'export'",
+            "inputs": {"symbols": len(symbols_raw)},
+            "result_count": len(exports_raw),
+        })
 
-    symbols_sample: list[dict[str, Any]] = []
-    symbols_raw: list[Any] = []
-    symbols_count = 0
-    symbols_r = get_symbols(bridge, base)
-    symbols_d = _raw_data(symbols_r)
-    if isinstance(symbols_d, dict):
-        symbols_raw = symbols_d.get("symbols", [])
-        if isinstance(symbols_raw, list):
-            symbols_count = len(symbols_raw)
-            for sym in symbols_raw:
-                if not isinstance(sym, dict):
-                    continue
-                name_text = _pick_name(sym)
-                if not name_text:
-                    continue
-                symbols_sample.append({
-                    "name": name_text,
-                    "addr": sym.get("address"),
-                    "type": sym.get("type"),
-                })
-                if len(symbols_sample) >= limit:
-                    break
-    else:
-        warnings.append("Symbols could not be enumerated for this module.")
-
-    symbol_imports = [
-        sym for sym in symbols_raw
-        if isinstance(sym, dict) and str(sym.get("type", "")).lower() == "import"
-    ] if isinstance(symbols_raw, list) else []
-    symbol_exports = [
-        sym for sym in symbols_raw
-        if isinstance(sym, dict) and str(sym.get("type", "")).lower() == "export"
-    ] if isinstance(symbols_raw, list) else []
-
-    import_addr_key = "iat_va"
-    if (not imports_enum_ok or imports_count == 0) and symbol_imports:
-        imports_raw = symbol_imports
-        imports_count = len(symbol_imports)
-        imports_source = "symbols"
-        import_addr_key = "address"
-        warnings.append("enum_imports unavailable or empty; imports derived from symbols.")
-    elif not imports_enum_ok:
-        warnings.append("Imports could not be enumerated for this module.")
-
-    export_addr_key = "va"
-    if (not exports_enum_ok or exports_count == 0) and symbol_exports:
-        exports_raw = symbol_exports
-        exports_count = len(symbol_exports)
-        exports_source = "symbols"
-        export_addr_key = "address"
-        warnings.append("enum_exports unavailable or empty; exports derived from symbols.")
-    elif not exports_enum_ok:
-        warnings.append("Exports could not be enumerated for this module.")
-
-    evidence.append({"type": "imports", "count": imports_count, "source": imports_source})
-    evidence.append({"type": "exports", "count": exports_count, "source": exports_source})
-
-    import_sample = _limited_named_items(imports_raw, limit, import_addr_key)
-    export_sample = _limited_named_items(exports_raw, limit, export_addr_key)
-    interesting_imports = [item for item in import_sample if item.get("categories")]
-
+    import_addr_key = "iat_va" if imports_source == "enum_imports" else "address"
+    export_addr_key = "va" if exports_source == "enum_exports" else "address"
+    import_name_producer = "import" if imports_source == "enum_imports" else "symbol"
+    export_name_producer = "export" if exports_source == "enum_exports" else "symbol"
+    import_sample = _limited_named_items(
+        imports_raw, limit, import_addr_key, import_name_producer,
+    )
+    export_sample = _limited_named_items(
+        exports_raw, limit, export_addr_key, export_name_producer,
+    )
+    symbols_sample = _limited_named_items(symbols_raw, limit, "address", "symbol")
+    interesting_imports: list[dict[str, Any]] = []
     category_counts: dict[str, int] = {}
+    api_signals_returned = 0
     for item in imports_raw:
         if not isinstance(item, dict):
             continue
-        for category in _api_categories(_pick_name(item)):
+        api_name = _pick_name(item, import_name_producer)
+        address = item.get(import_addr_key) or item.get("iat_va") or item.get("address")
+        item_signals = _api_signals(api_name, {"module": name, "address": address, "source": "import"},
+                                    imports_source)
+        if item_signals and len(interesting_imports) < limit:
+            interesting_imports.append({"name": api_name, "addr": address,
+                                        "signal_ids": [signal["rule_id"] for signal in item_signals]})
+        remaining_signal_slots = max(0, limit - api_signals_returned)
+        signals.extend(item_signals[:remaining_signal_slots])
+        api_signals_returned += min(len(item_signals), remaining_signal_slots)
+        for signal in item_signals:
+            category = str(signal["category"])
             category_counts[category] = category_counts.get(category, 0) + 1
-
-    for category, count in sorted(category_counts.items()):
-        findings.append({
-            "type": "api_surface",
-            "category": category,
-            "count": count,
-            "message": f"imports suggest {category.replace('_', ' ')} behavior",
+    if category_counts:
+        derivations.append({
+            "type": "api_signal_counts",
+            "method": "count normalized exact-name rule matches",
+            "inputs": {"imports": len(imports_raw)},
+            "counts": category_counts,
         })
+    observations.extend([
+        {"type": "imports", "count": len(imports_raw), "source": imports_source},
+        {"type": "exports", "count": len(exports_raw), "source": exports_source},
+        {"type": "symbols", "count": len(symbols_raw), "source": "get_symbols"},
+    ])
 
-    pages, executable_page_count, rwx_page_count = _module_pages(bridge, module, limit)
-    evidence.append({"type": "memory_pages", "executable": executable_page_count, "rwx": rwx_page_count})
-    if rwx_page_count:
-        findings.append({
-            "type": "memory_permission",
-            "severity": "suspicious",
-            "message": f"{rwx_page_count} executable writable page(s) in module range",
+    pages, executable_page_count, rwx_page_count, pages_error = _module_pages_checked(bridge, module, limit)
+    if pages_error:
+        failure = _resolver_failure(f"get_memory_map:{base}", pages_error)
+        _record_source_failure(failure, failed_sources, warnings)
+    else:
+        observations.append({
+            "type": "memory_pages",
+            "module": name,
+            "executable": executable_page_count,
+            "rwx": rwx_page_count,
         })
+        if rwx_page_count:
+            signals.append(_rwx_signal(rwx_page_count, module))
 
     strings_data = None
     strings_result = _strings({"module": base, "count": str(limit), "min_length": "4"}, bridge)
-    if strings_result.get("ok"):
-        strings_data = strings_result.get("data")
-        if isinstance(strings_data, dict):
-            evidence.append({"type": "strings", "sample_count": strings_data.get("count")})
+    if strings_result.get("ok") and isinstance(strings_result.get("data"), dict):
+        strings_data = strings_result["data"]
+        observations.append({
+            "type": "string_sample",
+            "count": strings_data.get("count"),
+            "coverage": strings_data.get("coverage"),
+        })
+        nested_failures = strings_data.get("failed_sources")
+        if isinstance(nested_failures, list):
+            failed_sources.extend(f"strings:{item}" for item in nested_failures)
+        nested_signals = strings_data.get("signals")
+        if isinstance(nested_signals, list):
+            signals.extend(item for item in nested_signals if isinstance(item, dict))
     else:
-        warnings.append("String scan failed for this module.")
+        failure = _resolver_failure(f"strings:{base}", strings_result)
+        _record_source_failure(failure, failed_sources, warnings)
 
-    current_ip = None
-    regs_r = get_registers(bridge)
-    regs_d = _raw_data(regs_r)
-    if isinstance(regs_d, dict):
-        current_ip = regs_d.get("rip") or regs_d.get("eip")
+    changed = _ensure_analysis_context(bridge, context_before, "module summary")
+    if changed:
+        return changed
 
     next_actions: list[dict[str, Any]] = [
-        {"tool": "symbols", "args": {"query": "CreateFile", "module": name}, "reason": "search for concrete file APIs if file behavior matters"},
-        {"tool": "strings", "args": {"module": base, "count": str(limit)}, "reason": "expand embedded string evidence"},
+        {"tool": "strings", "args": {"module": base, "count": str(limit)},
+         "reason": "continue the complete-module string evidence scan"},
     ]
-    current_module = _resolve_module_for(bridge, str(current_ip)) if current_ip else None
-    if current_module and current_module.get("base") == base:
-        next_actions.insert(0, {"tool": "analyze_function", "args": {"addr": str(current_ip)}, "reason": "summarize current function in this module"})
-    if interesting_imports:
-        first_iat = interesting_imports[0].get("iat_va") or interesting_imports[0].get("addr")
-        if first_iat:
-            next_actions.append({"tool": "xrefs",
-                                 "args": {"addr": str(first_iat)},
-                                 "reason": "find code references to the first interesting import thunk"})
-
+    if interesting_imports and interesting_imports[0].get("addr"):
+        next_actions.append({
+            "tool": "xrefs",
+            "args": {"addr": str(interesting_imports[0]["addr"])},
+            "reason": "inspect references to the first exact API-rule import",
+        })
     truncated = (
-        len(imports_raw) > limit or len(exports_raw) > limit or
-        symbols_count > limit or executable_page_count > len(pages) or
-        (isinstance(strings_data, dict) and _count_value(strings_data.get("count")) >= limit)
+        len(imports_raw) > limit or len(exports_raw) > limit or len(symbols_raw) > limit
+        or executable_page_count > len(pages)
+        or bool(isinstance(strings_data, dict) and strings_data.get("has_more"))
     )
-
     summary = (
-        f"Module {name} at {base}: {imports_count} import(s), {exports_count} export(s), "
-        f"{symbols_count} symbol(s), {executable_page_count} executable page(s)"
+        f"Module {name} at {base}: {len(imports_raw)} import(s), {len(exports_raw)} export(s), "
+        f"{len(symbols_raw)} symbol(s), {executable_page_count} executable page(s)"
     )
-    if category_counts:
-        summary += " | API surface: " + ", ".join(f"{k}={v}" for k, v in sorted(category_counts.items()))
+    return _ok(
+        summary,
+        module={"name": name, "base": base, "size": size, "path": module.get("path"),
+                "selection": resolution_source,
+                "defaulted_to_current_module": resolution_source == "current_ip"},
+        imports={"count": len(imports_raw), "source": imports_source, "sample": import_sample,
+                 "rule_matches": interesting_imports[:limit]},
+        exports={"count": len(exports_raw), "source": exports_source, "sample": export_sample},
+        symbols={"count": len(symbols_raw), "sample": symbols_sample},
+        strings=strings_data,
+        executable_pages={"count": executable_page_count, "rwx_count": rwx_page_count, "sample": pages},
+        api_signal_counts=category_counts,
+        **_workflow_fields(
+            evidence=observations,
+            derivations=derivations,
+            signals=signals,
+            next_actions=next_actions,
+            warnings=list(dict.fromkeys(warnings)),
+            failed_sources=list(dict.fromkeys(failed_sources)),
+            partial=bool(failed_sources),
+            truncated=truncated,
+        ),
+    )
 
-    return _ok(summary,
-               module={
-                   "name": name,
-                   "base": base,
-                   "size": size,
-                   "path": module.get("path"),
-               },
-               imports={"count": imports_count, "source": imports_source,
-                        "sample": import_sample, "interesting": interesting_imports},
-               exports={"count": exports_count, "source": exports_source, "sample": export_sample},
-               symbols={"count": symbols_count, "sample": symbols_sample},
-               strings=strings_data,
-               executable_pages={"count": executable_page_count, "rwx_count": rwx_page_count, "sample": pages},
-               api_categories=category_counts,
-               **_workflow_fields(findings=findings, evidence=evidence,
-                                  next_actions=next_actions, warnings=warnings, truncated=truncated))
+
+def _function_bounds(bridge: BridgeCall, addr: str, failed_sources: list[str],
+                     warnings: list[str], derivations: list[dict[str, Any]]) -> tuple[
+                         str, str | None, dict[str, Any]]:
+    function_result = get_function_info(bridge, addr)
+    function_data, function_error = _function_info_response_checked(
+        function_result, addr, f"get_function_info:{addr}",
+    )
+    if function_data is not None:
+        start = str(function_data["start"])
+        end = str(function_data["end"])
+        return start, end, {
+            "start": start, "end": end, "size": function_data["size"],
+            "source": "x64dbg", "confidence": "bridge_fact",
+        }
+    if function_error:
+        _record_source_failure(
+            _resolver_failure(f"get_function_info:{addr}", function_error),
+            failed_sources, warnings,
+        )
+
+    symbol_bounds, symbol_failures = _symbol_bounds_for_addr_checked(bridge, addr)
+    for failure in symbol_failures:
+        _record_source_failure(failure, failed_sources, warnings)
+    if symbol_bounds:
+        start = str(symbol_bounds["start"])
+        end = str(symbol_bounds["end"]) if symbol_bounds.get("end") else None
+        derivations.append({
+            "type": "function_boundary",
+            "method": "nearest exact-address-ordered module symbols",
+            "inputs": {"address": addr, "symbol": symbol_bounds.get("symbol")},
+            "result": {"start": start, "end": end},
+            "confidence": symbol_bounds.get("confidence"),
+        })
+        warnings.append("x64dbg has no function boundary; nearest symbol bounds are a derivation.")
+        return start, end, symbol_bounds
+
+    derivations.append({
+        "type": "function_boundary",
+        "method": "forward instruction window",
+        "inputs": {"address": addr},
+        "result": {"start": addr, "end": None},
+        "confidence": "low",
+    })
+    warnings.append("Function boundary is unavailable; collection uses a forward instruction window.")
+    return addr, None, {"start": addr, "end": None, "size": None,
+                        "source": "forward_window", "confidence": "low"}
+
+
+def _inclusive_function_coverage(
+        instructions: list[dict[str, Any]], inclusive_end: str, instruction_cap: int,
+        ) -> dict[str, Any]:
+    end_value = _canonical_hex_to_int(inclusive_end)
+    assert end_value is not None
+    covered_through: int | None = None
+    zero_size_stop = False
+    decode_complete = True
+    for instruction in instructions:
+        address = _canonical_hex_to_int(instruction.get("address"))
+        size = _canonical_hex_to_int(instruction.get("size"))
+        assert address is not None and size is not None
+        if instruction.get("decoded") is not True:
+            decode_complete = False
+        if size == 0:
+            zero_size_stop = True
+            break
+        covered_through = address + size - 1
+
+    bytes_complete = covered_through is not None and covered_through >= end_value
+    if bytes_complete:
+        stop_reason = "function_end"
+    elif zero_size_stop:
+        stop_reason = "decoder_stop"
+    elif len(instructions) >= instruction_cap:
+        stop_reason = "instruction_cap"
+    else:
+        stop_reason = "uncovered_suffix"
+    return {
+        "bytes_complete": bytes_complete,
+        "decode_complete": decode_complete,
+        "complete": bytes_complete and decode_complete,
+        "covered_through": _hex(min(covered_through, end_value))
+        if covered_through is not None else None,
+        "required_end": inclusive_end,
+        "stop_reason": stop_reason,
+    }
+
+
+def _observed_window_coverage(
+        instructions: list[dict[str, Any]], exclusive_end: str | None,
+        instruction_cap: int,
+        ) -> dict[str, Any]:
+    end_value = _canonical_hex_to_int(exclusive_end) if exclusive_end is not None else None
+    covered_through: int | None = None
+    zero_size_stop = False
+    decode_complete = True
+    for instruction in instructions:
+        address = _canonical_hex_to_int(instruction.get("address"))
+        size = _canonical_hex_to_int(instruction.get("size"))
+        assert address is not None and size is not None
+        if instruction.get("decoded") is not True:
+            decode_complete = False
+        if size == 0:
+            zero_size_stop = True
+            break
+        covered_through = address + size - 1
+
+    range_complete = (
+        end_value is not None
+        and covered_through is not None
+        and covered_through >= end_value - 1
+    )
+    if range_complete:
+        stop_reason = "observed_range_end"
+    elif zero_size_stop:
+        stop_reason = "decoder_stop"
+    elif len(instructions) >= instruction_cap:
+        stop_reason = "instruction_cap"
+    elif end_value is not None:
+        stop_reason = "uncovered_suffix"
+    elif covered_through == MAX_X64_ADDRESS:
+        stop_reason = "address_space_end"
+    else:
+        stop_reason = "uncovered_window"
+
+    truncated = stop_reason in {
+        "decoder_stop", "instruction_cap", "uncovered_suffix", "uncovered_window",
+    }
+    return {
+        "bytes_complete": range_complete,
+        "decode_complete": decode_complete,
+        "complete": False,
+        "covered_through": _hex(covered_through) if covered_through is not None else None,
+        "required_end": exclusive_end,
+        "end_semantics": "exclusive" if exclusive_end is not None else None,
+        "stop_reason": stop_reason,
+        "scope_verified": False,
+        "whole_function_count_available": False,
+        "truncated": truncated,
+    }
 
 
 def _analyze_function(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
+    context_before, context_error = _read_analysis_context(bridge, "function analysis start context")
+    if context_error:
+        return context_error
+    assert context_before is not None
 
     addr = _str_arg(args, "addr")
-    if not addr:
-        regs_r = get_registers(bridge)
-        regs_d = _raw_data(regs_r)
-        addr = str(regs_d.get("rip") or regs_d.get("eip") or "") if isinstance(regs_d, dict) else ""
-    if not addr:
-        return _error("MISSING_PARAM", "analyze_function requires addr or a paused current IP")
+    used_current_location = not bool(addr)
+    if used_current_location:
+        registers = get_registers(bridge)
+        register_data, register_error = _current_registers_response_checked(
+            registers, context_before, "function analysis current IP",
+        )
+        if register_error:
+            return register_error
+        assert register_data is not None
+        addr = str(register_data.get("rip") or register_data.get("eip"))
     if _addr_to_int(addr) is None:
-        return _error("INVALID_PARAM", f"Invalid address: {addr}")
-
+        return _error("MISSING_PARAM" if not addr else "INVALID_ADDRESS",
+                      "analyze_function requires a valid addr or paused current IP")
+    addr = _hex(_addr_to_int(addr) or 0)
     max_instr = _int_arg(args, "count", 80, 1, 200)
     include_disasm = _bool_arg(args, "include_disasm", True)
+
     warnings: list[str] = []
-    findings: list[dict[str, Any]] = []
-    evidence: list[dict[str, Any]] = []
-    next_actions: list[dict[str, Any]] = []
+    failed_sources: list[str] = []
+    observations: list[dict[str, Any]] = []
+    derivations: list[dict[str, Any]] = []
+    signals: list[dict[str, Any]] = []
+    start, end, function = _function_bounds(bridge, addr, failed_sources, warnings, derivations)
 
-    func_r = get_function_info(bridge, addr)
-    func_d = _raw_data(func_r)
-    if isinstance(func_d, dict) and func_d.get("ok"):
-        start = str(func_d.get("start"))
-        end = str(func_d.get("end"))
-        function = {
-            "start": start,
-            "end": end,
-            "size": func_d.get("size"),
-            "source": "x64dbg",
-            "confidence": "high",
-        }
-    else:
-        symbol_bounds = _symbol_bounds_for_addr(bridge, addr)
-        if symbol_bounds:
-            start = str(symbol_bounds.get("start"))
-            end = str(symbol_bounds.get("end")) if symbol_bounds.get("end") else None
-            function = symbol_bounds
-            warnings.append("x64dbg has no function boundary for this address; using nearest symbol bounds.")
-            findings.append({
-                "type": "function_boundary",
-                "message": "function boundary derived from nearest symbols",
-                "confidence": symbol_bounds.get("confidence"),
-            })
-        else:
-            start = addr
-            end = None
-            function = {
-                "start": start,
-                "end": None,
-                "size": None,
-                "source": "heuristic_window",
-                "confidence": "low",
-            }
-            warnings.append("x64dbg has no function boundary for this address; analysis uses a forward instruction window.")
-            findings.append({"type": "function_boundary", "message": "function boundary is unknown", "confidence": "low"})
-
-    module_display = _build_module_display(_resolve_module_for(bridge, start))
-    evidence.append({
-        "type": "function",
-        "start": start,
-        "end": end,
+    module, module_failures = _resolve_module_for_evidence_checked(bridge, start)
+    for failure in module_failures:
+        _record_source_failure(failure, failed_sources, warnings)
+    module_display = _build_module_display(module)
+    observations.append({
+        "type": "function_scope" if function.get("source") == "x64dbg" else "requested_address",
+        "start": start if function.get("source") == "x64dbg" else addr,
+        "end": end if function.get("source") == "x64dbg" else None,
         "module": module_display,
         "source": function.get("source"),
-        "confidence": function.get("confidence"),
     })
-
-    disasm_r = disassemble(bridge, start, count=max_instr, end=end)
-    disasm_d = _raw_data(disasm_r)
-    instrs = disasm_d.get("instructions", []) if isinstance(disasm_d, dict) else []
-    if not isinstance(instrs, list):
-        instrs = []
+    function_source = str(function.get("source"))
+    exact_function_scope = function_source == "x64dbg"
+    inclusive_function_end = end if exact_function_scope else None
+    disasm_end = end
+    if inclusive_function_end is not None:
+        inclusive_end_value = _canonical_hex_to_int(inclusive_function_end)
+        assert inclusive_end_value is not None
+        disasm_end = (_hex(inclusive_end_value + 1)
+                      if inclusive_end_value < MAX_X64_ADDRESS else None)
+    disasm_result = disassemble(bridge, start, count=max_instr, end=disasm_end)
+    instructions, disasm_error = _disassembly_response_checked(
+        disasm_result, start, max_instr, f"analyze function disassembly at {start}",
+        requested_end=disasm_end, requested_inclusive_end=inclusive_function_end,
+    )
+    if disasm_error:
+        return disasm_error
+    assert instructions is not None
 
     disasm_slim: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
     branches: list[dict[str, Any]] = []
-    string_refs: list[dict[str, Any]] = []
     returns: list[dict[str, Any]] = []
-    seen_strings: set[str] = set()
-    api_category_counts: dict[str, int] = {}
-
-    for instr in instrs:
-        if not isinstance(instr, dict):
-            continue
-        instr_addr = instr.get("address")
-        text = str(instr.get("instruction") or "")
-        lower = text.strip().lower()
-        branch_dest = instr.get("branch_dest")
-        entry = {"addr": instr_addr, "instr": text}
-        if instr.get("branch"):
-            entry["branch_dest"] = branch_dest
+    string_refs: list[dict[str, Any]] = []
+    seen_strings: set[tuple[str, str]] = set()
+    resolver_cache: dict[str, Any] = {}
+    decoded_count = 0
+    undecoded_addresses: list[str] = []
+    for instruction in instructions:
+        assert isinstance(instruction, dict)
+        slim = _slim_instruction_fact(instruction)
         if include_disasm:
-            disasm_slim.append(entry)
-
-        if lower.startswith("call"):
-            call_entry: dict[str, Any] = {"addr": instr_addr, "instr": text}
-            if branch_dest:
-                target_desc = _describe_value(bridge, branch_dest, decode_string=False)
-                call_entry["target"] = target_desc
-                for category in _api_categories(text + " " + str(target_desc.get("module", ""))):
-                    api_category_counts[category] = api_category_counts.get(category, 0) + 1
-                if target_desc.get("module"):
-                    call_entry["module"] = target_desc.get("module")
+            disasm_slim.append(slim)
+        if instruction["decoded"] is not True:
+            undecoded_addresses.append(str(instruction["address"]))
+            warnings.append(f"Instruction at {instruction['address']} was not decoded; no facts were inferred from display text.")
+            continue
+        decoded_count += 1
+        if instruction["call"] is True:
+            target_value, target_method, target_limits = _structured_instruction_target(instruction)
+            call_entry: dict[str, Any] = {
+                "addr": instruction["address"],
+                "instruction": instruction["instruction"],
+                "mnemonic": instruction["mnemonic"],
+                "target": {"address": target_value, "method": target_method} if target_value else None,
+                "limitations": target_limits,
+            }
+            if target_value:
+                api_name, name_source, resolution_failures = _resolve_exact_target_name(
+                    bridge, target_value, resolver_cache
+                )
+                if api_name:
+                    call_entry["target"].update({"name": api_name, "name_source": name_source})
+                    signals.extend(_api_signals(
+                        api_name,
+                        {"callsite": instruction["address"], "target": target_value},
+                        str(name_source),
+                    ))
+                if resolution_failures:
+                    call_entry["target"]["resolution_errors"] = resolution_failures
+                    failed_sources.extend(f"{item['source']}:{item['code']}" for item in resolution_failures)
+                    warnings.append(
+                        f"Target name resolution failed at {instruction['address']}; address {target_value} is retained."
+                    )
             else:
-                for category in _api_categories(text):
-                    api_category_counts[category] = api_category_counts.get(category, 0) + 1
-            categories = _api_categories(text + " " + str(call_entry.get("module", "")))
-            if categories:
-                call_entry["categories"] = categories
+                call_entry["limitations"].append(
+                    "Indirect target is unavailable from structured operands; display text was not parsed."
+                )
             calls.append(call_entry)
-        elif instr.get("branch"):
-            branches.append({"addr": instr_addr, "instr": text, "dest": branch_dest})
+        elif instruction["branch"] is True or instruction["branch_kind"] == "branch":
+            target_value, target_method, target_limits = _structured_instruction_target(instruction)
+            branches.append({
+                "addr": instruction["address"],
+                "mnemonic": instruction["mnemonic"],
+                "target": target_value,
+                "target_method": target_method,
+                "limitations": target_limits,
+            })
+        if _instruction_is_return(instruction):
+            returns.append({"addr": instruction["address"], "mnemonic": instruction["mnemonic"]})
 
-        if lower.startswith("ret"):
-            returns.append({"addr": instr_addr, "instr": text})
+        if len(string_refs) >= 25:
+            continue
+        for reference in _structured_instruction_references(instruction):
+            described, description_failures = _describe_value_checked(
+                bridge, reference["address"],
+            )
+            for failure in description_failures:
+                _record_source_failure(failure, failed_sources, warnings)
+            if not described.get("string"):
+                continue
+            key = (str(described["value"]), str(described.get("encoding") or ""))
+            if key in seen_strings:
+                continue
+            seen_strings.add(key)
+            item = {
+                "instruction_address": instruction["address"],
+                "string_address": described["value"],
+                "reference_source": reference["source"],
+                "string": described["string"],
+                "encoding": described.get("encoding"),
+                "page": described.get("page"),
+            }
+            string_refs.append(item)
+            signals.extend(_string_signals(item, "structured_instruction_reference"))
+            if len(string_refs) >= 25:
+                break
 
-        probe_addrs = _instruction_immediates(text)
-        for probe in probe_addrs:
-            desc = _describe_value(bridge, probe)
-            if desc.get("string"):
-                key = str(desc.get("value"))
-                if key not in seen_strings:
-                    seen_strings.add(key)
-                    string_refs.append({
-                        "addr": instr_addr,
-                        "ref": desc.get("value"),
-                        "string": desc.get("string"),
-                        "encoding": desc.get("encoding"),
-                        "page": desc.get("page"),
-                    })
-                    if len(string_refs) >= 25:
-                        break
+    exact_function_coverage = None
+    observed_window_coverage = None
+    whole_function_counts_complete = False
+    if inclusive_function_end is not None:
+        exact_function_coverage = _inclusive_function_coverage(
+            instructions, inclusive_function_end, max_instr,
+        )
+        function["coverage"] = exact_function_coverage
+        whole_function_counts_complete = exact_function_coverage["complete"] is True
+        if exact_function_coverage["bytes_complete"] is not True:
+            failed_sources.append(f"disassemble:{start}:INCOMPLETE_COVERAGE")
+            warnings.append(
+                "Disassembly stopped before the inclusive function end; whole-function counts are unavailable."
+            )
+    else:
+        observed_window_coverage = _observed_window_coverage(
+            instructions, end, max_instr,
+        )
+        function["coverage"] = observed_window_coverage
+        warnings.append(
+            "Function boundaries are unverified; counts describe only the observed window, not the whole function."
+        )
+        if observed_window_coverage["truncated"] is True:
+            failed_sources.append(f"disassemble:{start}:INCOMPLETE_COVERAGE")
+            stop_reason = observed_window_coverage["stop_reason"]
+            if stop_reason == "instruction_cap":
+                warnings.append(
+                    "The observed window reached the instruction cap; unobserved instructions may remain."
+                )
+            elif stop_reason == "decoder_stop":
+                warnings.append(
+                    "The decoder stopped before the observed window was complete."
+                )
+            else:
+                warnings.append(
+                    "Disassembly stopped before the observed window was complete."
+                )
 
-    callers = _xref_summary(bridge, start, 25)
-    evidence.append({"type": "disassembly", "inspected": len(instrs), "requested": max_instr})
-    evidence.append({"type": "xrefs", "callers_sample": len(callers)})
-    if calls:
-        evidence.append({"type": "calls", "count": len(calls)})
-    if string_refs:
-        evidence.append({"type": "strings", "count": len(string_refs)})
-        findings.append({"type": "string_refs", "message": f"{len(string_refs)} referenced string(s) found"})
-    for category, count in sorted(api_category_counts.items()):
-        findings.append({
-            "type": "api_call",
-            "category": category,
-            "count": count,
-            "message": f"function calls APIs associated with {category.replace('_', ' ')}",
-        })
+    if undecoded_addresses:
+        failed_sources.extend(
+            f"disassemble:{address}:DECODE_UNAVAILABLE"
+            for address in undecoded_addresses
+        )
+        if exact_function_scope:
+            warnings.append(
+                "One or more function bytes lack decoded instruction facts; whole-function counts are unavailable."
+            )
+        else:
+            warnings.append(
+                "One or more observed addresses lack decoded instruction facts; the window is incomplete."
+            )
+
+    if not whole_function_counts_complete:
+        incomplete_signal_limitation = (
+            "This signal comes from an incomplete or unverified observed window; "
+            "unobserved instructions may change the result."
+        )
+        for signal in signals:
+            limitations = signal.get("limitations")
+            if isinstance(limitations, list) and incomplete_signal_limitation not in limitations:
+                limitations.append(incomplete_signal_limitation)
+
+    xrefs_result = get_xrefs(bridge, start)
+    xrefs_source = f"get_xrefs:{start}"
+    raw_xrefs_checked, xrefs_error = _xrefs_response_checked(
+        xrefs_result, start, xrefs_source,
+    )
+    raw_xrefs = raw_xrefs_checked or []
+    xrefs_failure = _resolver_failure(xrefs_source, xrefs_error) if xrefs_error else None
+    if xrefs_failure:
+        failure = xrefs_failure
+        _record_source_failure(failure, failed_sources, warnings)
+        callers: list[dict[str, Any]] = []
+    else:
+        if not raw_xrefs:
+            _record_empty_xref_uncertainty(start, failed_sources, warnings)
+        callers, xref_enrichment_failures = _xref_summary(bridge, raw_xrefs, 25)
+        for failure in xref_enrichment_failures:
+            _record_source_failure(failure, failed_sources, warnings)
+    disassembly_observation = {
+        "type": "disassembly", "returned": len(instructions), "decoded": decoded_count,
+        "requested": max_instr,
+    }
+    if exact_function_coverage is not None:
+        disassembly_observation["coverage"] = exact_function_coverage
+    observations.append(disassembly_observation)
+    for fact_type, facts in (
+            ("calls", calls), ("branches", branches), ("returns", returns),
+            ("string_references", string_refs)):
+        observation: dict[str, Any] = {"type": fact_type}
+        if not whole_function_counts_complete:
+            observation.update({
+                "observed_count": len(facts),
+                "whole_function_count_available": False,
+            })
+        else:
+            observation["count"] = len(facts)
+        observations.append(observation)
+    observations.append({"type": "xrefs", "sample_count": len(callers)})
 
     current_args = None
-    regs_r = get_registers(bridge)
-    regs_d = _raw_data(regs_r)
-    current_ip = regs_d.get("rip") or regs_d.get("eip") if isinstance(regs_d, dict) else None
+    current = context_before.get("current")
+    current_ip = current.get("ip") if isinstance(current, dict) else None
     start_int = _addr_to_int(start)
     end_int = _addr_to_int(end) if end else None
     ip_int = _addr_to_int(current_ip)
-    if ip_int is not None and start_int is not None and (end_int is None or start_int <= ip_int <= end_int):
-        current_args, arg_warning = _current_call_args_data(bridge, stack_args=4)
-        if arg_warning:
-            warnings.append(arg_warning)
-        elif current_args:
-            evidence.append({"type": "current_call_args", "ip": current_args.get("ip")})
+    current_in_bound = (
+        end_int is None
+        or (ip_int <= end_int if function.get("source") == "x64dbg" else ip_int < end_int)
+    ) if ip_int is not None else False
+    if (used_current_location and ip_int is not None
+            and start_int is not None and start_int <= ip_int
+            and current_in_bound):
+        current_args, args_error, args_failures, args_warnings = _current_call_args_data(
+            bridge, stack_args=4, context=context_before,
+        )
+        if args_error:
+            if args_error.get("error", {}).get("code") == "CONTEXT_CHANGED":
+                return args_error
+            failure = _resolver_failure("current_call_args", args_error)
+            _record_source_failure(failure, failed_sources, warnings)
+        else:
+            failed_sources.extend(args_failures)
+            warnings.extend(args_warnings)
+            if current_args:
+                observations.append({"type": "current_call_args", "ip": current_args.get("ip")})
 
-    next_actions.append({"tool": "xrefs", "args": {"addr": start}, "reason": "inspect callers and references"})
-    if calls:
-        first_target = calls[0].get("target") if isinstance(calls[0].get("target"), dict) else None
-        target_value = first_target.get("value") if isinstance(first_target, dict) else None
-        if target_value:
-            next_actions.append({"tool": "examine", "args": {"addr": str(target_value)}, "reason": "inspect first call target"})
-    if string_refs:
-        next_actions.append({"tool": "xrefs", "args": {"addr": str(string_refs[0]["ref"])}, "reason": "find other uses of the first referenced string"})
-    if current_args:
-        next_actions.append({"tool": "current_call_args", "args": {}, "reason": "refresh call-site argument interpretation before stepping"})
-
-    truncated = len(instrs) >= max_instr and bool(end)
-    summary = f"Function {start}"
-    if end:
-        summary += f"-{end}"
-    summary += f": inspected {len(instrs)} instruction(s), {len(calls)} call(s), {len(string_refs)} string ref(s), {len(callers)} xref sample(s)"
-
-    return _ok(summary,
-               addr=addr,
-               module=module_display,
-               function=function,
-               disasm=disasm_slim if include_disasm else None,
-               calls=calls,
-               branches=branches[:50],
-               returns=returns,
-               string_refs=string_refs,
-               xrefs=callers,
-               current_call_args=current_args,
-               api_categories=api_category_counts,
-               **_workflow_fields(findings=findings, evidence=evidence,
-                                  next_actions=next_actions, warnings=warnings, truncated=truncated))
+    changed = _ensure_analysis_context(bridge, context_before, "function analysis")
+    if changed:
+        return changed
+    next_actions = [{"tool": "xrefs", "args": {"addr": start},
+                     "reason": "inspect callers and direct references"}]
+    if calls and isinstance(calls[0].get("target"), dict) and calls[0]["target"].get("address"):
+        next_actions.append({"tool": "examine", "args": {"addr": calls[0]["target"]["address"]},
+                             "reason": "inspect the first structured call target"})
+    if exact_function_coverage is not None:
+        has_more = exact_function_coverage["bytes_complete"] is not True
+    else:
+        assert observed_window_coverage is not None
+        has_more = observed_window_coverage["truncated"] is True
+    if inclusive_function_end is not None and not whole_function_counts_complete:
+        summary = (
+            f"Function {start}-{end}: incomplete analysis coverage with "
+            f"{decoded_count} decoded instruction(s); whole-function call and return totals are unavailable"
+        )
+    elif exact_function_scope:
+        summary = (
+            f"Function {start}{f'-{end}' if end else ''}: {decoded_count} decoded instruction(s), "
+            f"{len(calls)} call(s), {len(string_refs)} string reference(s), {len(callers)} xref sample(s)"
+        )
+    else:
+        scope_name = "symbol-derived window" if function_source == "symbols" else "forward window"
+        observed_extent = f" {start}-{end}" if end else f" from {start}"
+        prefix = "Observed prefix of" if has_more else "Observed"
+        summary = (
+            f"{prefix} {scope_name}{observed_extent}: {decoded_count} decoded instruction(s), "
+            f"{len(calls)} observed call(s), {len(string_refs)} observed string reference(s), "
+            f"{len(callers)} xref sample(s); whole-function totals are unavailable"
+        )
+    return _ok(
+        summary,
+        addr=addr,
+        module=module_display,
+        function=function,
+        disasm=disasm_slim if include_disasm else None,
+        calls=calls,
+        branches=branches[:50],
+        returns=returns,
+        string_refs=string_refs,
+        xrefs=callers,
+        current_call_args=current_args,
+        **_workflow_fields(
+            evidence=observations,
+            derivations=derivations,
+            signals=signals,
+            next_actions=next_actions,
+            warnings=list(dict.fromkeys(warnings)),
+            failed_sources=list(dict.fromkeys(failed_sources)),
+            partial=bool(failed_sources) or not exact_function_scope or (
+                exact_function_coverage is not None
+                and exact_function_coverage["complete"] is not True
+            ),
+            truncated=has_more,
+        ),
+    )
 
 
 def _current_call_args(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     if (err := _require_paused(bridge)):
         return err
-
+    context_before, context_error = _read_analysis_context(bridge, "current call arguments start context")
+    if context_error:
+        return context_error
+    assert context_before is not None
     stack_args = _int_arg(args, "stack_args", 4, 0, 16)
-    data, warning = _current_call_args_data(bridge, stack_args=stack_args)
-    if data is None:
-        return _error("COMMAND_FAILED", warning or "current call arguments are unavailable")
+    data, data_error, failed_sources, warnings = _current_call_args_data(
+        bridge, stack_args=stack_args, context=context_before,
+    )
+    if data_error:
+        return data_error
+    assert data is not None
+    changed = _ensure_analysis_context(bridge, context_before, "current call arguments")
+    if changed:
+        return changed
 
-    warnings = [warning] if warning else []
-    instruction = data.get("instruction")
-    instr_text = str(instruction.get("instr") if isinstance(instruction, dict) else "")
-    findings: list[dict[str, Any]] = []
-    is_call_site = bool(data.get("is_call_site"))
-    if instr_text and not is_call_site:
-        warnings.append("Current instruction is not a CALL; values are register/stack state, not guaranteed call-site arguments.")
-        findings.append({
-            "type": "not_call_site",
-            "message": "current instruction is not a CALL; returned values are a register/stack snapshot",
-        })
-
-    evidence = [{"type": "calling_convention", "name": "win64", "register_args": ["rcx", "rdx", "r8", "r9"]}]
-    if instruction:
-        evidence.append({"type": "instruction", **instruction})
-
-    next_actions: list[dict[str, Any]] = []
+    instruction = data.get("instruction") if isinstance(data.get("instruction"), dict) else None
+    is_call_site = data.get("is_call_site") is True
+    if not is_call_site:
+        warnings.append(
+            "Current structured instruction is not a CALL; values are a register/stack snapshot, not call arguments."
+        )
+    observations = [{"type": "instruction", **instruction}] if instruction else []
+    derivations = [{
+        "type": "calling_convention",
+        "method": "Windows x64 ABI register and shadow-space mapping",
+        "inputs": {"registers": ["rcx", "rdx", "r8", "r9"], "stack_args": stack_args},
+        "result": "win64",
+    }]
+    signals: list[dict[str, Any]] = []
     target = data.get("call_target")
-    if isinstance(target, dict) and target.get("value"):
-        next_actions.append({"tool": "examine", "args": {"addr": str(target["value"])}, "reason": "inspect current call target"})
-
-    if is_call_site:
-        summary = f"Current call args at {data.get('ip')}"
-    else:
-        summary = f"Current register/stack snapshot at {data.get('ip')} (not a call site)"
-    if instr_text:
-        summary += f": {instr_text}"
-
-    return _ok(summary,
-               **data,
-               **_workflow_fields(findings=findings, evidence=evidence,
-                                  next_actions=next_actions, warnings=warnings))
+    if isinstance(target, dict) and isinstance(target.get("name"), str):
+        signals.extend(_api_signals(
+            target["name"], {"callsite": data.get("ip"), "target": target.get("value")},
+            str(target.get("name_source") or "exact_resolver"),
+        ))
+    summary = (
+        f"Current call arguments at {data.get('ip')}" if is_call_site
+        else f"Current register/stack snapshot at {data.get('ip')} (not a call site)"
+    )
+    return _ok(
+        summary,
+        **data,
+        **_workflow_fields(
+            evidence=observations,
+            derivations=derivations,
+            signals=signals,
+            warnings=list(dict.fromkeys(warnings)),
+            failed_sources=list(dict.fromkeys(failed_sources)),
+            partial=bool(failed_sources),
+        ),
+    )

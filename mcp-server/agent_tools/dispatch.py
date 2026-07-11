@@ -12,6 +12,7 @@ from .common import (
     _finalize_tool_result,
     _parse_address,
     _parse_quantity,
+    _require_debug_state_payload,
 )
 from .definitions import AGENT_TOOL_DEFINITIONS
 from .discover import _search, _strings, _symbols
@@ -117,18 +118,13 @@ def _normalize_arguments(name: str, arguments: dict[str, Any] | None) -> tuple[d
 def _capturing_bridge(bridge_call: BridgeCall, context: dict[str, Any]) -> BridgeCall:
     def call(command: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         result = bridge_call(command, params)
-        if isinstance(result, dict):
-            candidate = result.get("context")
-            data = result.get("data")
-            if not isinstance(candidate, dict) and isinstance(data, dict):
-                candidate = data.get("context")
-            if command == "get_debug_state" and isinstance(data, dict):
+        if isinstance(result, dict) and command == "get_debug_state":
+            data, context_error = _require_debug_state_payload(result, "capture debugger context")
+            if context_error is None and data is not None:
                 candidate = dict(data)
-                state = candidate.pop("state", None)
-                if state is not None:
-                    candidate["state_after"] = state
-                    candidate.setdefault("state_before", state)
-            if isinstance(candidate, dict):
+                state = candidate.pop("state")
+                candidate["state_after"] = state
+                candidate.setdefault("state_before", state)
                 initial_state = context.get("state_before", candidate.get("state_before"))
                 context.update(candidate)
                 if initial_state is not None:
@@ -184,15 +180,11 @@ def execute_agent_tool(name: str, arguments: dict[str, Any] | None,
         result = handler(effective, tracked_bridge)
         if not context:
             context_result = tracked_bridge("get_debug_state", None)
-            if not context_result.get("ok"):
-                result["limitations"] = {
-                    "warnings": ["Target context could not be collected."],
-                    "failed_sources": ["get_debug_state"],
-                    "partial": True,
-                    "truncated": False,
-                    "has_more": False,
-                    "cursor": None,
-                }
+            _, context_error = _require_debug_state_payload(
+                context_result, "collect final debugger context",
+            )
+            if context_error:
+                result = context_error
         return _finalize_tool_result(name, requested, effective, result, context)
     except AgentToolError as exc:
         requested = deepcopy(arguments) if isinstance(arguments, dict) else {}
