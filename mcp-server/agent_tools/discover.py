@@ -173,16 +173,19 @@ def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         return changed
     next_cursor = None
     if resume_state is not None:
-        if find == "bytes":
-            next_cursor = _encode_analysis_cursor(
-                binding, resume_state,
-                [str(matches[-1]["addr"])] if matches else [],
-            )
-        else:
-            next_cursor = _encode_analysis_cursor(
-                binding, resume_state,
-                _serialized_string_key(page_matches[-1]) if page_matches else [],
-            )
+        try:
+            if find == "bytes":
+                next_cursor = _encode_analysis_cursor(
+                    binding, resume_state,
+                    [str(matches[-1]["addr"])] if matches else [],
+                )
+            else:
+                next_cursor = _encode_analysis_cursor(
+                    binding, resume_state,
+                    _serialized_string_key(page_matches[-1]) if page_matches else [],
+                )
+        except ValueError as exc:
+            return _error("RESOURCE_LIMIT", f"Search continuation state is not representable: {exc}")
     has_more = next_cursor is not None
     retry_required = outcome.get("reason") == "read_failure"
     if has_more and find == "string":
@@ -392,9 +395,12 @@ def _strings(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         resume_state = deepcopy(candidate_resume)
     next_cursor = None
     if resume_state is not None:
-        next_cursor = _encode_analysis_cursor(
-            binding, resume_state, _serialized_string_key(results[-1]) if results else [],
-        )
+        try:
+            next_cursor = _encode_analysis_cursor(
+                binding, resume_state, _serialized_string_key(results[-1]) if results else [],
+            )
+        except ValueError as exc:
+            return _error("RESOURCE_LIMIT", f"String continuation state is not representable: {exc}")
     has_more = next_cursor is not None
     retry_required = outcome.get("reason") == "read_failure"
     coverage.update({

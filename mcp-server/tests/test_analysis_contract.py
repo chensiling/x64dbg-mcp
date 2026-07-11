@@ -334,6 +334,49 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
                 self.assertFalse(result["ok"], result)
                 self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
 
+    def test_available_memory_read_cannot_carry_a_failure_limitation(self):
+        bridge = AnalysisBridge()
+        contradictory_read = {
+            "method": "DbgMemRead", "width": "0x8", "available": True,
+            "scalar_available": True, "scalar_value": "0x200100", "byte_order": "little",
+            "bytes": "0001200000000000", "limitation": "read failed despite available=true",
+        }
+        bridge.instructions = [instruction(
+            0x100000,
+            "call",
+            call=True,
+            operands=[{
+                "index": 0, "type": "memory", "text": "[rax]", "segment": "default",
+                "constant": "0x0", "effective_address": "0x101000", "read": contradictory_read,
+            }],
+        )]
+
+        result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+        self.assertIn("limitation", result["error"]["message"])
+
+    def test_branch_target_availability_requires_both_canonical_equal_fields(self):
+        cases = []
+        residual = instruction(0x100000, "call", call=True)
+        residual["branch_dest"] = "0x200100"
+        cases.append(residual)
+        missing_dest = instruction(0x100000, "call", call=True, target=0x200100)
+        missing_dest.pop("branch_dest")
+        cases.append(missing_dest)
+        noncanonical = instruction(0x100000, "call", call=True, target=0x200100)
+        noncanonical["branch_dest"] = "0X200100"
+        cases.append(noncanonical)
+
+        for index, invalid_instruction in enumerate(cases):
+            with self.subTest(index=index):
+                bridge = AnalysisBridge()
+                bridge.instructions = [invalid_instruction]
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
+
     def test_undecoded_control_flags_do_not_authorize_call_return_or_trap(self):
         bridge = AnalysisBridge()
         undecoded_call = instruction(
@@ -523,6 +566,39 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertEqual(memory["effective_address"], "0x110000")
         self.assertEqual(memory["effective_address_class"], "dynamic_snapshot")
         self.assertFalse(memory["reference_eligible"])
+
+    def test_lea_immediate_and_displacement_never_become_static_string_evidence(self):
+        bridge = AnalysisBridge()
+        unavailable_read = {
+            "method": "DbgMemRead", "width": "0x8", "available": False,
+            "scalar_available": False, "limitation": "runtime address only",
+        }
+        bridge.instructions = [instruction(
+            0x100000,
+            "lea",
+            immediate={"value": "0x300000", "size": "0x8"},
+            operands=[{
+                "index": 0, "type": "memory", "text": "[rax+0x300000]", "segment": "default",
+                "constant": "0x300000", "effective_address": "0x300000", "read": unavailable_read,
+            }],
+            memory={
+                "expression": "[rax+0x300000]", "displacement_or_address": "0x300000",
+                "size": "0x8", "has_displacement_metadata": True,
+                "effective_address": "0x300000", "read": unavailable_read,
+            },
+        )]
+        bridge.add_region(0x300000, b"https://lea-immediate.example\x00", "lea-data")
+
+        result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["string_refs"], [])
+        self.assertEqual(result["data"]["disasm"][0]["references"], [])
+        self.assertFalse(any(signal["rule_id"] == "string.url.scheme" for signal in result["signals"]))
+        self.assertFalse(any(
+            command == "read_memory" and params and params.get("addr") == "0x300000"
+            for command, params in bridge.calls
+        ))
 
     def test_register_snapshots_are_not_static_targets_or_references(self):
         bridge = AnalysisBridge()
@@ -845,6 +921,29 @@ class IdentityAndCoverageTests(unittest.TestCase):
                     [(f"0x{base:X}", text, "utf-16-le")],
                 )
 
+    def test_odd_aligned_cjk_beats_the_longer_misaligned_lane(self):
+        base = 0x645000
+        text = "\u4E2D\u6587\u6D4B\u8BD5\u5B57\u7B26\u4E32\u7532\u4E59"
+        raw = b"\x00" + text.encode("utf-16-le") + b"\x00\x00"
+        bridge = AnalysisBridge()
+        bridge.memory_regions = []
+        bridge.pages = []
+        bridge.add_region(base, raw, "odd-cjk")
+
+        result = execute_agent_tool(
+            "strings",
+            {"addr": f"0x{base:X}", "size": str(len(raw)),
+             "min_length": "4", "count": "20"},
+            bridge,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(
+            [(item["addr"], item["text"], item["encoding"])
+             for item in result["data"]["strings"]],
+            [(f"0x{base + 1:X}", text, "utf-16-le")],
+        )
+
     def test_utf16_surrogate_streaming_and_real_memory_gaps(self):
         text = "AB\U0001F600CD"
         raw = text.encode("utf-16-le") + b"\x00\x00"
@@ -1128,6 +1227,136 @@ class CursorAndPaginationTests(unittest.TestCase):
         reads = [(int(params["addr"], 16), int(params["size"], 0))
                  for command, params in bridge.calls if command == "read_memory" and params]
         self.assertEqual(reads, [(base, len(raw))])
+
+    def test_forty_and_one_hundred_adjacent_strings_are_lossless_across_pages(self):
+        for total in (40, 100):
+            with self.subTest(total=total):
+                base = 0xD30000
+                expected = [f"S{index:03d}" for index in range(total)]
+                raw = b"".join(text.encode("ascii") + b"\x00" for text in expected)
+
+                one_shot_bridge = AnalysisBridge()
+                one_shot_bridge.memory_regions = []
+                one_shot_bridge.pages = []
+                one_shot_bridge.add_region(base, raw, "adjacent-many")
+                one_shot = execute_agent_tool(
+                    "strings",
+                    {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "500"},
+                    one_shot_bridge,
+                )
+                self.assertTrue(one_shot["ok"], one_shot)
+                self.assertEqual(
+                    [item["text"] for item in one_shot["data"]["strings"]], expected,
+                )
+                self.assertTrue(one_shot["data"]["coverage"]["complete"])
+
+                bridge = AnalysisBridge()
+                bridge.memory_regions = []
+                bridge.pages = []
+                bridge.add_region(base, raw, "adjacent-many")
+                args = {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "1"}
+                actual = []
+                cursor = None
+                for _ in range(total + 1):
+                    page = execute_agent_tool(
+                        "strings", {**args, **({"cursor": cursor} if cursor else {})}, bridge,
+                    )
+                    self.assertTrue(page["ok"], page)
+                    actual.extend(item["text"] for item in page["data"]["strings"])
+                    cursor = page["limitations"]["cursor"]
+                    if cursor is None:
+                        break
+                    self.assertLessEqual(len(cursor), 16384)
+                    self.assertIsNotNone(_decode_analysis_cursor(cursor))
+                else:
+                    self.fail("adjacent string pagination did not terminate")
+                self.assertEqual(actual, expected)
+                reads = [(int(params["addr"], 16), int(params["size"], 0))
+                         for command, params in bridge.calls
+                         if command == "read_memory" and params]
+                self.assertTrue(all(address >= previous + size
+                                    for (previous, size), (address, _) in zip(reads, reads[1:])))
+                self.assertEqual(sum(size for _, size in reads), len(raw))
+
+    def test_large_repeated_cjk_cursors_are_canonical_bounded_and_resumable(self):
+        fixtures = []
+        short_text = "\u4E2D\u6587\u6D4B\u8BD5"
+        short_record = short_text.encode("utf-16-le") + b"\x00\x00"
+        strings_raw = (short_record * 308)[:3072]
+        fixtures.append((
+            "strings",
+            {"addr": "0xD40000", "size": str(len(strings_raw)), "count": "100"},
+            strings_raw,
+            len(strings_raw) // len(short_record),
+        ))
+
+        long_text = "\u4F60" * 256
+        long_record = long_text.encode("utf-16-le") + b"\x00\x00"
+        search_raw = (long_record * 390)[:200000]
+        fixtures.append((
+            "search",
+            {"find": "string", "pattern": long_text, "count": "100"},
+            search_raw,
+            len(search_raw) // len(long_record),
+        ))
+
+        for tool, args, raw, expected_count in fixtures:
+            with self.subTest(tool=tool):
+                bridge = AnalysisBridge()
+                bridge.memory_regions = []
+                bridge.pages = []
+                bridge.add_region(0xD40000, raw, "repeated-cjk")
+                cursor = None
+                actual = []
+                saw_large_uncompressed_state = False
+                for _ in range(expected_count // 100 + 3):
+                    page = execute_agent_tool(
+                        tool, {**args, **({"cursor": cursor} if cursor else {})}, bridge,
+                    )
+                    self.assertTrue(page["ok"], page)
+                    key = "strings" if tool == "strings" else "matches"
+                    actual.extend(page["data"][key])
+                    cursor = page["limitations"]["cursor"]
+                    if cursor is None:
+                        break
+                    self.assertLessEqual(len(cursor), 16384)
+                    payload = _decode_analysis_cursor(cursor)
+                    self.assertIsNotNone(payload)
+                    raw_payload = json.dumps(
+                        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                    ).encode("ascii")
+                    legacy_length = ((len(raw_payload) + 2) // 3) * 4 + 65
+                    saw_large_uncompressed_state |= legacy_length > 16384
+                else:
+                    self.fail("repeated CJK pagination did not terminate")
+
+                self.assertEqual(len(actual), expected_count)
+                self.assertTrue(saw_large_uncompressed_state)
+                reads = [(int(params["addr"], 16), int(params["size"], 0))
+                         for command, params in bridge.calls
+                         if command == "read_memory" and params]
+                self.assertTrue(all(address >= previous + size
+                                    for (previous, size), (address, _) in zip(reads, reads[1:])))
+                self.assertEqual(sum(size for _, size in reads), len(raw))
+
+    def test_unrepresentable_continuation_returns_resource_limit_not_a_bad_cursor(self):
+        base = 0xD50000
+        raw = b"ALPHA\x00BETA\x00"
+        bridge = AnalysisBridge()
+        bridge.memory_regions = []
+        bridge.pages = []
+        bridge.add_region(base, raw, "cursor-gate")
+
+        with patch("agent_tools.common.MAX_ANALYSIS_CURSOR_LENGTH", 128):
+            result = execute_agent_tool(
+                "strings",
+                {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "1"},
+                bridge,
+            )
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], "RESOURCE_LIMIT")
+        self.assertIsNone(result["limitations"]["cursor"])
 
     def test_worst_case_string_budget_cursor_stays_decodable_under_16k(self):
         base = 0xD20000

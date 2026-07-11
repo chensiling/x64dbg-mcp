@@ -8,6 +8,8 @@ import re
 import secrets
 import time
 import unicodedata
+import zlib
+from bisect import bisect_right
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -38,6 +40,9 @@ ANALYSIS_CONTEXT_FIELDS = (
 )
 DEBUGGER_STATES = frozenset({"paused", "running", "stopped"})
 ANALYSIS_CURSOR_SCHEMA = "x64dbg-analysis-cursor-v1"
+MAX_ANALYSIS_CURSOR_LENGTH = 16384
+MAX_ANALYSIS_CURSOR_PAYLOAD_BYTES = 1024 * 1024
+ANALYSIS_CURSOR_COMPRESSION_PREFIX = b"Z1"
 _CURSOR_SECRET = secrets.token_bytes(32)
 
 
@@ -394,13 +399,20 @@ def _encode_analysis_cursor(binding: dict[str, Any], resume: dict[str, Any],
     if set(payload) != _CURSOR_FIELDS:
         raise ValueError("analysis cursor payload is incomplete")
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-    encoded = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    if len(raw) > MAX_ANALYSIS_CURSOR_PAYLOAD_BYTES:
+        raise ValueError("analysis cursor payload exceeds the resource limit")
+    packed = ANALYSIS_CURSOR_COMPRESSION_PREFIX + zlib.compress(raw, level=9)
+    encoded = base64.urlsafe_b64encode(packed).rstrip(b"=").decode("ascii")
     signature = hmac.new(_CURSOR_SECRET, encoded.encode("ascii"), hashlib.sha256).hexdigest()
-    return f"{encoded}.{signature}"
+    cursor = f"{encoded}.{signature}"
+    if len(cursor) > MAX_ANALYSIS_CURSOR_LENGTH or _decode_analysis_cursor(cursor) != payload:
+        raise ValueError("analysis cursor cannot be represented canonically within the size limit")
+    return cursor
 
 
 def _decode_analysis_cursor(cursor: str) -> dict[str, Any] | None:
-    if not isinstance(cursor, str) or not cursor or len(cursor) > 16384:
+    if (not isinstance(cursor, str) or not cursor
+            or len(cursor) > MAX_ANALYSIS_CURSOR_LENGTH):
         return None
     try:
         encoded, signature = cursor.split(".", 1)
@@ -410,11 +422,20 @@ def _decode_analysis_cursor(cursor: str) -> dict[str, Any] | None:
         if not hmac.compare_digest(signature, expected):
             return None
         padding = "=" * (-len(encoded) % 4)
-        raw = base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
-        if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != encoded:
+        packed = base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+        if base64.urlsafe_b64encode(packed).rstrip(b"=").decode("ascii") != encoded:
+            return None
+        if not packed.startswith(ANALYSIS_CURSOR_COMPRESSION_PREFIX):
+            return None
+        compressed = packed[len(ANALYSIS_CURSOR_COMPRESSION_PREFIX):]
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(compressed, MAX_ANALYSIS_CURSOR_PAYLOAD_BYTES + 1)
+        if (len(raw) > MAX_ANALYSIS_CURSOR_PAYLOAD_BYTES or decompressor.unconsumed_tail
+                or not decompressor.eof or decompressor.unused_data
+                or zlib.compress(raw, level=9) != compressed):
             return None
         payload = json.loads(raw.decode("ascii"))
-    except (ValueError, TypeError, UnicodeError, json.JSONDecodeError):
+    except (ValueError, TypeError, UnicodeError, json.JSONDecodeError, zlib.error):
         return None
     if not isinstance(payload, dict) or set(payload) != _CURSOR_FIELDS:
         return None
@@ -624,7 +645,6 @@ MAX_SCAN_SCOPE_BYTES = 1024 * 1024 * 1024
 MAX_SCAN_PENDING_BYTE_MATCHES = 256
 MAX_SCAN_STRING_READ_WINDOW = 3072
 MAX_SCAN_PENDING_STRING_RECORDS = 16
-MAX_STRING_ARBITRATION_CANDIDATES = 16
 MEM_COMMIT = 0x1000
 PAGE_NOACCESS = 0x01
 PAGE_GUARD = 0x100
@@ -1238,46 +1258,6 @@ class _StreamingStringExtractor:
             keep = max(0, len(self.query) - 1)
             run["normalized_tail"] = combined[-keep:] if keep else ""
 
-    @staticmethod
-    def _script_bucket(char: str) -> str:
-        value = ord(char)
-        if char.isascii() and char.isalnum():
-            return "ascii_word"
-        if (0x3400 <= value <= 0x4DBF or 0x4E00 <= value <= 0x9FFF
-                or 0xF900 <= value <= 0xFAFF):
-            return "cjk"
-        if 0x3040 <= value <= 0x30FF:
-            return "japanese"
-        if 0xAC00 <= value <= 0xD7AF:
-            return "hangul"
-        if 0x0400 <= value <= 0x052F:
-            return "cyrillic"
-        if 0x0370 <= value <= 0x03FF:
-            return "greek"
-        category = unicodedata.category(char)
-        return category[0] if category else "other"
-
-    @classmethod
-    def _candidate_score(cls, item: dict[str, Any]) -> tuple[int, ...]:
-        text = str(item.get("text") or "")
-        ascii_word = sum(char.isascii() and char.isalnum() for char in text)
-        textual = sum(unicodedata.category(char).startswith(("L", "N")) for char in text)
-        buckets: dict[str, int] = {}
-        for char in text:
-            bucket = cls._script_bucket(char)
-            buckets[bucket] = buckets.get(bucket, 0) + 1
-        consistency = max(buckets.values(), default=0)
-        return (
-            int(item.get("terminated") is True),
-            ascii_word * 4 + textual * 2,
-            consistency,
-            int(item.get("length") or 0),
-            int(item.get("byte_length") or 0),
-            int(item.get("_boundary_end") or 0),
-            int(item.get("encoding") == "ascii"),
-            int(item.get("_span_start") or 0),
-        )
-
     @classmethod
     def _candidate_weight(cls, item: dict[str, Any]) -> tuple[int, ...]:
         text = str(item.get("text") or "")
@@ -1293,41 +1273,14 @@ class _StreamingStringExtractor:
         preview_length = max(1, len(text))
         byte_length = int(item.get("byte_length") or 0)
         quality_coverage = character_quality * byte_length // preview_length
+        terminated_span = byte_length if item.get("terminated") is True else 0
         return (
-            quality_coverage,
-            byte_length if item.get("terminated") is True else 0,
+            quality_coverage + terminated_span,
+            terminated_span,
             int(item.get("terminated") is True),
             byte_length,
             int(item.get("length") or 0),
         )
-
-    @classmethod
-    def _selection_score(cls, items: tuple[dict[str, Any], ...]) -> tuple[int, ...]:
-        weights = [cls._candidate_weight(item) for item in items]
-        return tuple(sum(weight[index] for weight in weights)
-                     for index in range(len(weights[0]))) if weights else (0, 0, 0, 0, 0)
-
-    @staticmethod
-    def _selection_key(items: tuple[dict[str, Any], ...]) -> tuple[tuple[Any, ...], ...]:
-        return tuple(
-            (
-                item["_span_start"], item["_span_end"],
-                0 if item.get("encoding") == "utf-16-le" else 1,
-                str(item.get("text") or ""),
-            )
-            for item in sorted(items, key=lambda candidate: (
-                candidate["_span_start"], candidate["_span_end"],
-            ))
-        )
-
-    @classmethod
-    def _better_selection(cls, left: tuple[dict[str, Any], ...],
-                          right: tuple[dict[str, Any], ...]) -> tuple[dict[str, Any], ...]:
-        left_score = cls._selection_score(left)
-        right_score = cls._selection_score(right)
-        if left_score != right_score:
-            return left if left_score > right_score else right
-        return left if cls._selection_key(left) <= cls._selection_key(right) else right
 
     @classmethod
     def _maximum_quality_non_overlapping(
@@ -1336,32 +1289,33 @@ class _StreamingStringExtractor:
             item["_span_end"], item["_span_start"],
             0 if item.get("encoding") == "utf-16-le" else 1,
         ))
-        best: list[tuple[dict[str, Any], ...]] = [tuple()]
+        ends = [item["_span_end"] for item in ordered]
+        zero_score = (0, 0, 0, 0, 0)
+        best_scores: list[tuple[int, ...]] = [zero_score]
+        best_nodes: list[tuple[Any, dict[str, Any]] | None] = [None]
         for index, item in enumerate(ordered):
-            previous = index - 1
-            while previous >= 0 and ordered[previous]["_span_end"] > item["_span_start"]:
-                previous -= 1
-            included = best[previous + 1] + (item,)
-            best.append(cls._better_selection(best[-1], included))
-        return sorted(best[-1], key=lambda item: (
+            previous = bisect_right(ends, item["_span_start"], 0, index)
+            weight = cls._candidate_weight(item)
+            included_score = tuple(
+                best_scores[previous][part] + weight[part]
+                for part in range(len(zero_score))
+            )
+            if included_score > best_scores[-1]:
+                best_scores.append(included_score)
+                best_nodes.append((best_nodes[previous], item))
+            else:
+                best_scores.append(best_scores[-1])
+                best_nodes.append(best_nodes[-1])
+
+        selected: list[dict[str, Any]] = []
+        node = best_nodes[-1]
+        while node is not None:
+            node, item = node
+            selected.append(item)
+        return sorted(selected, key=lambda item: (
             item["_span_start"], item["_span_end"],
             0 if item.get("encoding") == "utf-16-le" else 1,
         ))
-
-    @staticmethod
-    def _overlaps(left: dict[str, Any], right: dict[str, Any]) -> bool:
-        return max(left["_span_start"], right["_span_start"]) \
-            < min(left["_span_end"], right["_span_end"])
-
-    def _prune_candidates(self) -> None:
-        if len(self.candidates) <= MAX_STRING_ARBITRATION_CANDIDATES:
-            return
-        self.candidates = sorted(
-            self.candidates,
-            key=self._candidate_score,
-            reverse=True,
-        )[:MAX_STRING_ARBITRATION_CANDIDATES]
-        self.candidates.sort(key=lambda item: (item["_span_start"], item["_span_end"]))
 
     def _queue(self, run: dict[str, Any] | None, encoding: str, terminated: bool,
                boundary_end: int, alignment: int | None = None) -> None:
@@ -1380,7 +1334,6 @@ class _StreamingStringExtractor:
             "_matched": run["matched"],
         }
         self.candidates.append(item)
-        self._prune_candidates()
 
     def _active_starts(self) -> list[int]:
         starts: list[int] = []
@@ -1415,7 +1368,7 @@ class _StreamingStringExtractor:
         retained: list[dict[str, Any]] = []
         active_starts = self._active_starts()
         for component in components:
-            if self.stop_requested and not force:
+            if self.stop_requested:
                 retained.extend(component)
                 continue
             component_end = max(item["_span_end"] for item in component)
@@ -1427,7 +1380,10 @@ class _StreamingStringExtractor:
                 retained.extend(component)
                 continue
             winners = self._maximum_quality_non_overlapping(component)
-            for winner in winners:
+            for index, winner in enumerate(winners):
+                if self.stop_requested:
+                    retained.extend(winners[index:])
+                    break
                 if winner["_matched"]:
                     self.emit({key: value for key, value in winner.items() if not key.startswith("_")})
         self.candidates = retained
@@ -1483,9 +1439,7 @@ class _StreamingStringExtractor:
                 self._consume_unit(previous_address % 2, previous_address, low, byte)
             self.previous = (address, byte)
             self.frontier = address + 1
-            self._flush_candidates()
-            if self.stop_requested:
-                break
+        self._flush_candidates()
         return consumed
 
     @staticmethod
@@ -1495,7 +1449,6 @@ class _StreamingStringExtractor:
         return {**run, "start": _hex(run["start"]), "preview": "".join(run["preview"])}
 
     def serialize(self) -> dict[str, Any]:
-        self._prune_candidates()
         return {
             "kind": "strings_dual_v1",
             "frontier": _hex(self.frontier),
@@ -1588,7 +1541,7 @@ class _StreamingStringExtractor:
             self.utf16_lanes[alignment] = {"run": run, "pending_high": restored_high}
 
         candidates = state["candidates"]
-        if not isinstance(candidates, list) or len(candidates) > MAX_STRING_ARBITRATION_CANDIDATES:
+        if not isinstance(candidates, list):
             raise ValueError("candidate list")
         restored_candidates: list[dict[str, Any]] = []
         candidate_keys = {
@@ -1785,9 +1738,12 @@ def _validate_string_resume(
             lane["run"] is not None or lane["pending_high"] is not None
             for lane in probe.utf16_lanes
         )
-        if (probe.ascii_run is not None or probe.previous is not None or lanes_active
-                or probe.candidates):
+        if probe.ascii_run is not None or probe.previous is not None or lanes_active:
             return None, _error("INVALID_CURSOR", "Terminal string cursor has unfinished extractor state")
+        if any(not any(base <= item["_span_start"] < item["_span_end"] <= base + size
+                       for base, size, _ in ranges)
+               for item in probe.candidates):
+            return None, _error("INVALID_CURSOR", "Terminal string cursor candidate is out of range")
         return (plan_index, next_address, deepcopy(pending), coverage, state, read_ahead), None
 
     ascii_run = probe.ascii_run
@@ -1898,6 +1854,16 @@ def _scan_string_ranges(
                 start_index, cursor, [], cumulative, extractor, read_ahead,
             ),
         }
+    elif start_index == len(ranges) and extractor.candidates:
+        extractor._flush_candidates(force=True)
+        if extractor.stop_requested:
+            extractor.stop_requested = False
+            outcome = {
+                "reason": "result_limit",
+                "resume": _string_stream_resume(
+                    start_index, cursor, [], cumulative, extractor, read_ahead,
+                ),
+            }
 
     for index in range(start_index, len(ranges)):
         if outcome["reason"] != "complete":
@@ -2727,6 +2693,8 @@ def _memory_read_fact_error(read: Any, operation: str) -> dict[str, Any] | None:
     scalar_available = read["scalar_available"]
     raw = None
     if available:
+        if "limitation" in read:
+            return _error("INVALID_RESPONSE", f"{operation}: available memory read has a limitation")
         raw = _hex_to_bytes(read.get("bytes")) if isinstance(read.get("bytes"), str) else None
         if width <= 0 or raw is None or len(raw) != width:
             return _error("INVALID_RESPONSE", f"{operation}: available memory bytes do not match width")
@@ -2810,13 +2778,16 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
     if instruction["has_branch_target"]:
         if not (instruction["call"] or instruction["branch"]):
             return _error("INVALID_RESPONSE", f"{operation}: non-control instruction has a branch target")
-        if _addr_to_int(instruction.get("branch_target")) is None:
-            return _error("INVALID_RESPONSE", f"{operation}: direct branch target is missing")
-        if (instruction.get("branch_dest") is not None
-                and not _addresses_equal(instruction.get("branch_dest"), instruction.get("branch_target"))):
+        branch_target = _addr_to_int(instruction.get("branch_target"))
+        branch_dest = _addr_to_int(instruction.get("branch_dest"))
+        if (branch_target is None or branch_dest is None
+                or instruction.get("branch_target") != _hex(branch_target)
+                or instruction.get("branch_dest") != _hex(branch_dest)):
+            return _error("INVALID_RESPONSE", f"{operation}: direct branch target fields are missing or noncanonical")
+        if branch_target != branch_dest:
             return _error("INVALID_RESPONSE", f"{operation}: branch target fields disagree")
-    elif instruction.get("branch_target") is not None:
-        return _error("INVALID_RESPONSE", f"{operation}: branch target is present without availability")
+    elif instruction.get("branch_target") is not None or instruction.get("branch_dest") is not None:
+        return _error("INVALID_RESPONSE", f"{operation}: branch target fields are present without availability")
     for index, operand in enumerate(instruction["operands"]):
         if not isinstance(operand, dict):
             return _error("INVALID_RESPONSE", f"{operation}: operand {index} is not an object")
@@ -2902,6 +2873,8 @@ def _structured_instruction_target(instruction: dict[str, Any]) -> tuple[
 
 def _structured_instruction_references(instruction: dict[str, Any]) -> list[dict[str, str]]:
     if instruction.get("decoded") is not True:
+        return []
+    if str(instruction.get("mnemonic") or "").casefold() == "lea":
         return []
     references: list[dict[str, str]] = []
     seen: set[int] = set()
