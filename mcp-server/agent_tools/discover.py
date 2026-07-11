@@ -52,7 +52,7 @@ def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         needle = None
         encodings = ["ascii", "utf-16-le"]
         min_length = 2
-        sort = "stream_emission_order"
+        sort = "finalization_order"
 
     context_before, context_error = _read_analysis_context(bridge, "search start context")
     if context_error:
@@ -143,6 +143,11 @@ def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
                 "byte_length": m.get("byte_length"),
                 "text_truncated": m.get("text_truncated"),
                 "terminated": m.get("terminated"),
+                "alignment": m.get("alignment"),
+                "ambiguous": m.get("ambiguous"),
+                "overlap_group": m.get("overlap_group"),
+                "limitation": m.get("limitation"),
+                "finalization_order": m.get("finalization_order"),
             })
         if find == "bytes" and m_addr:
             ds = disassemble(bridge, str(m_addr), count=1)
@@ -188,6 +193,10 @@ def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
             return _error("RESOURCE_LIMIT", f"Search continuation state is not representable: {exc}")
     has_more = next_cursor is not None
     retry_required = outcome.get("reason") == "read_failure"
+    if find == "string" and any(item.get("ambiguous") is True for item in page_matches):
+        warnings.append(
+            "Some string matches have overlapping valid decodings; inspect overlap_group and limitation."
+        )
     if has_more and find == "string":
         warnings.append(_STRING_CURSOR_WARNING)
     if retry_required:
@@ -206,6 +215,7 @@ def _search(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         summary,
         find=find,
         pattern=pattern,
+        sort=sort,
         count=len(matches),
         matches=matches,
         coverage=coverage,
@@ -359,7 +369,7 @@ def _strings(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     plan_hash = _range_plan_hash(ranges)
     binding = _cursor_binding(
         "strings", "strings", "", scope, min_len, ["ascii", "utf-16-le"],
-        "stream_emission_order", max_results, plan_hash, context_before,
+        "finalization_order", max_results, plan_hash, context_before,
     )
     resume: dict[str, Any] | None = None
     if cursor_text:
@@ -411,12 +421,19 @@ def _strings(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
     })
     observations = [
         {"type": "string", "address": item["addr"], "encoding": item["encoding"],
-         "byte_length": item["byte_length"], "terminated": item["terminated"]}
+         "byte_length": item["byte_length"], "terminated": item["terminated"],
+         "alignment": item["alignment"], "ambiguous": item["ambiguous"],
+         "overlap_group": item["overlap_group"], "limitation": item["limitation"],
+         "finalization_order": item["finalization_order"]}
         for item in results
     ]
     observations.append({"type": "string_scan_coverage", **coverage})
     signals = [signal for item in results for signal in _string_signals(item, "strings")]
     warnings: list[str] = []
+    if any(item.get("ambiguous") is True for item in results):
+        warnings.append(
+            "Some strings have overlapping valid decodings; inspect overlap_group and limitation."
+        )
     if has_more:
         warnings.append(_STRING_CURSOR_WARNING)
     if int(plan_metadata.get("excluded_bytes", "0")):
@@ -432,6 +449,7 @@ def _strings(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         addr=addr,
         size=size,
         min_length=min_len,
+        sort="finalization_order",
         count=len(results),
         strings=results,
         module=module_info,

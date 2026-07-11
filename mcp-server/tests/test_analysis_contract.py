@@ -31,6 +31,13 @@ def failure(code: str, message: str, data=None):
     return {"ok": False, "data": data, "error": {"code": code, "message": message}}
 
 
+def string_record_signature(item):
+    return tuple(item.get(field) for field in (
+        "addr", "text", "encoding", "byte_length", "alignment", "ambiguous",
+        "overlap_group", "limitation", "finalization_order",
+    ))
+
+
 def instruction(address: int, mnemonic: str, *, display: str = "", call: bool = False,
                 branch: bool = False, target: int | None = None, operands=None,
                 immediate=None, memory=None, decoded: bool = True):
@@ -356,6 +363,58 @@ class StructuredFactAndEvidenceTests(unittest.TestCase):
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
         self.assertIn("limitation", result["error"]["message"])
+
+    def test_primary_and_top_level_memory_facts_must_be_identical(self):
+        primary_read = {
+            "method": "DbgMemRead", "width": "0x8", "available": True,
+            "scalar_available": True, "scalar_value": "0x200100", "byte_order": "little",
+            "bytes": "0001200000000000",
+        }
+
+        def build(top_read=None, *, operand_read=None, operand_address="0x101000",
+                  top_address="0x101000", size="0x8", include_top=True):
+            operand = {
+                "index": 0, "type": "memory", "text": "[rax]", "segment": "default",
+                "constant": "0x0", "effective_address": operand_address,
+                "read": copy.deepcopy(operand_read if operand_read is not None else primary_read),
+            }
+            memory = {
+                "expression": "[rax]", "displacement_or_address": "0x0", "size": size,
+                "has_displacement_metadata": False, "effective_address": top_address,
+                "read": copy.deepcopy(top_read if top_read is not None else primary_read),
+            }
+            return instruction(
+                0x100000, "call", call=True, operands=[operand],
+                **({"memory": memory} if include_top else {}),
+            )
+
+        scalar_mismatch = copy.deepcopy(primary_read)
+        scalar_mismatch.update({"scalar_value": "0x200200", "bytes": "0002200000000000"})
+        unavailable = {
+            "method": "DbgMemRead", "width": "0x8", "available": False,
+            "scalar_available": False, "limitation": "unavailable fixture",
+        }
+        narrow = {
+            "method": "DbgMemRead", "width": "0x4", "available": True,
+            "scalar_available": True, "scalar_value": "0x200100", "byte_order": "little",
+            "bytes": "00012000",
+        }
+        cases = [
+            build(scalar_mismatch),
+            build(unavailable),
+            build(top_address="0x102000"),
+            build(operand_address="0X101000"),
+            build(narrow, operand_read=narrow, size="0x8"),
+            build(include_top=False),
+        ]
+
+        for index, invalid_instruction in enumerate(cases):
+            with self.subTest(index=index):
+                bridge = AnalysisBridge()
+                bridge.instructions = [invalid_instruction]
+                result = execute_agent_tool("analyze_function", {"addr": "0x100000"}, bridge)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"]["code"], "INVALID_RESPONSE")
 
     def test_branch_target_availability_requires_both_canonical_equal_fields(self):
         cases = []
@@ -887,10 +946,13 @@ class IdentityAndCoverageTests(unittest.TestCase):
 
         self.assertTrue(result["ok"], result)
         wide = [item for item in result["data"]["strings"] if item["encoding"] == "utf-16-le"]
-        self.assertTrue(any(item["text"] == "AB\U0001F600CD" and item["length"] == 5
-                            and item["byte_length"] == 12 for item in wide))
-        self.assertTrue(any(item["text"] == "中文测试" for item in wide))
-        self.assertTrue(all(int(item["addr"], 16) % 2 == 0 for item in wide))
+        emoji_records = [item for item in wide if item["text"] == "AB\U0001F600CD"]
+        cjk_records = [item for item in wide if item["text"] == "中文测试"]
+        self.assertEqual(len(emoji_records), 1)
+        self.assertEqual(len(cjk_records), 1)
+        self.assertEqual((emoji_records[0]["length"], emoji_records[0]["byte_length"]), (5, 12))
+        self.assertEqual(emoji_records[0]["alignment"], "0")
+        self.assertEqual(cjk_records[0]["alignment"], "0")
 
     def test_utf16_dual_alignment_preserves_unicode_and_arbitrates_overlap(self):
         fixtures = [
@@ -916,33 +978,78 @@ class IdentityAndCoverageTests(unittest.TestCase):
 
                 self.assertTrue(result["ok"], result)
                 records = result["data"]["strings"]
-                self.assertEqual(
-                    [(item["addr"], item["text"], item["encoding"]) for item in records],
-                    [(f"0x{base:X}", text, "utf-16-le")],
-                )
+                expected_records = [
+                    item for item in records
+                    if item["addr"] == f"0x{base:X}" and item["text"] == text
+                    and item["encoding"] == "utf-16-le"
+                ]
+                self.assertEqual(len(expected_records), 1)
+                expected_record = expected_records[0]
+                self.assertEqual(expected_record["alignment"], str(base % 2))
+                overlapping = [
+                    item for item in records
+                    if item["encoding"] == "utf-16-le" and item is not expected_record
+                    and max(int(item["addr"], 16), base)
+                    < min(int(item["addr"], 16) + item["byte_length"],
+                          base + expected_record["byte_length"])
+                ]
+                if overlapping:
+                    self.assertTrue(expected_record["ambiguous"])
+                    self.assertTrue(all(item["ambiguous"] for item in overlapping))
+                    self.assertTrue(all(item["overlap_group"] == expected_record["overlap_group"]
+                                        for item in overlapping))
 
     def test_odd_aligned_cjk_beats_the_longer_misaligned_lane(self):
         base = 0x645000
         text = "\u4E2D\u6587\u6D4B\u8BD5\u5B57\u7B26\u4E32\u7532\u4E59"
-        raw = b"\x00" + text.encode("utf-16-le") + b"\x00\x00"
+        for padding in range(2, 9):
+            with self.subTest(padding=padding):
+                raw = b"\x00" + text.encode("utf-16-le") + b"\x00" * padding
+                bridge = AnalysisBridge()
+                bridge.memory_regions = []
+                bridge.pages = []
+                bridge.add_region(base, raw, "odd-cjk")
+
+                result = execute_agent_tool(
+                    "strings",
+                    {"addr": f"0x{base:X}", "size": str(len(raw)),
+                     "min_length": "4", "count": "20"},
+                    bridge,
+                )
+
+                self.assertTrue(result["ok"], result)
+                records = result["data"]["strings"]
+                real = [item for item in records if item["text"] == text]
+                self.assertEqual(len(real), 1)
+                self.assertEqual((real[0]["addr"], real[0]["alignment"]),
+                                 (f"0x{base + 1:X}", "1"))
+                self.assertTrue(real[0]["ambiguous"])
+                peers = [item for item in records
+                         if item["overlap_group"] == real[0]["overlap_group"]]
+                self.assertGreaterEqual(len(peers), 2)
+                self.assertEqual(result["signals"], [])
+
+    def test_ambiguous_utf16_url_is_observed_without_a_semantic_signal(self):
+        base = 0x648000
+        text = "https://ambiguous.example"
+        raw = b"\x00" + text.encode("utf-16-le") + b"\x00" * 3
         bridge = AnalysisBridge()
         bridge.memory_regions = []
         bridge.pages = []
-        bridge.add_region(base, raw, "odd-cjk")
+        bridge.add_region(base, raw, "ambiguous-url")
 
         result = execute_agent_tool(
-            "strings",
-            {"addr": f"0x{base:X}", "size": str(len(raw)),
-             "min_length": "4", "count": "20"},
-            bridge,
+            "strings", {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "20"}, bridge,
         )
 
         self.assertTrue(result["ok"], result)
-        self.assertEqual(
-            [(item["addr"], item["text"], item["encoding"])
-             for item in result["data"]["strings"]],
-            [(f"0x{base + 1:X}", text, "utf-16-le")],
-        )
+        real = [item for item in result["data"]["strings"] if item["text"] == text]
+        self.assertEqual(len(real), 1)
+        self.assertTrue(real[0]["ambiguous"])
+        self.assertIsNotNone(real[0]["overlap_group"])
+        self.assertIn("multiple valid string decodings", real[0]["limitation"])
+        self.assertFalse(any(signal["rule_id"] == "string.url.scheme"
+                             for signal in result["signals"]))
 
     def test_utf16_surrogate_streaming_and_real_memory_gaps(self):
         text = "AB\U0001F600CD"
@@ -957,7 +1064,7 @@ class IdentityAndCoverageTests(unittest.TestCase):
                 "strings", {"addr": "0x650000", "size": str(len(raw)), "count": "20"}, bridge,
             )
         self.assertTrue(chunked["ok"], chunked)
-        self.assertEqual([item["text"] for item in chunked["data"]["strings"]], [text])
+        self.assertIn(text, [item["text"] for item in chunked["data"]["strings"]])
 
         bridge = AnalysisBridge()
         bridge.memory_regions = []
@@ -973,7 +1080,7 @@ class IdentityAndCoverageTests(unittest.TestCase):
                 "strings", {**args, "cursor": first["limitations"]["cursor"]}, bridge,
             )
         self.assertTrue(second["ok"], second)
-        self.assertEqual([item["text"] for item in second["data"]["strings"]], [text])
+        self.assertIn(text, [item["text"] for item in second["data"]["strings"]])
 
         base = 0x670000
         bridge = AnalysisBridge()
@@ -989,7 +1096,7 @@ class IdentityAndCoverageTests(unittest.TestCase):
                 "strings", {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "20"}, bridge,
             )
         self.assertTrue(page_split["ok"], page_split)
-        self.assertEqual([item["text"] for item in page_split["data"]["strings"]], [text])
+        self.assertIn(text, [item["text"] for item in page_split["data"]["strings"]])
 
         bridge = AnalysisBridge()
         bridge.memory_regions = [(0x680000, bytearray(b"A\x00B\x00=\xD8")),
@@ -1162,9 +1269,12 @@ class CursorAndPaginationTests(unittest.TestCase):
             one_shot_bridge,
         )
         self.assertTrue(one_shot["ok"], one_shot)
-        expected = [(item["addr"], item["text"], item["encoding"], item["byte_length"])
-                    for item in one_shot["data"]["strings"]]
-        self.assertEqual([item[1] for item in expected], [f"S{index:03d}" for index in range(12)])
+        expected = [string_record_signature(item) for item in one_shot["data"]["strings"]]
+        self.assertEqual(
+            [item["text"] for item in one_shot["data"]["strings"]
+             if item["encoding"] == "ascii"],
+            [f"S{index:03d}" for index in range(12)],
+        )
 
         bridge = AnalysisBridge()
         bridge.memory_regions = []
@@ -1180,8 +1290,7 @@ class CursorAndPaginationTests(unittest.TestCase):
                 "strings", {**args, **({"cursor": cursor} if cursor else {})}, bridge,
             )
             self.assertTrue(result["ok"], result)
-            actual.extend((item["addr"], item["text"], item["encoding"], item["byte_length"])
-                          for item in result["data"]["strings"])
+            actual.extend(string_record_signature(item) for item in result["data"]["strings"])
             cursor = result["limitations"]["cursor"]
             if cursor is None:
                 final_reads_before = reads_before
@@ -1206,24 +1315,31 @@ class CursorAndPaginationTests(unittest.TestCase):
     def test_adjacent_ascii_strings_survive_overlap_arbitration_and_pagination(self):
         base = 0xD18000
         raw = b"ALPHA\x00BETA\x00"
+        one_shot_bridge = AnalysisBridge()
+        one_shot_bridge.memory_regions = []
+        one_shot_bridge.pages = []
+        one_shot_bridge.add_region(base, raw, "adjacent-strings")
+        one_shot = execute_agent_tool(
+            "strings", {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "20"},
+            one_shot_bridge,
+        )
+        self.assertTrue(one_shot["ok"], one_shot)
+
         bridge = AnalysisBridge()
         bridge.memory_regions = []
         bridge.pages = []
         bridge.add_region(base, raw, "adjacent-strings")
         args = {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "1"}
 
-        first = execute_agent_tool("strings", args, bridge)
-        self.assertTrue(first["ok"], first)
-        second = execute_agent_tool(
-            "strings", {**args, "cursor": first["limitations"]["cursor"]}, bridge,
-        )
-
-        self.assertTrue(second["ok"], second)
+        paged = self._collect_pages("strings", args, bridge)
         self.assertEqual(
-            [item["text"] for page in (first, second) for item in page["data"]["strings"]],
+            [string_record_signature(item) for item in paged],
+            [string_record_signature(item) for item in one_shot["data"]["strings"]],
+        )
+        self.assertEqual(
+            [item["text"] for item in paged if item["encoding"] == "ascii"],
             ["ALPHA", "BETA"],
         )
-        self.assertIsNone(second["limitations"]["cursor"])
         reads = [(int(params["addr"], 16), int(params["size"], 0))
                  for command, params in bridge.calls if command == "read_memory" and params]
         self.assertEqual(reads, [(base, len(raw))])
@@ -1246,7 +1362,8 @@ class CursorAndPaginationTests(unittest.TestCase):
                 )
                 self.assertTrue(one_shot["ok"], one_shot)
                 self.assertEqual(
-                    [item["text"] for item in one_shot["data"]["strings"]], expected,
+                    [item["text"] for item in one_shot["data"]["strings"]
+                     if item["encoding"] == "ascii"], expected,
                 )
                 self.assertTrue(one_shot["data"]["coverage"]["complete"])
 
@@ -1257,12 +1374,13 @@ class CursorAndPaginationTests(unittest.TestCase):
                 args = {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "1"}
                 actual = []
                 cursor = None
-                for _ in range(total + 1):
+                for _ in range(len(one_shot["data"]["strings"]) + 2):
                     page = execute_agent_tool(
                         "strings", {**args, **({"cursor": cursor} if cursor else {})}, bridge,
                     )
                     self.assertTrue(page["ok"], page)
-                    actual.extend(item["text"] for item in page["data"]["strings"])
+                    actual.extend(string_record_signature(item)
+                                  for item in page["data"]["strings"])
                     cursor = page["limitations"]["cursor"]
                     if cursor is None:
                         break
@@ -1270,13 +1388,150 @@ class CursorAndPaginationTests(unittest.TestCase):
                     self.assertIsNotNone(_decode_analysis_cursor(cursor))
                 else:
                     self.fail("adjacent string pagination did not terminate")
-                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    actual,
+                    [string_record_signature(item) for item in one_shot["data"]["strings"]],
+                )
                 reads = [(int(params["addr"], 16), int(params["size"], 0))
                          for command, params in bridge.calls
                          if command == "read_memory" and params]
                 self.assertTrue(all(address >= previous + size
                                     for (previous, size), (address, _) in zip(reads, reads[1:])))
                 self.assertEqual(sum(size for _, size in reads), len(raw))
+
+    def test_thousand_adjacent_strings_have_page_size_independent_finalization_order(self):
+        base = 0xD38000
+        expected_ascii = [f"S{index:04d}" for index in range(1000)]
+        raw = b"".join(text.encode("ascii") + b"\x00" for text in expected_ascii)
+
+        def collect(count):
+            bridge = AnalysisBridge()
+            bridge.memory_regions = []
+            bridge.pages = []
+            bridge.add_region(base, raw, "thousand-adjacent")
+            args = {"addr": f"0x{base:X}", "size": str(len(raw)), "count": str(count)}
+            cursor = None
+            records = []
+            max_cursor = 0
+            for _ in range(2000):
+                page = execute_agent_tool(
+                    "strings", {**args, **({"cursor": cursor} if cursor else {})}, bridge,
+                )
+                self.assertTrue(page["ok"], page)
+                self.assertEqual(page["data"]["sort"], "finalization_order")
+                records.extend(page["data"]["strings"])
+                cursor = page["limitations"]["cursor"]
+                if cursor is None:
+                    break
+                max_cursor = max(max_cursor, len(cursor))
+                payload = _decode_analysis_cursor(cursor)
+                self.assertIsNotNone(payload)
+                stream = payload["resume"]["stream"]
+                self.assertNotIn("candidates", stream)
+                self.assertLessEqual(len(stream["ready"]), 3)
+                self.assertLessEqual(len(stream["groups"]), 2)
+            else:
+                self.fail("thousand-string pagination did not terminate")
+            reads = [(int(params["addr"], 16), int(params["size"], 0))
+                     for command, params in bridge.calls
+                     if command == "read_memory" and params]
+            self.assertTrue(all(address >= previous + size
+                                for (previous, size), (address, _) in zip(reads, reads[1:])))
+            self.assertEqual(sum(size for _, size in reads), len(raw))
+            return records, max_cursor
+
+        single_records, single_max_cursor = collect(1)
+        large_records, large_max_cursor = collect(500)
+        self.assertEqual(
+            [string_record_signature(item) for item in single_records],
+            [string_record_signature(item) for item in large_records],
+        )
+        self.assertEqual(
+            [item["text"] for item in single_records if item["encoding"] == "ascii"],
+            expected_ascii,
+        )
+        self.assertEqual(
+            [item["finalization_order"] for item in single_records],
+            [str(index) for index in range(len(single_records))],
+        )
+        self.assertLessEqual(max(single_max_cursor, large_max_cursor), 16384)
+
+    def test_two_thousand_adjacent_strings_count_500_is_complete_and_bounded(self):
+        base = 0xD3A000
+        expected_ascii = [f"S{index:04d}" for index in range(2000)]
+        raw = b"".join(text.encode("ascii") + b"\x00" for text in expected_ascii)
+        bridge = AnalysisBridge()
+        bridge.memory_regions = []
+        bridge.pages = []
+        bridge.add_region(base, raw, "two-thousand-adjacent")
+        args = {"addr": f"0x{base:X}", "size": str(len(raw)), "count": "500"}
+        cursor = None
+        records = []
+
+        for _ in range(10):
+            page = execute_agent_tool(
+                "strings", {**args, **({"cursor": cursor} if cursor else {})}, bridge,
+            )
+            self.assertTrue(page["ok"], page)
+            records.extend(page["data"]["strings"])
+            cursor = page["limitations"]["cursor"]
+            if cursor is None:
+                break
+            self.assertLessEqual(len(cursor), 16384)
+            payload = _decode_analysis_cursor(cursor)
+            self.assertIsNotNone(payload)
+            self.assertLessEqual(len(payload["resume"]["stream"]["ready"]), 3)
+        else:
+            self.fail("two-thousand-string pagination did not terminate")
+
+        self.assertEqual(
+            [item["text"] for item in records if item["encoding"] == "ascii"],
+            expected_ascii,
+        )
+        reads = [(int(params["addr"], 16), int(params["size"], 0))
+                 for command, params in bridge.calls if command == "read_memory" and params]
+        self.assertEqual(sum(size for _, size in reads), len(raw))
+        self.assertTrue(all(address >= previous + size
+                            for (previous, size), (address, _) in zip(reads, reads[1:])))
+
+    def test_crafted_200k_string_search_has_bounded_state_and_linear_reads(self):
+        base = 0xD3E000
+        raw = (b"ANAN* " * ((200000 + 5) // 6))[:200000]
+        bridge = AnalysisBridge()
+        bridge.memory_regions = []
+        bridge.pages = []
+        bridge.add_region(base, raw, "crafted-query")
+        args = {"find": "string", "pattern": "\u4E41", "count": "100"}
+        cursor = None
+        matches = []
+
+        for _ in range(400):
+            page = execute_agent_tool(
+                "search", {**args, **({"cursor": cursor} if cursor else {})}, bridge,
+            )
+            self.assertTrue(page["ok"], page)
+            self.assertEqual(page["data"]["sort"], "finalization_order")
+            matches.extend(page["data"]["matches"])
+            cursor = page["limitations"]["cursor"]
+            if cursor is None:
+                self.assertTrue(page["data"]["coverage"]["complete"])
+                break
+            self.assertLessEqual(len(cursor), 16384)
+            payload = _decode_analysis_cursor(cursor)
+            self.assertIsNotNone(payload)
+            stream = payload["resume"]["stream"]
+            self.assertNotIn("candidates", stream)
+            self.assertLessEqual(len(stream["ready"]), 3)
+            self.assertLessEqual(len(stream["groups"]), 2)
+        else:
+            self.fail("crafted search pagination did not terminate")
+
+        self.assertEqual(len(matches), len(raw) // 6)
+        reads = [(int(params["addr"], 16), int(params["size"], 0))
+                 for command, params in bridge.calls if command == "read_memory" and params]
+        self.assertEqual(sum(size for _, size in reads), len(raw))
+        self.assertTrue(all(address >= previous + size
+                            for (previous, size), (address, _) in zip(reads, reads[1:])))
 
     def test_large_repeated_cjk_cursors_are_canonical_bounded_and_resumable(self):
         fixtures = []
@@ -1308,8 +1563,7 @@ class CursorAndPaginationTests(unittest.TestCase):
                 bridge.add_region(0xD40000, raw, "repeated-cjk")
                 cursor = None
                 actual = []
-                saw_large_uncompressed_state = False
-                for _ in range(expected_count // 100 + 3):
+                for _ in range(expected_count * 3 // 100 + 5):
                     page = execute_agent_tool(
                         tool, {**args, **({"cursor": cursor} if cursor else {})}, bridge,
                     )
@@ -1322,16 +1576,21 @@ class CursorAndPaginationTests(unittest.TestCase):
                     self.assertLessEqual(len(cursor), 16384)
                     payload = _decode_analysis_cursor(cursor)
                     self.assertIsNotNone(payload)
+                    self.assertNotIn("candidates", payload["resume"]["stream"])
+                    self.assertLessEqual(len(payload["resume"]["stream"]["ready"]), 3)
+                    self.assertLessEqual(len(payload["resume"]["stream"]["groups"]), 2)
                     raw_payload = json.dumps(
                         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                     ).encode("ascii")
-                    legacy_length = ((len(raw_payload) + 2) // 3) * 4 + 65
-                    saw_large_uncompressed_state |= legacy_length > 16384
+                    self.assertLess(len(raw_payload), 65536)
                 else:
                     self.fail("repeated CJK pagination did not terminate")
 
-                self.assertEqual(len(actual), expected_count)
-                self.assertTrue(saw_large_uncompressed_state)
+                text_key = "text" if tool == "strings" else "string"
+                expected_text = short_text if tool == "strings" else long_text
+                self.assertEqual(
+                    sum(item[text_key] == expected_text for item in actual), expected_count,
+                )
                 reads = [(int(params["addr"], 16), int(params["size"], 0))
                          for command, params in bridge.calls
                          if command == "read_memory" and params]

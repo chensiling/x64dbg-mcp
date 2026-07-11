@@ -9,7 +9,6 @@ import secrets
 import time
 import unicodedata
 import zlib
-from bisect import bisect_right
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -645,6 +644,11 @@ MAX_SCAN_SCOPE_BYTES = 1024 * 1024 * 1024
 MAX_SCAN_PENDING_BYTE_MATCHES = 256
 MAX_SCAN_STRING_READ_WINDOW = 3072
 MAX_SCAN_PENDING_STRING_RECORDS = 16
+MAX_SCAN_READY_STRING_RECORDS = 3
+MAX_SCAN_OPEN_OVERLAP_GROUPS = 2
+AMBIGUOUS_STRING_LIMITATION = (
+    "Overlapping bytes have multiple valid string decodings; no semantic preference was applied."
+)
 MEM_COMMIT = 0x1000
 PAGE_NOACCESS = 0x01
 PAGE_GUARD = 0x100
@@ -1236,7 +1240,9 @@ class _StreamingStringExtractor:
             {"run": None, "pending_high": None},
             {"run": None, "pending_high": None},
         ]
-        self.candidates: list[dict[str, Any]] = []
+        self.ready: list[dict[str, Any]] = []
+        self.open_groups: list[dict[str, int]] = []
+        self.next_order = 0
         self.frontier = 0
         self.stop_requested = False
         if state is not None:
@@ -1258,135 +1264,129 @@ class _StreamingStringExtractor:
             keep = max(0, len(self.query) - 1)
             run["normalized_tail"] = combined[-keep:] if keep else ""
 
-    @classmethod
-    def _candidate_weight(cls, item: dict[str, Any]) -> tuple[int, ...]:
-        text = str(item.get("text") or "")
-        character_quality = 0
-        for char in text:
-            category = unicodedata.category(char)
-            if char.isascii() and char.isalnum():
-                character_quality += 6
-            elif category.startswith(("L", "N")):
-                character_quality += 4
-            elif char.isprintable():
-                character_quality += 1
-        preview_length = max(1, len(text))
-        byte_length = int(item.get("byte_length") or 0)
-        quality_coverage = character_quality * byte_length // preview_length
-        terminated_span = byte_length if item.get("terminated") is True else 0
-        return (
-            quality_coverage + terminated_span,
-            terminated_span,
-            int(item.get("terminated") is True),
-            byte_length,
-            int(item.get("length") or 0),
-        )
+    @staticmethod
+    def _spans_overlap(left_start: int, left_end: int,
+                       right_start: int, right_end: int) -> bool:
+        return max(left_start, right_start) < min(left_end, right_end)
 
-    @classmethod
-    def _maximum_quality_non_overlapping(
-            cls, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        ordered = sorted(candidates, key=lambda item: (
-            item["_span_end"], item["_span_start"],
-            0 if item.get("encoding") == "utf-16-le" else 1,
-        ))
-        ends = [item["_span_end"] for item in ordered]
-        zero_score = (0, 0, 0, 0, 0)
-        best_scores: list[tuple[int, ...]] = [zero_score]
-        best_nodes: list[tuple[Any, dict[str, Any]] | None] = [None]
-        for index, item in enumerate(ordered):
-            previous = bisect_right(ends, item["_span_start"], 0, index)
-            weight = cls._candidate_weight(item)
-            included_score = tuple(
-                best_scores[previous][part] + weight[part]
-                for part in range(len(zero_score))
-            )
-            if included_score > best_scores[-1]:
-                best_scores.append(included_score)
-                best_nodes.append((best_nodes[previous], item))
-            else:
-                best_scores.append(best_scores[-1])
-                best_nodes.append(best_nodes[-1])
-
-        selected: list[dict[str, Any]] = []
-        node = best_nodes[-1]
-        while node is not None:
-            node, item = node
-            selected.append(item)
-        return sorted(selected, key=lambda item: (
-            item["_span_start"], item["_span_end"],
-            0 if item.get("encoding") == "utf-16-le" else 1,
-        ))
-
-    def _queue(self, run: dict[str, Any] | None, encoding: str, terminated: bool,
-               boundary_end: int, alignment: int | None = None) -> None:
-        if (not run or run["length"] < self.min_length
-                or (self.query and not run["matched"])):
-            return
-        item = {
-            "addr": _hex(run["start"]), "text": "".join(run["preview"]),
-            "length": run["length"], "encoding": encoding,
-            "byte_length": run["byte_length"] if encoding == "utf-16-le" else run["length"],
-            "text_truncated": run["length"] > len(run["preview"]), "terminated": terminated,
-            "_span_start": run["start"],
-            "_span_end": run["start"] + run["byte_length"],
-            "_boundary_end": boundary_end,
-            "_alignment": str(alignment) if alignment is not None else "ascii",
-            "_matched": run["matched"],
-        }
-        self.candidates.append(item)
-
-    def _active_starts(self) -> list[int]:
-        starts: list[int] = []
-        if self.ascii_run is not None:
-            starts.append(self.ascii_run["start"])
-        if self.previous is not None:
-            starts.append(self.previous[0])
-        for lane in self.utf16_lanes:
+    def _active_utf_spans(self, exclude_alignment: int | None = None) -> list[tuple[int, int, int]]:
+        spans: list[tuple[int, int, int]] = []
+        for alignment, lane in enumerate(self.utf16_lanes):
+            if alignment == exclude_alignment:
+                continue
+            starts: list[int] = []
             if lane["run"] is not None:
                 starts.append(lane["run"]["start"])
             if lane["pending_high"] is not None:
                 starts.append(lane["pending_high"][0])
-        return starts
+            if starts:
+                start = min(starts)
+                spans.append((alignment, start, max(self.frontier, start + 2)))
+        return spans
 
-    def _flush_candidates(self, force: bool = False) -> None:
-        if not self.candidates:
+    @staticmethod
+    def _group_id(start: int) -> str:
+        return f"utf16-overlap:{_hex(start)}"
+
+    def _mark_ambiguous(self, item: dict[str, Any], group_start: int) -> None:
+        item["ambiguous"] = True
+        item["overlap_group"] = self._group_id(group_start)
+        item["limitation"] = AMBIGUOUS_STRING_LIMITATION
+
+    def _annotate_utf_overlap(self, item: dict[str, Any], alignment: int) -> None:
+        start = item["_span_start"]
+        end = item["_span_end"]
+        starts = [start]
+        ends = [end]
+        overlaps = False
+        overlapping_active: list[tuple[int, int]] = []
+
+        for _, active_start, active_end in self._active_utf_spans(alignment):
+            if self._spans_overlap(start, end, active_start, active_end):
+                overlaps = True
+                starts.append(active_start)
+                ends.append(active_end)
+                overlapping_active.append((active_start, active_end))
+        for ready in self.ready:
+            if (ready["encoding"] == "utf-16-le" and ready["alignment"] != str(alignment)
+                    and self._spans_overlap(start, end, ready["_span_start"], ready["_span_end"])):
+                overlaps = True
+                starts.append(ready["_span_start"])
+                ends.append(ready["_span_end"])
+                if isinstance(ready.get("overlap_group"), str):
+                    group_start = _addr_to_int(ready["overlap_group"].split(":", 1)[-1])
+                    if group_start is not None:
+                        starts.append(group_start)
+        matching_groups = [
+            group for group in self.open_groups
+            if (self._spans_overlap(start, end, group["start"], group["end"])
+                or any(self._spans_overlap(active_start, active_end,
+                                           group["start"], group["end"])
+                       for active_start, active_end in overlapping_active))
+        ]
+        if matching_groups:
+            overlaps = True
+            starts.extend(group["start"] for group in matching_groups)
+            ends.extend(group["end"] for group in matching_groups)
+        if not overlaps:
             return
-        ordered = sorted(self.candidates, key=lambda item: (item["_span_start"], item["_span_end"]))
-        components: list[list[dict[str, Any]]] = []
-        current: list[dict[str, Any]] = []
-        current_end = -1
-        for item in ordered:
-            if current and item["_span_start"] >= current_end:
-                components.append(current)
-                current = []
-                current_end = -1
-            current.append(item)
-            current_end = max(current_end, item["_span_end"])
-        if current:
-            components.append(current)
 
-        retained: list[dict[str, Any]] = []
-        active_starts = self._active_starts()
-        for component in components:
-            if self.stop_requested:
-                retained.extend(component)
-                continue
-            component_end = max(item["_span_end"] for item in component)
-            blocked = not force and (
-                self.frontier < component_end + 2
-                or any(start < component_end for start in active_starts)
-            )
-            if blocked:
-                retained.extend(component)
-                continue
-            winners = self._maximum_quality_non_overlapping(component)
-            for index, winner in enumerate(winners):
-                if self.stop_requested:
-                    retained.extend(winners[index:])
-                    break
-                if winner["_matched"]:
-                    self.emit({key: value for key, value in winner.items() if not key.startswith("_")})
-        self.candidates = retained
+        group_start = min(starts)
+        group_end = max(ends)
+        self._mark_ambiguous(item, group_start)
+        for ready in self.ready:
+            if (ready["encoding"] == "utf-16-le"
+                    and self._spans_overlap(group_start, group_end,
+                                            ready["_span_start"], ready["_span_end"])):
+                self._mark_ambiguous(ready, group_start)
+        self.open_groups = [group for group in self.open_groups if group not in matching_groups]
+        self.open_groups.append({"start": group_start, "end": group_end})
+        self.open_groups.sort(key=lambda group: (group["start"], group["end"]))
+
+    def _prune_open_groups(self) -> None:
+        active = self._active_utf_spans()
+        ready_group_ids = {item.get("overlap_group") for item in self.ready}
+        retained = []
+        for group in self.open_groups:
+            group_id = self._group_id(group["start"])
+            if group_id in ready_group_ids or any(
+                    self._spans_overlap(group["start"], group["end"], start, end)
+                    for _, start, end in active):
+                retained.append(group)
+        self.open_groups = retained
+
+    def _queue(self, run: dict[str, Any] | None, encoding: str, terminated: bool,
+               boundary_end: int, alignment: int | None = None) -> None:
+        if not run or run["length"] < self.min_length:
+            return
+        byte_length = run["byte_length"] if encoding == "utf-16-le" else run["length"]
+        item = {
+            "addr": _hex(run["start"]), "text": "".join(run["preview"]),
+            "length": run["length"], "encoding": encoding,
+            "byte_length": byte_length,
+            "text_truncated": run["length"] > len(run["preview"]), "terminated": terminated,
+            "alignment": str(alignment) if alignment is not None else "byte",
+            "ambiguous": False, "overlap_group": None, "limitation": None,
+            "_span_start": run["start"], "_span_end": run["start"] + byte_length,
+            "_matched": run["matched"],
+        }
+        if alignment is not None:
+            self._annotate_utf_overlap(item, alignment)
+        if self.query and not run["matched"]:
+            return
+        exact_key = (item["_span_start"], item["_span_end"], item["text"], item["encoding"])
+        if any((ready["_span_start"], ready["_span_end"], ready["text"], ready["encoding"])
+               == exact_key for ready in self.ready):
+            return
+        item["finalization_order"] = str(self.next_order)
+        self.next_order += 1
+        self.ready.append(item)
+
+    def drain_ready(self) -> None:
+        while self.ready and not self.stop_requested:
+            item = self.ready.pop(0)
+            self.emit({key: value for key, value in item.items() if not key.startswith("_")})
+        self._prune_open_groups()
 
     def _consume_unit(self, alignment: int, address: int, low: int, high: int) -> None:
         lane = self.utf16_lanes[alignment]
@@ -1439,7 +1439,9 @@ class _StreamingStringExtractor:
                 self._consume_unit(previous_address % 2, previous_address, low, byte)
             self.previous = (address, byte)
             self.frontier = address + 1
-        self._flush_candidates()
+            self.drain_ready()
+            if self.stop_requested:
+                break
         return consumed
 
     @staticmethod
@@ -1450,8 +1452,9 @@ class _StreamingStringExtractor:
 
     def serialize(self) -> dict[str, Any]:
         return {
-            "kind": "strings_dual_v1",
+            "kind": "strings_incremental_v1",
             "frontier": _hex(self.frontier),
+            "next_order": str(self.next_order),
             "ascii": self._serialize_run(self.ascii_run),
             "previous": ([_hex(self.previous[0]), str(self.previous[1])]
                          if self.previous else None),
@@ -1465,13 +1468,14 @@ class _StreamingStringExtractor:
                 }
                 for alignment, lane in enumerate(self.utf16_lanes)
             ],
-            "candidates": [
+            "ready": [
                 {**item,
                  "_span_start": _hex(item["_span_start"]),
-                 "_span_end": _hex(item["_span_end"]),
-                 "_boundary_end": _hex(item["_boundary_end"])}
-                for item in self.candidates
+                 "_span_end": _hex(item["_span_end"])}
+                for item in self.ready
             ],
+            "groups": [{"start": _hex(group["start"]), "end": _hex(group["end"])}
+                       for group in self.open_groups],
         }
 
     def _restore_run(self, value: Any) -> dict[str, Any] | None:
@@ -1494,14 +1498,19 @@ class _StreamingStringExtractor:
         return {**value, "start": start, "preview": list(value["preview"])}
 
     def _restore(self, state: dict[str, Any]) -> None:
-        expected = {"kind", "frontier", "ascii", "previous", "utf16", "candidates"}
+        expected = {
+            "kind", "frontier", "next_order", "ascii", "previous", "utf16", "ready", "groups",
+        }
         if (not isinstance(state, dict) or set(state) != expected
-                or state.get("kind") != "strings_dual_v1"):
+                or state.get("kind") != "strings_incremental_v1"):
             raise ValueError("string state shape")
         frontier = _addr_to_int(state.get("frontier"))
-        if frontier is None:
+        next_order_text = state.get("next_order")
+        if (frontier is None or not isinstance(next_order_text, str)
+                or not next_order_text.isdigit() or str(int(next_order_text)) != next_order_text):
             raise ValueError("frontier")
         self.frontier = frontier
+        self.next_order = int(next_order_text)
         self.ascii_run = self._restore_run(state["ascii"])
         if self.ascii_run is not None and self.ascii_run["byte_length"] != self.ascii_run["length"]:
             raise ValueError("ascii run invariant")
@@ -1540,32 +1549,86 @@ class _StreamingStringExtractor:
                 restored_high = (high_address, high_unit)
             self.utf16_lanes[alignment] = {"run": run, "pending_high": restored_high}
 
-        candidates = state["candidates"]
-        if not isinstance(candidates, list):
-            raise ValueError("candidate list")
-        restored_candidates: list[dict[str, Any]] = []
-        candidate_keys = {
+        groups = state["groups"]
+        if (not isinstance(groups, list) or len(groups) > MAX_SCAN_OPEN_OVERLAP_GROUPS
+                or any(not isinstance(group, dict) or set(group) != {"start", "end"}
+                       for group in groups)):
+            raise ValueError("overlap groups")
+        restored_groups: list[dict[str, int]] = []
+        for group in groups:
+            start = _addr_to_int(group["start"])
+            end = _addr_to_int(group["end"])
+            if (start is None or end is None or start >= end
+                    or group["start"] != _hex(start) or group["end"] != _hex(end)):
+                raise ValueError("overlap group invariant")
+            restored_groups.append({"start": start, "end": end})
+        if restored_groups != sorted(restored_groups, key=lambda group: (group["start"], group["end"])):
+            raise ValueError("overlap group order")
+        if any(left["end"] > right["start"]
+               for left, right in zip(restored_groups, restored_groups[1:])):
+            raise ValueError("overlap groups must not intersect")
+        self.open_groups = restored_groups
+
+        ready = state["ready"]
+        if not isinstance(ready, list) or len(ready) > MAX_SCAN_READY_STRING_RECORDS:
+            raise ValueError("ready record list")
+        ready_keys = {
             "addr", "text", "length", "encoding", "byte_length", "text_truncated", "terminated",
-            "_span_start", "_span_end", "_boundary_end", "_alignment", "_matched",
+            "alignment", "ambiguous", "overlap_group", "limitation", "finalization_order",
+            "_span_start", "_span_end", "_matched",
         }
-        for candidate in candidates:
-            if not isinstance(candidate, dict) or set(candidate) != candidate_keys:
-                raise ValueError("candidate shape")
-            restored = dict(candidate)
-            for key in ("_span_start", "_span_end", "_boundary_end"):
-                restored[key] = _addr_to_int(candidate[key])
-            if (any(restored[key] is None for key in ("_span_start", "_span_end", "_boundary_end"))
-                    or restored["encoding"] not in {"ascii", "utf-16-le"}
-                    or restored["_alignment"] not in {"ascii", "0", "1"}
-                    or not isinstance(restored["_matched"], bool)
-                    or not isinstance(restored["text"], str)
-                    or not isinstance(restored["length"], int)
-                    or not isinstance(restored["byte_length"], int)
+        restored_ready: list[dict[str, Any]] = []
+        orders: list[int] = []
+        group_ids = {self._group_id(group["start"]) for group in self.open_groups}
+        for record in ready:
+            if (not isinstance(record, dict) or not ready_keys <= set(record)
+                    or set(record) - ready_keys - {"module"}):
+                raise ValueError("ready record shape")
+            restored = dict(record)
+            restored["_span_start"] = _addr_to_int(record["_span_start"])
+            restored["_span_end"] = _addr_to_int(record["_span_end"])
+            order_text = restored["finalization_order"]
+            if (restored["_span_start"] is None or restored["_span_end"] is None
+                    or restored["addr"] != _hex(restored["_span_start"])
+                    or record["_span_start"] != _hex(restored["_span_start"])
+                    or record["_span_end"] != _hex(restored["_span_end"])
                     or restored["_span_start"] >= restored["_span_end"]
-                    or restored["_span_end"] - restored["_span_start"] != restored["byte_length"]):
-                raise ValueError("candidate invariant")
-            restored_candidates.append(restored)
-        self.candidates = restored_candidates
+                    or restored["_span_end"] - restored["_span_start"] != restored["byte_length"]
+                    or restored["encoding"] not in {"ascii", "utf-16-le"}
+                    or restored["alignment"] not in {"byte", "0", "1"}
+                    or (restored["encoding"] == "ascii") != (restored["alignment"] == "byte")
+                    or not isinstance(restored["text"], str)
+                    or len(restored["text"]) > self.PREVIEW_LIMIT
+                    or not isinstance(restored["length"], int) or restored["length"] < self.min_length
+                    or not isinstance(restored["byte_length"], int) or restored["byte_length"] <= 0
+                    or not isinstance(restored["text_truncated"], bool)
+                    or restored["text_truncated"] != (restored["length"] > len(restored["text"]))
+                    or not isinstance(restored["terminated"], bool)
+                    or not isinstance(restored["ambiguous"], bool)
+                    or ("module" in restored and not isinstance(restored["module"], str))
+                    or restored["_matched"] is not True
+                    or not isinstance(order_text, str) or not order_text.isdigit()
+                    or str(int(order_text)) != order_text or int(order_text) >= self.next_order):
+                raise ValueError("ready record invariant")
+            if (restored["encoding"] == "ascii" and restored["byte_length"] != restored["length"]):
+                raise ValueError("ready ASCII length invariant")
+            if restored["encoding"] == "utf-16-le" and (
+                    int(restored["alignment"]) != restored["_span_start"] % 2
+                    or restored["byte_length"] % 2
+                    or restored["byte_length"] < restored["length"] * 2
+                    or restored["byte_length"] > restored["length"] * 4):
+                raise ValueError("ready UTF-16 length invariant")
+            if restored["ambiguous"]:
+                if (restored["overlap_group"] not in group_ids
+                        or restored["limitation"] != AMBIGUOUS_STRING_LIMITATION):
+                    raise ValueError("ambiguous ready record invariant")
+            elif restored["overlap_group"] is not None or restored["limitation"] is not None:
+                raise ValueError("unambiguous ready record invariant")
+            orders.append(int(order_text))
+            restored_ready.append(restored)
+        if orders != sorted(set(orders)):
+            raise ValueError("ready record order")
+        self.ready = restored_ready
 
     def finish_component(self) -> None:
         self._queue(self.ascii_run, "ascii", False, self.frontier)
@@ -1575,14 +1638,15 @@ class _StreamingStringExtractor:
             lane["run"] = None
             lane["pending_high"] = None
         self.previous = None
-        self._flush_candidates(force=True)
+        self.drain_ready()
 
     def discard(self) -> None:
         self.ascii_run = None
         self.previous = None
         self.utf16_lanes = [{"run": None, "pending_high": None},
                             {"run": None, "pending_high": None}]
-        self.candidates = []
+        self.ready = []
+        self.open_groups = []
 
 
 def _string_key(item: dict[str, Any]) -> tuple[int, str, int] | None:
@@ -1619,6 +1683,7 @@ def _string_record_valid(item: Any, ranges: list[tuple[int, int, str]],
                          min_length: int) -> bool:
     required = {
         "addr", "text", "length", "encoding", "byte_length", "text_truncated", "terminated",
+        "alignment", "ambiguous", "overlap_group", "limitation", "finalization_order",
     }
     if not isinstance(item, dict) or not required <= set(item) or set(item) - required - {"module"}:
         return False
@@ -1627,20 +1692,37 @@ def _string_record_valid(item: Any, ranges: list[tuple[int, int, str]],
     length = item.get("length")
     byte_length = item.get("byte_length")
     encoding = item.get("encoding")
+    alignment = item.get("alignment")
+    order = item.get("finalization_order")
     if (address is None or not isinstance(text, str) or len(text) > _StreamingStringExtractor.PREVIEW_LIMIT
             or isinstance(length, bool) or not isinstance(length, int) or length < min_length
             or isinstance(byte_length, bool) or not isinstance(byte_length, int) or byte_length <= 0
             or encoding not in {"ascii", "utf-16-le"}
+            or alignment not in {"byte", "0", "1"}
+            or (encoding == "ascii") != (alignment == "byte")
             or not isinstance(item.get("text_truncated"), bool)
             or not isinstance(item.get("terminated"), bool)
+            or not isinstance(item.get("ambiguous"), bool)
+            or not isinstance(order, str) or not order.isdigit() or str(int(order)) != order
             or ("module" in item and not isinstance(item.get("module"), str))):
+        return False
+    if item["ambiguous"]:
+        group = item.get("overlap_group")
+        group_start = _addr_to_int(group.split(":", 1)[-1]) if isinstance(group, str) else None
+        if (encoding != "utf-16-le" or not isinstance(group, str)
+                or not re.fullmatch(r"utf16-overlap:0x[0-9A-F]+", group)
+                or group_start is None or group != _StreamingStringExtractor._group_id(group_start)
+                or item.get("limitation") != AMBIGUOUS_STRING_LIMITATION):
+            return False
+    elif item.get("overlap_group") is not None or item.get("limitation") is not None:
         return False
     if item["text_truncated"] != (length > len(text)) or len(text) > length:
         return False
     if encoding == "ascii" and byte_length != length:
         return False
     if encoding == "utf-16-le" and (
-            byte_length % 2 or byte_length < length * 2 or byte_length > length * 4):
+            int(alignment) != address % 2 or byte_length % 2
+            or byte_length < length * 2 or byte_length > length * 4):
         return False
     return any(base <= address and address + byte_length <= base + size for base, size, _ in ranges)
 
@@ -1683,7 +1765,7 @@ def _validate_string_resume(
     coverage = _resume_coverage(resume.get("coverage"))
     pending = resume.get("pending")
     if (next_address is None or coverage is None or not isinstance(pending, list)
-            or len(pending) > MAX_SCAN_PENDING_STRING_RECORDS
+            or len(pending) > min(MAX_SCAN_PENDING_STRING_RECORDS, pending_limit)
             or any(not _string_record_valid(item, ranges, min_length) for item in pending)):
         return None, _error("INVALID_CURSOR", "String cursor resume metadata is malformed")
     read_ahead_text = resume.get("read_ahead_b64")
@@ -1742,8 +1824,8 @@ def _validate_string_resume(
             return None, _error("INVALID_CURSOR", "Terminal string cursor has unfinished extractor state")
         if any(not any(base <= item["_span_start"] < item["_span_end"] <= base + size
                        for base, size, _ in ranges)
-               for item in probe.candidates):
-            return None, _error("INVALID_CURSOR", "Terminal string cursor candidate is out of range")
+               for item in probe.ready):
+            return None, _error("INVALID_CURSOR", "Terminal ready string record is out of range")
         return (plan_index, next_address, deepcopy(pending), coverage, state, read_ahead), None
 
     ascii_run = probe.ascii_run
@@ -1775,8 +1857,11 @@ def _validate_string_resume(
                 or run["start"] + run["byte_length"] != expected_run_end):
             return None, _error("INVALID_CURSOR", "String cursor UTF-16 run is not contiguous")
     if any(item["_span_start"] < active_base or item["_span_end"] > next_address
-           for item in probe.candidates):
-        return None, _error("INVALID_CURSOR", "String cursor arbitration candidate is out of range")
+           for item in probe.ready):
+        return None, _error("INVALID_CURSOR", "String cursor ready record is out of range")
+    if any(group["start"] < active_base or group["end"] > next_address
+           for group in probe.open_groups):
+        return None, _error("INVALID_CURSOR", "String cursor overlap group is out of range")
     return (plan_index, next_address, deepcopy(pending), coverage, state, read_ahead), None
 
 
@@ -1830,12 +1915,17 @@ def _scan_string_ranges(
         key = _string_key(item)
         if key is None or key in seen:
             return
-        if current_label:
+        if current_label and "module" not in item:
             item["module"] = current_label
         seen.add(key)
         records.append(item)
         if len(records) >= limit:
             extractor.stop_requested = True
+
+    def preserve_ready_label() -> None:
+        if current_label:
+            for item in extractor.ready:
+                item.setdefault("module", current_label)
 
     try:
         extractor = _StreamingStringExtractor(
@@ -1854,8 +1944,8 @@ def _scan_string_ranges(
                 start_index, cursor, [], cumulative, extractor, read_ahead,
             ),
         }
-    elif start_index == len(ranges) and extractor.candidates:
-        extractor._flush_candidates(force=True)
+    elif extractor.ready:
+        extractor.drain_ready()
         if extractor.stop_requested:
             extractor.stop_requested = False
             outcome = {
@@ -1871,9 +1961,11 @@ def _scan_string_ranges(
         base, size, current_label = ranges[index]
         end = base + size
         if index != start_index:
+            next_order = extractor.next_order
             cursor = base
             extractor = _StreamingStringExtractor(min_length, collect, normalized_query)
             extractor.frontier = cursor
+            extractor.next_order = next_order
             read_ahead = b""
         while cursor < end:
             if read_ahead:
@@ -1915,6 +2007,7 @@ def _scan_string_ranges(
             read_ahead = chunk[consumed:]
             if extractor.stop_requested:
                 extractor.stop_requested = False
+                preserve_ready_label()
                 progress = {
                     "ranges_completed": str(int(cumulative["ranges_completed"]) + ranges_completed),
                     "chunks_completed": str(int(cumulative["chunks_completed"]) + reads),
@@ -1935,6 +2028,7 @@ def _scan_string_ranges(
         next_index = index + 1
         next_address = ranges[next_index][0] if next_index < len(ranges) else end
         if len(records) >= limit:
+            preserve_ready_label()
             progress = {
                 "ranges_completed": str(int(cumulative["ranges_completed"]) + ranges_completed),
                 "chunks_completed": str(int(cumulative["chunks_completed"]) + reads),
@@ -2623,6 +2717,8 @@ def _rwx_signal(page_count: int, module: dict[str, Any]) -> dict[str, Any]:
 
 
 def _string_signals(item: dict[str, Any], source: str) -> list[dict[str, Any]]:
+    if item.get("ambiguous") is True:
+        return []
     text = str(item.get("text") or item.get("string") or "")
     lowered = text.casefold()
     matches: list[tuple[str, str, str]] = []
@@ -2823,6 +2919,43 @@ def _instruction_fact_error(instruction: Any, operation: str) -> dict[str, Any] 
             return _error("INVALID_RESPONSE", f"{operation}: memory effective address is malformed")
         if (read_error := _memory_read_fact_error(memory.get("read"), f"{operation} memory")):
             return read_error
+
+    memory_operands = [operand for operand in instruction["operands"]
+                       if isinstance(operand, dict) and operand.get("type") == "memory"]
+    primary_memory = memory_operands[0] if memory_operands else None
+    if (primary_memory is None) != (memory is None):
+        return _error(
+            "INVALID_RESPONSE",
+            f"{operation}: primary memory operand and top-level memory fact must both be present",
+        )
+    if primary_memory is not None and isinstance(memory, dict):
+        primary_address = _addr_to_int(primary_memory.get("effective_address"))
+        top_address = _addr_to_int(memory.get("effective_address"))
+        if (primary_address is None or top_address is None
+                or primary_memory.get("effective_address") != _hex(primary_address)
+                or memory.get("effective_address") != _hex(top_address)
+                or primary_address != top_address):
+            return _error(
+                "INVALID_RESPONSE",
+                f"{operation}: primary and top-level memory effective addresses disagree",
+            )
+        primary_read = primary_memory.get("read")
+        top_read = memory.get("read")
+        if primary_read != top_read:
+            return _error(
+                "INVALID_RESPONSE",
+                f"{operation}: primary and top-level memory read facts disagree",
+            )
+        memory_size = _addr_to_int(memory.get("size"))
+        primary_width = _addr_to_int(primary_read.get("width")) \
+            if isinstance(primary_read, dict) else None
+        top_width = _addr_to_int(top_read.get("width")) if isinstance(top_read, dict) else None
+        if (memory_size is None or memory_size <= 0
+                or memory_size != primary_width or memory_size != top_width):
+            return _error(
+                "INVALID_RESPONSE",
+                f"{operation}: primary memory size and read widths disagree",
+            )
     return None
 
 
