@@ -1,7 +1,7 @@
 ---
 id: agent-analysis-001
 scope: mcp-server-analysis
-status: pending
+status: in-progress
 depends-on: [bridge-001, agent-core-001]
 ---
 
@@ -31,4 +31,3 @@ Consume structured bridge facts, separate observations/derivations/signals, fix 
 - A benign `SendMessageW` fixture is a limited rule signal, not network behavior.
 - Module-by-base string scanning uses module size, includes UTF-16, deduplicates overlap, and returns coverage/cursor metadata.
 - Structured instruction fields drive call/branch/reference analysis without display-text regex for deterministic facts.
-

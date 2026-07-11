@@ -28,8 +28,8 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | F-08 | done | agent-core-001 | Stable movement result | Step/run/go-to retain from/to/target/diffs/watch data when a breakpoint is hit |
 | F-09 | in-progress | bridge-001 / agent-analysis-001 | Structured disassembly and operands | Plugin returns structured instruction facts; Agent Tools do not regex-parse display text for deterministic fields |
 | F-10 | in-progress | bridge-001 / agent-analysis-001 | Stable single-target identity and event context | Status distinguishes target image/PID from current module and reports state/event metadata |
-| F-11 | pending | agent-analysis-001 | Evidence class separation | API/RWX/string classifiers emit rule-based signals with limitations, not behavior findings |
-| F-12 | pending | agent-analysis-001 | Complete search/string coverage contract | Module base scans module size; UTF-16 and dedup supported; coverage, truncation, and cursor are explicit |
+| F-11 | in-progress | agent-analysis-001 | Evidence class separation | API/RWX/string classifiers emit rule-based signals with limitations, not behavior findings |
+| F-12 | in-progress | agent-analysis-001 | Complete search/string coverage contract | Module base scans module size; UTF-16 and dedup supported; coverage, truncation, and cursor are explicit |
 | F-13 | in-progress | agent-core-001 / integration-001 | Native MCP structured output | Non-null structured content, output schema, domain `isError`, server instructions, and tool annotations |
 | F-14 | pending | integration-001 | Dependency, docs, and descriptions align | Runtime dependency is pinned to a verified range; schemas/descriptions match behavior; README is current |
 | F-15 | pending | integration-001 | Automated regression and package verification | Contract tests, error tests, py_compile, C++ build, and packaged-server smoke checks pass |
