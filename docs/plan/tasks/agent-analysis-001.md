@@ -32,4 +32,4 @@ Consume structured bridge facts, separate observations/derivations/signals, fix 
 - A benign `SendMessageW` fixture is a limited rule signal, not network behavior.
 - Module-by-base string scanning uses module size, includes UTF-16, deduplicates overlap, and returns coverage/cursor metadata.
 - Structured instruction fields drive call/branch/reference analysis without display-text regex for deterministic facts.
-- Conflicting valid UTF-16LE alignments are preserved as grouped ambiguous observations; paging stays bounded and equivalent to one-shot output.
+- Conflicting valid ASCII/UTF-16LE decodings are preserved as grouped ambiguous observations; paging stays bounded and equivalent to one-shot output.

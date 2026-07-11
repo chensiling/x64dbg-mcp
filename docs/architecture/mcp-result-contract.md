@@ -85,7 +85,7 @@ Every tool retains the stable `ok`, `data`, and `error` fields and adds structur
 
 ### Ambiguous Decoding
 
-- Byte-identical string candidates are deduplicated, but conflicting valid UTF-16LE alignments are preserved as separate observations.
+- Byte-identical string candidates are deduplicated, but conflicting valid string decodings, including ASCII versus UTF-16LE and both UTF-16LE alignments, are preserved as separate observations.
 - Conflicting records include a stable `overlap_group`, `alignment`, `ambiguous=true`, and a limitation. Heuristic ranking never deletes an otherwise valid observation.
 - Ambiguous records use deterministic finalization order. One-shot results and concatenated pages must use the same order, and continuation cursors bind that ordering rule.
 - Ambiguous text does not produce a semantic or API signal unless independent exact evidence resolves the interpretation.
