@@ -34,8 +34,11 @@
 ### Source Binding
 
 - Every bridge-produced address and size is canonical and is checked against the request that produced it.
+- Each producer envelope and item uses its documented field allowlist. Unknown fields are an invalid producer response and cannot supply evidence or signals.
 - Memory-read responses repeat the requested address and size exactly before their bytes can become an observation.
 - Exact label, module, and symbol enrichment is accepted only when its canonical address/range matches the requested target. Malformed optional enrichment produces `partial=true` with its source error and never supplies a name or signal.
+- Function bounds use x64dbg's inclusive end address; `start == end` is a valid one-byte function, while the producer `size` remains the `end - start` delta.
+- Debug context validates active/state identity, canonical decimal counters, event/thread fields, and current-location consistency. Full register dumps contain the architecture's required register set, and the current thread resolves to an item in the returned thread list.
 
 ## Output Envelope
 
