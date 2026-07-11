@@ -23,14 +23,21 @@ INSTANCE_DIR = Path(tempfile.gettempdir()) / "x64dbg-mcp" / "instances"
 ADDR_KEYS = {"addr", "address", "module_base", "base", "start", "end", "from", "to"}
 
 
-def _error_response(code: str, message: str, bridge_id: Any = None) -> dict:
+def _error_response(code: str, message: str, bridge_id: Any = None,
+                    data: Any = None, details: Any = None,
+                    context: dict[str, Any] | None = None) -> dict:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if details is not None:
+        error["details"] = details
     response = {
         "ok": False,
-        "data": None,
-        "error": {"code": code, "message": message},
+        "data": data,
+        "error": error,
     }
     if bridge_id is not None:
         response["bridge_id"] = bridge_id
+    if context is not None:
+        response["context"] = context
     return response
 
 
@@ -53,33 +60,49 @@ def _normalize_response(response: Any) -> dict:
         return _error_response("INVALID_RESPONSE", f"Expected object, got {type(response).__name__}")
 
     bridge_id = response.get("id")
-    if "error" in response:
-        error = response["error"]
+    top_level_error = response.get("error")
+    if top_level_error is not None:
+        error = top_level_error
         if isinstance(error, dict):
             code = str(error.get("code", "BRIDGE_ERROR"))
             message = str(error.get("message", error))
         else:
             code = "BRIDGE_ERROR"
             message = str(error)
-        return _error_response(code, message, bridge_id)
+        return _error_response(code, message, bridge_id, data=response.get("data"), details=error,
+                               context=response.get("context") if isinstance(response.get("context"), dict) else None)
 
     data = response.get("result", response.get("data", response))
-    ok = True
-    error = None
-    if isinstance(data, dict) and data.get("ok") is False:
-        ok = False
-        error = {
-            "code": "COMMAND_FAILED",
-            "message": str(data.get("error", "Bridge command failed")),
-        }
+    failed = response.get("ok") is False
+    if isinstance(data, dict):
+        failed = failed or data.get("ok") is False or data.get("success") is False
+
+    if failed:
+        domain_error = data.get("error") if isinstance(data, dict) else None
+        if isinstance(domain_error, dict):
+            code = str(domain_error.get("code") or "COMMAND_FAILED")
+            message = str(domain_error.get("message") or "Bridge command failed")
+        elif domain_error:
+            code = "COMMAND_FAILED"
+            message = str(domain_error)
+        elif isinstance(data, dict) and data.get("success") is False:
+            code = "COMMAND_FAILED"
+            message = str(data.get("message") or "Bridge command reported success=false")
+        else:
+            code = "COMMAND_FAILED"
+            message = "Bridge command failed"
+        return _error_response(code, message, bridge_id, data=data, details=domain_error,
+                               context=response.get("context") if isinstance(response.get("context"), dict) else None)
 
     normalized = {
-        "ok": ok,
+        "ok": True,
         "data": data,
-        "error": error,
+        "error": None,
     }
     if bridge_id is not None:
         normalized["bridge_id"] = bridge_id
+    if isinstance(response.get("context"), dict):
+        normalized["context"] = response["context"]
     return normalized
 
 

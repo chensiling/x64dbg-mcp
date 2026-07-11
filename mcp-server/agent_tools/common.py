@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
+from copy import deepcopy
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from bridge_commands import (
@@ -11,7 +13,7 @@ from bridge_commands import (
     get_debug_state, debug_run, debug_pause,
     debug_step_in, debug_step_over, debug_step_out,
     get_breakpoints, set_breakpoint, delete_breakpoint, toggle_breakpoint,
-    get_breakpoint_condition, set_breakpoint_condition,
+    get_breakpoint_condition, set_breakpoint_condition, clear_breakpoint_condition,
     get_modules, get_module_info, get_symbols, evaluate,
     get_call_stack, get_label, get_comment,
     assemble, get_function_info, get_xrefs,
@@ -21,12 +23,211 @@ from bridge_commands import (
 
 # ── Helpers ─────────────────────────────────────────────────────────
 
+SCHEMA_VERSION = "1"
+MAX_X64_ADDRESS = 0xFFFFFFFFFFFFFFFF
+ADDRESS_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
+QUANTITY_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9A-Fa-f]+)$")
+
+
+class AgentToolError(ValueError):
+    """Typed public-input failure converted to an Agent Tool error envelope."""
+
+    def __init__(self, code: str, message: str, **details: Any):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details
+
+
+def _parse_address(value: Any, name: str = "addr") -> str:
+    if isinstance(value, bool) or not isinstance(value, str) or not ADDRESS_RE.fullmatch(value):
+        raise AgentToolError(
+            "INVALID_ADDRESS",
+            f"{name} must be an unsigned 0x-prefixed hexadecimal string",
+            parameter=name,
+            value=value,
+        )
+    significant = value[2:].lstrip("0") or "0"
+    if len(significant) > 16:
+        raise AgentToolError(
+            "INVALID_ADDRESS",
+            f"{name} exceeds the x64 address range",
+            parameter=name,
+            value=value,
+        )
+    return _hex(int(significant, 16))
+
+
+def _parse_quantity(value: Any, name: str, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, str) or not QUANTITY_RE.fullmatch(value):
+        raise AgentToolError(
+            "INVALID_PARAM",
+            f"{name} must be an unsigned decimal or 0x-prefixed hexadecimal string",
+            parameter=name,
+            value=value,
+            minimum=str(lo),
+            maximum=str(hi),
+        )
+    hexadecimal = value.lower().startswith("0x")
+    digits = value[2:] if hexadecimal else value
+    significant = digits.lstrip("0") or "0"
+    max_digits = len(f"{hi:X}") if hexadecimal else len(str(hi))
+    if len(significant) > max_digits:
+        raise AgentToolError(
+            "INVALID_PARAM",
+            f"{name} must be between {lo} and {hi}",
+            parameter=name,
+            value=value,
+            minimum=str(lo),
+            maximum=str(hi),
+        )
+    parsed = int(significant, 16 if hexadecimal else 10)
+    if parsed < lo or parsed > hi:
+        raise AgentToolError(
+            "INVALID_PARAM",
+            f"{name} must be between {lo} and {hi}",
+            parameter=name,
+            value=value,
+            minimum=str(lo),
+            maximum=str(hi),
+        )
+    return parsed
+
+
+def _parse_bool(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    raise AgentToolError(
+        "INVALID_PARAM",
+        f"{name} must be a JSON boolean",
+        parameter=name,
+        value=value,
+    )
+
 def _ok(summary: str, **data: Any) -> dict[str, Any]:
     return {"ok": True, "data": {"summary": summary, **data}, "error": None}
 
 
 def _error(code: str, message: str, **extra: Any) -> dict[str, Any]:
-    return {"ok": False, "data": extra if extra else None, "error": {"code": code, "message": message}}
+    error: dict[str, Any] = {"code": code, "message": message}
+    if extra:
+        error["details"] = deepcopy(extra)
+    return {"ok": False, "data": extra if extra else None, "error": error}
+
+
+def _mutation_error(code: str, message: str, verification: dict[str, Any],
+                    *, partial: bool = False, warnings: list[str] | None = None,
+                    **data: Any) -> dict[str, Any]:
+    result = _error(code, message, **data)
+    result["verification"] = verification
+    result["limitations"] = {
+        "warnings": warnings or [],
+        "failed_sources": [],
+        "partial": partial,
+        "truncated": False,
+        "has_more": False,
+        "cursor": None,
+    }
+    return result
+
+
+def _finalize_tool_result(tool_name: str, requested: dict[str, Any],
+                          effective: dict[str, Any], result: dict[str, Any],
+                          context: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Add the public structured contract without removing legacy payload fields."""
+    if not isinstance(result, dict):
+        result = _error("INVALID_RESPONSE", "Agent Tool handler returned a non-object result")
+
+    ok = result.get("ok") is True
+    data = result.get("data")
+    if ok and not isinstance(data, dict):
+        result = _error("INVALID_RESPONSE", "Successful Agent Tool result must contain object data")
+        ok = False
+        data = result.get("data")
+    elif not ok and data is not None and not isinstance(data, dict):
+        data = {"details": data}
+        result["data"] = data
+
+    data_obj = data if isinstance(data, dict) else {}
+    if ok:
+        data_obj.setdefault("kind", tool_name)
+        result["data"] = data_obj
+
+    observations = result.get("observations")
+    if not isinstance(observations, list):
+        observations = data_obj.get("observations")
+    if not isinstance(observations, list):
+        observations = data_obj.get("evidence")
+    if not isinstance(observations, list):
+        observations = []
+    observations = [item for item in observations if isinstance(item, dict)]
+
+    derivations = result.get("derivations")
+    if not isinstance(derivations, list):
+        derivations = data_obj.get("derivations")
+    if not isinstance(derivations, list):
+        derivations = []
+    derivations = [item for item in derivations if isinstance(item, dict)]
+
+    signals = result.get("signals")
+    if not isinstance(signals, list):
+        signals = data_obj.get("signals")
+    if not isinstance(signals, list):
+        signals = []
+    signals = [item for item in signals if isinstance(item, dict)]
+
+    limitations = result.get("limitations")
+    if not isinstance(limitations, dict):
+        limitations = {}
+    warnings = limitations.get("warnings", data_obj.get("warnings", []))
+    failed_sources = limitations.get("failed_sources", data_obj.get("failed_sources", []))
+    limitations = {
+        "warnings": [str(item) for item in warnings] if isinstance(warnings, list) else [str(warnings)],
+        "failed_sources": [str(item) for item in failed_sources]
+        if isinstance(failed_sources, list) else [str(failed_sources)],
+        "partial": bool(limitations.get("partial", data_obj.get("partial", False))),
+        "truncated": bool(limitations.get("truncated", data_obj.get("truncated", False))),
+        "has_more": bool(limitations.get("has_more", data_obj.get("has_more", False))),
+        "cursor": (
+            str(limitations.get("cursor", data_obj.get("cursor")))
+            if limitations.get("cursor", data_obj.get("cursor")) is not None else None
+        ),
+    }
+
+    final_context = dict(context or {})
+    result_context = result.get("context")
+    if isinstance(result_context, dict):
+        final_context.update(result_context)
+    final_context.setdefault("observed_at", datetime.now(timezone.utc).isoformat())
+
+    error = result.get("error")
+    if ok:
+        error = None
+    elif not isinstance(error, dict):
+        error = {"code": "UNKNOWN_ERROR", "message": "Agent Tool failed without a typed error"}
+
+    verification = result.get("verification", data_obj.get("verification"))
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": ok,
+        "context": final_context,
+        "request": {
+            "tool": tool_name,
+            "requested": deepcopy(requested),
+            "effective": deepcopy(effective),
+        },
+        "data": result.get("data") if result.get("data") is not None else None,
+        "observations": observations,
+        "derivations": derivations,
+        "signals": signals,
+        "limitations": limitations,
+        "verification": verification if isinstance(verification, dict) else None,
+        "error": error,
+    }
 
 
 def _workflow_fields(findings: list[dict[str, Any]] | None = None,
@@ -48,7 +249,11 @@ def _workflow_fields(findings: list[dict[str, Any]] | None = None,
 def _require_paused(bridge: BridgeCall) -> dict | None:
     """Return None if debugger is paused, otherwise an error dict with actionable message."""
     r = get_debug_state(bridge)
+    if not r.get("ok"):
+        return _remap_bridge_error(r, "read debugger state")
     d = _raw_data(r)
+    if not isinstance(d, dict):
+        return _error("INVALID_RESPONSE", "read debugger state: bridge returned no state object")
     st = d.get("state") if isinstance(d, dict) else "unknown"
     if st == "paused":
         return None
@@ -64,35 +269,34 @@ def _remap_bridge_error(result: dict, op: str) -> dict:
     if result.get("ok"):
         return result
     err = result.get("error") or {}
+    if not isinstance(err, dict):
+        err = {"code": "BRIDGE_ERROR", "message": str(err)}
     msg = str(err.get("message") or "").lower()
     code = str(err.get("code") or "UNKNOWN_ERROR")
 
-    if any(kw in msg for kw in ("failed to read memory", "cannot read", "not readable")):
-        return _error("INVALID_ADDRESS", f"{op}: address not readable (invalid or protected)")
-    if "not found" in msg:
-        return _error("NOT_FOUND", f"{op}: not found")
-    if any(kw in msg for kw in ("timeout", "timed out")):
-        return _error("TOOL_TIMEOUT", f"{op}: timed out")
-    if "transport" in msg.lower() or "unavailable" in msg.lower():
-        return _error("BRIDGE_UNAVAILABLE", f"{op}: x64dbg bridge not reachable")
-    if "unknown method" in msg.lower():
-        return _error("UNKNOWN_TOOL", f"{op}: tool or command not recognized")
-    if "failed" in msg or "fail" in msg:
-        return _error("COMMAND_FAILED", f"{op}: bridge command failed — check parameters or debugger state")
+    if code not in {"BRIDGE_ERROR", "COMMAND_FAILED", "UNKNOWN_ERROR"}:
+        return _error(code, f"{op}: {err.get('message', 'unknown error')}", bridge_error=err)
 
-    return _error(code, f"{op}: {err.get('message', 'unknown error')}")
+    if any(kw in msg for kw in ("failed to read memory", "cannot read", "not readable")):
+        return _error("INVALID_ADDRESS", f"{op}: address not readable (invalid or protected)", bridge_error=err)
+    if "not found" in msg:
+        return _error("NOT_FOUND", f"{op}: not found", bridge_error=err)
+    if any(kw in msg for kw in ("timeout", "timed out")):
+        return _error("TOOL_TIMEOUT", f"{op}: timed out", bridge_error=err)
+    if "transport" in msg.lower() or "unavailable" in msg.lower():
+        return _error("BRIDGE_UNAVAILABLE", f"{op}: x64dbg bridge not reachable", bridge_error=err)
+    if "unknown method" in msg.lower():
+        return _error("UNKNOWN_TOOL", f"{op}: tool or command not recognized", bridge_error=err)
+    if "failed" in msg or "fail" in msg:
+        return _error("COMMAND_FAILED", f"{op}: bridge command failed - check parameters or debugger state", bridge_error=err)
+
+    return _error(code, f"{op}: {err.get('message', 'unknown error')}", bridge_error=err)
 
 
 def _int_arg(args: dict[str, Any], name: str, default: int, lo: int, hi: int) -> int:
-    v = args.get(name, default)
-    try:
-        if isinstance(v, str):
-            n = int(v, 0)
-        else:
-            n = int(v)
-    except (TypeError, ValueError):
-        n = default
-    return max(lo, min(hi, n))
+    if name not in args:
+        return default
+    return _parse_quantity(args[name], name, lo, hi)
 
 
 def _count_value(value: Any, default: int = 0) -> int:
@@ -111,12 +315,9 @@ def _count_value(value: Any, default: int = 0) -> int:
 
 
 def _bool_arg(args: dict[str, Any], name: str, default: bool) -> bool:
-    v = args.get(name, default)
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, str):
-        return v.strip().lower() in {"1", "true", "yes", "on"}
-    return bool(v)
+    if name not in args:
+        return default
+    return _parse_bool(args[name], name)
 
 
 def _str_arg(args: dict[str, Any], name: str, default: str = "") -> str:
@@ -140,14 +341,22 @@ def _state_text(result: dict) -> str:
 
 
 def _addr_to_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
     if isinstance(value, int):
+        if value < 0 or value > MAX_X64_ADDRESS:
+            return None
         return value
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not ADDRESS_RE.fullmatch(value):
         return None
-    try:
-        return int(value.strip(), 16)
-    except ValueError:
-        return None
+    parsed = int(value, 16)
+    return parsed if parsed <= MAX_X64_ADDRESS else None
+
+
+def _addresses_equal(left: Any, right: Any) -> bool:
+    left_value = _addr_to_int(left)
+    right_value = _addr_to_int(right)
+    return left_value is not None and left_value == right_value
 
 
 MAX_MEMORY_CHUNK = 64 * 1024
@@ -415,7 +624,9 @@ def _write_memory_checked(bridge: BridgeCall, addr: str, data: bytes | str, op: 
     written = None
     data_obj = _raw_data(result)
     if isinstance(data_obj, dict):
-        written = _addr_to_int(data_obj.get("written"))
+        written = _count_value(data_obj.get("written"), default=-1)
+        if written < 0:
+            written = None
     if written is not None and written != expected:
         return _error("WRITE_FAILED", f"{op}: expected to write {expected} byte(s), wrote {written}")
     return None
@@ -1101,18 +1312,36 @@ _undo_history: list[dict[str, Any]] = []
 
 
 def _save_undo(addr: str, original_bytes: str):
-    _undo_history.append({"addr": addr, "bytes": original_bytes})
+    canonical = _parse_address(addr)
+    _undo_history.append({"addr": canonical, "bytes": original_bytes})
 
 
-def _pop_undo(addr: str | None = None) -> dict[str, Any] | None:
+def _peek_undo(addr: str | None = None) -> tuple[int, dict[str, Any]] | None:
     if not _undo_history:
         return None
     if addr is None:
-        return _undo_history.pop()
-    for i in range(len(_undo_history) - 1, -1, -1):
-        if _undo_history[i]["addr"] == addr:
-            return _undo_history.pop(i)
+        index = len(_undo_history) - 1
+        return index, _undo_history[index]
+    target = _addr_to_int(addr)
+    for index in range(len(_undo_history) - 1, -1, -1):
+        if target is not None and _addr_to_int(_undo_history[index].get("addr")) == target:
+            return index, _undo_history[index]
     return None
+
+
+def _remove_undo(index: int, entry: dict[str, Any]) -> bool:
+    if 0 <= index < len(_undo_history) and _undo_history[index] is entry:
+        _undo_history.pop(index)
+        return True
+    return False
+
+
+def _pop_undo(addr: str | None = None) -> dict[str, Any] | None:
+    found = _peek_undo(addr)
+    if not found:
+        return None
+    index, entry = found
+    return _undo_history.pop(index)
 
 
 __all__ = [name for name in globals() if not name.startswith("__")]

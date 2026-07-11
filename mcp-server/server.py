@@ -22,6 +22,14 @@ BROKER_SESSIONS: dict[str, dict[str, Any]] = {}
 BROKER_WEB_ROOT: Path | None = None
 BROKER_STALE_AFTER_SECONDS = 30
 
+SERVER_INSTRUCTIONS = (
+    "Confirm the debuggee target identity before reporting debugger facts. "
+    "Treat observations as direct facts, derivations as reproducible calculations, and signals as rule matches only. "
+    "Check limitations and failed_sources before claiming that a search or collection is empty or complete. "
+    "Obtain user authorization before mutations, execution, stepping, or breakpoint changes. "
+    "Report a mutation as successful only when verification.matched is true and include before, requested, and observed values."
+)
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -445,22 +453,33 @@ async def _rpc_proxy_route(request):
     return Response(raw, media_type="application/json")
 
 
+def _make_call_tool_result(result: dict[str, Any]):
+    """Return native structured MCP content with a JSON text compatibility rendering."""
+    from mcp.types import CallToolResult, TextContent
+
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))],
+        structuredContent=result,
+        isError=result.get("ok") is not True,
+    )
+
+
 def _create_broker_mcp_server():
     from mcp.server import Server
-    from mcp.types import TextContent, Tool
+    from mcp.types import CallToolResult, Tool
 
     from agent_tools import get_tools, execute_agent_tool
 
-    server = Server("x64dbg-mcp")
+    server = Server("x64dbg-mcp", instructions=SERVER_INSTRUCTIONS)
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
         return get_tools()
 
-    @server.call_tool()
-    async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+    @server.call_tool(validate_input=False)
+    async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         result = execute_agent_tool(name, arguments, _call_bridge_tool)
-        return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+        return _make_call_tool_result(result)
 
     return server
 
@@ -522,35 +541,28 @@ def run_broker(argv: list[str]) -> None:
 async def run_mcp() -> None:
     from mcp.server import Server
     from mcp.server.stdio import stdio_server
-    from mcp.types import TextContent, Tool
+    from mcp.types import CallToolResult, Tool
 
     from bridge_client import BridgeClient
-    from agent_tools import get_tools, execute_agent_tool
+    from agent_tools import get_tools, execute_agent_tool, make_agent_error
 
     bridge = BridgeClient()
-    server = Server("x64dbg-mcp")
+    server = Server("x64dbg-mcp", instructions=SERVER_INSTRUCTIONS)
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
         return get_tools()
 
-    @server.call_tool()
-    async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+    @server.call_tool(validate_input=False)
+    async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         if not bridge.is_connected():
             if not bridge.connect():
                 message = bridge.last_error or "Cannot connect to x64dbg HTTP bridge."
-                return [TextContent(type="text",
-                    text=json.dumps({
-                        "ok": False,
-                        "data": None,
-                        "error": {
-                            "code": "BRIDGE_UNAVAILABLE",
-                            "message": message,
-                        },
-                    }, indent=2))]
+                result = make_agent_error(name, arguments, "BRIDGE_UNAVAILABLE", message)
+                return _make_call_tool_result(result)
 
         result = execute_agent_tool(name, arguments, bridge.call)
-        return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+        return _make_call_tool_result(result)
 
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
