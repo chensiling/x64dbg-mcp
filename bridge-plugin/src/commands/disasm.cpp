@@ -303,8 +303,8 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
             if(isMemory)
             {
                 json_object_set_new(operand, "effective_address", addr_json(argument->value));
-                size_t memoryWidth = !hasMemoryOperand && (basicinfo.type & TYPE_MEMORY) != 0 ?
-                    size_t(basicinfo.memory.size) : 0;
+                size_t memoryWidth = select_memory_read_width(
+                    true, !hasMemoryOperand, size_t(basicinfo.memory.size));
                 json_t* memoryRead = build_memory_read_fact(argument->value, memoryWidth);
                 json_object_set_new(operand, "read", memoryRead);
                 if(!hasMemoryOperand)
@@ -333,6 +333,7 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
             json_object_set_new(memory, "expression", json_string(basicinfo.memory.mnemonic));
             json_object_set_new(memory, "displacement_or_address", addr_json(basicinfo.memory.value));
             json_object_set_new(memory, "size", addr_json(duint(basicinfo.memory.size)));
+            json_object_set_new(memory, "has_displacement_metadata", json_boolean((basicinfo.type & TYPE_MEMORY) != 0));
             if(hasMemoryOperand)
             {
                 json_object_set_new(memory, "effective_address", addr_json(memoryEffectiveAddress));

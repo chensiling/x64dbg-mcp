@@ -22,6 +22,7 @@
 #include "address_parser.h"
 #include "instruction_facts.h"
 #include "context_guard.h"
+#include "memory_width.h"
 
 // ---------------------------------------------------------------------------
 // Global state
