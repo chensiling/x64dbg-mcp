@@ -9,11 +9,8 @@ void handle_read_memory(json_t* req, json_t* params, json_t** out_resp)
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
     duint size = 256;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "read_memory requires addr (0x hex string)");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
     if(!get_int_param(params, "size", 256, &size) || size < 1)
     {
         *out_resp = build_error_response(id, "read_memory size must be a positive string integer");
@@ -48,9 +45,11 @@ void handle_write_memory(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr) || !json_is_string(json_object_get(params, "data")))
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
+        return;
+    if(!json_is_string(json_object_get(params, "data")))
     {
-        *out_resp = build_error_response(id, "write_memory requires addr (0x hex string) and data (hex string)");
+        *out_resp = build_error_response_code(id, "INVALID_PARAM", "write_memory requires data (hex string)");
         return;
     }
     const char* hex = json_string_value(json_object_get(params, "data"));

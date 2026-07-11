@@ -198,11 +198,8 @@ void handle_set_breakpoint(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "set_breakpoint requires addr (hex string)");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
     const char* type_str = json_string_value(json_object_get(params, "type"));
     if(!type_str) type_str = "normal";
 
@@ -247,11 +244,8 @@ void handle_delete_breakpoint(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "delete_breakpoint requires addr (hex string)");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
 
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "bc %llX", (unsigned long long)addr);
@@ -271,11 +265,8 @@ void handle_toggle_breakpoint(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "toggle_breakpoint requires addr (hex string)");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
 
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "bptoggle %llX", (unsigned long long)addr);
@@ -299,11 +290,8 @@ void handle_get_breakpoint_condition(json_t* req, json_t* params, json_t** out_r
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "get_breakpoint_condition requires addr");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
 
     BPXTYPE requestedType = bp_none;
     char error[256] = {0};
@@ -334,11 +322,8 @@ void handle_set_breakpoint_condition(json_t* req, json_t* params, json_t** out_r
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "set_breakpoint_condition requires addr");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
 
     BPXTYPE requestedType = bp_none;
     char error[256] = {0};
@@ -394,11 +379,8 @@ void handle_clear_breakpoint_condition(json_t* req, json_t* params, json_t** out
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "clear_breakpoint_condition requires addr");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
 
     BPXTYPE requestedType = bp_none;
     char error[256] = {0};

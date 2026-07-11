@@ -8,11 +8,8 @@ void handle_get_label(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "get_label requires addr (hex string)");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
 
     char label[MAX_LABEL_SIZE] = {0};
     bool ok = DbgGetLabelAt(addr, SEG_DEFAULT, label);
@@ -28,10 +25,11 @@ void handle_set_label(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr) ||
-       !json_is_string(json_object_get(params, "label")))
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
+        return;
+    if(!json_is_string(json_object_get(params, "label")))
     {
-        *out_resp = build_error_response(id, "set_label requires addr (hex string) and label (string)");
+        *out_resp = build_error_response_code(id, "INVALID_PARAM", "set_label requires label (string)");
         return;
     }
     const char* label = json_string_value(json_object_get(params, "label"));
@@ -51,11 +49,8 @@ void handle_get_comment(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "get_comment requires addr (hex string)");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
 
     char comment[MAX_COMMENT_SIZE] = {0};
     bool ok = DbgGetCommentAt(addr, comment);
@@ -71,10 +66,11 @@ void handle_set_comment(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr) ||
-       !json_is_string(json_object_get(params, "comment")))
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
+        return;
+    if(!json_is_string(json_object_get(params, "comment")))
     {
-        *out_resp = build_error_response(id, "set_comment requires addr (hex string) and comment (string)");
+        *out_resp = build_error_response_code(id, "INVALID_PARAM", "set_comment requires comment (string)");
         return;
     }
     const char* comment = json_string_value(json_object_get(params, "comment"));

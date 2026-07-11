@@ -19,6 +19,10 @@
 #include "_scriptapi_symbol.h"
 #include "jansson.h"
 #include "protocol.h"
+#include "address_parser.h"
+#include "instruction_facts.h"
+#include "context_guard.h"
+#include "memory_width.h"
 
 // ---------------------------------------------------------------------------
 // Global state
@@ -69,6 +73,7 @@ void hex_encode(const unsigned char* data, size_t len, char* out);
 size_t hex_decode(const char* hex, unsigned char* out);
 void log_msg(const char* format, ...);
 bool get_addr_param(json_t* params, const char* key, duint* out);
+bool require_addr_param(json_t* params, const char* key, const char* id, duint* out, json_t** out_resp);
 bool get_int_param(json_t* params, const char* key, duint defaultVal, duint* out);
 json_t* addr_json(duint value);
 json_t* json_string_safe(const char* value);
@@ -81,6 +86,8 @@ json_t* build_error_response(const char* id, const char* msg);
 // Debug state helpers (src/commands/debug.cpp)
 // ---------------------------------------------------------------------------
 const char* get_debug_state_string();
+bool build_debug_context(json_t** outContext);
+void mcp_debug_callback(CBTYPE cbType, void* callbackInfo);
 
 // ---------------------------------------------------------------------------
 // Breakpoint helpers (src/commands/breakpoints.cpp)

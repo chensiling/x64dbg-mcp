@@ -4,9 +4,19 @@ void handle_get_symbols(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint base = 0;
-    if(!get_addr_param(params, "module_base", &base))
+    if(!require_addr_param(params, "module_base", id, &base, out_resp))
+        return;
+
+    const DBGFUNCTIONS* funcs = DbgFunctions();
+    if(!funcs || !funcs->ModBaseFromAddr)
     {
-        *out_resp = build_error_response(id, "get_symbols requires module_base (hex string)");
+        *out_resp = build_error_response_code(id, "UNAVAILABLE", "module lookup API is unavailable");
+        return;
+    }
+    duint resolvedBase = funcs->ModBaseFromAddr(base);
+    if(!resolvedBase)
+    {
+        *out_resp = build_error_response_code(id, "NOT_FOUND", "module not found for module_base");
         return;
     }
 
@@ -15,7 +25,7 @@ void handle_get_symbols(json_t* req, json_t* params, json_t** out_resp)
         json_t* symbols;
     } ctx = { json_array() };
 
-    DbgSymbolEnum(base, [](const SYMBOLPTR* sym, void* user) -> bool {
+    bool enumOk = DbgSymbolEnum(resolvedBase, [](const SYMBOLPTR* sym, void* user) -> bool {
         struct symbol_context* c = (struct symbol_context*)user;
         SYMBOLINFO info = {0};
         DbgGetSymbolInfo(sym, &info);
@@ -42,9 +52,15 @@ void handle_get_symbols(json_t* req, json_t* params, json_t** out_resp)
         json_array_append_new(c->symbols, s);
         return true;
     }, &ctx);
+    if(!enumOk)
+    {
+        json_decref(ctx.symbols);
+        *out_resp = build_error_response_code(id, "SOURCE_FAILED", "failed to enumerate module symbols");
+        return;
+    }
 
     json_t* data = json_object();
-    json_object_set_new(data, "module_base", addr_json(base));
+    json_object_set_new(data, "module_base", addr_json(resolvedBase));
     json_object_set_new(data, "symbols", ctx.symbols);
     *out_resp = build_value_response(id, data);
 }
@@ -53,11 +69,8 @@ void handle_get_function_info(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "get_function_info requires addr (hex string)");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
 
     duint start = 0, end = 0;
     bool ok = DbgFunctionGet(addr, &start, &end);
@@ -77,11 +90,8 @@ void handle_get_xrefs(json_t* req, json_t* params, json_t** out_resp)
 {
     const char* id = json_string_value(json_object_get(req, "id"));
     duint addr = 0;
-    if(!get_addr_param(params, "addr", &addr))
-    {
-        *out_resp = build_error_response(id, "get_xrefs requires addr (hex string)");
+    if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    }
 
     XREF_INFO xrefInfo = {0};
     bool ok = DbgXrefGet(addr, &xrefInfo);
