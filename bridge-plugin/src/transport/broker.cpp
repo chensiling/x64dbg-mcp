@@ -9,6 +9,7 @@
 #define BROKER_START_TIMEOUT_MS 5000
 
 static owned_handle g_brokerJob = {NULL};
+static emergency_handle g_emergencyBroker = {NULL};
 static SRWLOCK g_brokerLock = SRWLOCK_INIT;
 static broker_action_gate g_brokerActionGate = {SRWLOCK_INIT, 0, 0};
 static DWORD g_brokerPid = 0;
@@ -20,6 +21,9 @@ static char g_brokerInstanceId[33] = {0};
 static volatile LONG g_conflictLogged = 0;
 static volatile LONG g_conflictDialogShown = 0;
 static volatile LONG g_downLogged = 0;
+static volatile LONG g_hardBrokerTerminationIssued = 0;
+static volatile LONG g_emergencyBrokerTerminationIssued = 0;
+static volatile LONG g_hardBrokerJobClosed = 0;
 
 static HANDLE load_broker_job()
 {
@@ -59,6 +63,10 @@ void commit_broker_action_stop()
 void reset_broker_action_stop()
 {
     broker_reset_stop_transaction(&g_brokerActionGate);
+    emergency_handle_reset(&g_emergencyBroker);
+    InterlockedExchange(&g_hardBrokerTerminationIssued, 0);
+    InterlockedExchange(&g_emergencyBrokerTerminationIssued, 0);
+    InterlockedExchange(&g_hardBrokerJobClosed, 0);
 }
 
 void get_target_hint(char* out, size_t outSize)
@@ -781,6 +789,7 @@ static void transition_runtime_broker_conflict()
     bool firstNotification = lifecycle_transition_runtime_conflict(&g_mcpRunning, &g_running,
         &g_sessionRegistered, g_hStopEvent, &g_conflictLogged);
     interrupt_http_clients();
+    release_http_listener_for_cleanup_until(GetTickCount64() + 1000);
     if(firstNotification)
         log_broker_conflict();
 }
@@ -790,6 +799,11 @@ struct launch_broker_action_context
     char* command;
     char* environment;
     PROCESS_INFORMATION process;
+    HANDLE emergencyDuplicate;
+    bool emergencyPublished;
+    bool cleanupOwnsEmergency;
+    bool mainPublished;
+    bool jobAssigned;
 };
 
 static bool create_broker_process(void* rawContext)
@@ -815,10 +829,40 @@ static bool assign_broker_job(void* rawContext)
 {
     launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
     HANDLE job = load_broker_job();
-    if(!job || !AssignProcessToJobObject(job, context->process.hProcess))
+    HANDLE jobDuplicate = NULL;
+    if(!job || !DuplicateHandle(GetCurrentProcess(), job, GetCurrentProcess(), &jobDuplicate,
+        0, FALSE, DUPLICATE_SAME_ACCESS))
     {
-        DWORD error = GetLastError();
+        log_msg("[MCP Bridge] Broker startup failed: unable to retain the owned Job handle (error %lu)", GetLastError());
+        return false;
+    }
+    bool assigned = AssignProcessToJobObject(jobDuplicate, context->process.hProcess) != FALSE;
+    DWORD error = assigned ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(jobDuplicate);
+    if(!assigned)
+    {
         log_msg("[MCP Bridge] Broker startup failed: AssignProcessToJobObject error %lu", error);
+        return false;
+    }
+    context->jobAssigned = true;
+    return true;
+}
+
+static bool publish_emergency_broker_process(void* rawContext)
+{
+    launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
+    HANDLE duplicate = NULL;
+    if(!context->process.hProcess || !DuplicateHandle(GetCurrentProcess(), context->process.hProcess,
+        GetCurrentProcess(), &duplicate, PROCESS_TERMINATE | SYNCHRONIZE, FALSE, 0))
+    {
+        log_msg("[MCP Bridge] Broker startup failed: unable to retain emergency child ownership (error %lu)", GetLastError());
+        return false;
+    }
+    context->emergencyDuplicate = duplicate;
+    context->emergencyPublished = emergency_handle_publish(&g_emergencyBroker, duplicate);
+    if(!context->emergencyPublished)
+    {
+        context->emergencyDuplicate = NULL;
         return false;
     }
     return true;
@@ -827,6 +871,8 @@ static bool assign_broker_job(void* rawContext)
 static bool resume_broker_process(void* rawContext)
 {
     launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
+    if(broker_stop_requested())
+        return false;
     if(ResumeThread(context->process.hThread) == (DWORD)-1)
     {
         DWORD error = GetLastError();
@@ -839,10 +885,29 @@ static bool resume_broker_process(void* rawContext)
 static bool publish_broker_process(void* rawContext)
 {
     launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
-    if(g_hBrokerProcess)
+    if(broker_stop_requested() || g_hBrokerProcess)
         return false;
     g_hBrokerProcess = context->process.hProcess;
     g_brokerPid = context->process.dwProcessId;
+    context->mainPublished = true;
+
+    emergency_handle_retract_result retracted = emergency_handle_retract(
+        &g_emergencyBroker, context->emergencyDuplicate);
+    if(retracted != EMERGENCY_HANDLE_RETRACTED)
+    {
+        if(retracted == EMERGENCY_HANDLE_MISMATCH)
+            CloseHandle(context->emergencyDuplicate);
+        context->emergencyPublished = false;
+        context->emergencyDuplicate = NULL;
+        context->cleanupOwnsEmergency = retracted == EMERGENCY_HANDLE_SEALED;
+        return false;
+    }
+    CloseHandle(context->emergencyDuplicate);
+    context->emergencyDuplicate = NULL;
+    context->emergencyPublished = false;
+    if(broker_stop_requested())
+        return false;
+
     CloseHandle(context->process.hThread);
     context->process.hThread = NULL;
     context->process.hProcess = NULL;
@@ -852,9 +917,33 @@ static bool publish_broker_process(void* rawContext)
 static void rollback_broker_process(void* rawContext)
 {
     launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
+    if(context->emergencyPublished && context->emergencyDuplicate)
+    {
+        emergency_handle_retract_result retracted = emergency_handle_retract(
+            &g_emergencyBroker, context->emergencyDuplicate);
+        if(retracted == EMERGENCY_HANDLE_RETRACTED)
+            CloseHandle(context->emergencyDuplicate);
+        else if(retracted == EMERGENCY_HANDLE_SEALED)
+            context->cleanupOwnsEmergency = true;
+        else
+            CloseHandle(context->emergencyDuplicate);
+        context->emergencyDuplicate = NULL;
+        context->emergencyPublished = false;
+    }
+    if(context->mainPublished && g_hBrokerProcess == context->process.hProcess)
+    {
+        g_hBrokerProcess = NULL;
+        g_brokerPid = 0;
+        g_brokerInstanceId[0] = '\0';
+        context->mainPublished = false;
+    }
     if(context->process.hProcess)
     {
-        if(WaitForSingleObject(context->process.hProcess, 0) == WAIT_TIMEOUT)
+        bool hardTerminationCoversChild =
+            (context->cleanupOwnsEmergency &&
+                InterlockedCompareExchange(&g_emergencyBrokerTerminationIssued, 0, 0)) ||
+            (context->jobAssigned && InterlockedCompareExchange(&g_hardBrokerJobClosed, 0, 0));
+        if(!hardTerminationCoversChild && WaitForSingleObject(context->process.hProcess, 0) == WAIT_TIMEOUT)
             TerminateProcess(context->process.hProcess, 1);
         CloseHandle(context->process.hProcess);
         context->process.hProcess = NULL;
@@ -904,10 +993,11 @@ static broker_start_result launch_owned_broker_locked(const char* host, unsigned
         return BROKER_START_FAILED;
     }
 
-    launch_broker_action_context actionContext = {cmd, environment, {0}};
+    launch_broker_action_context actionContext = {cmd, environment, {0}, NULL, false, false, false, false};
     broker_launch_transaction transaction = {
         &actionContext,
         create_broker_process,
+        publish_emergency_broker_process,
         assign_broker_job,
         resume_broker_process,
         publish_broker_process,
@@ -1087,8 +1177,11 @@ static bool force_shutdown_broker_action(void* context)
     (void)context;
     if(g_hBrokerProcess)
     {
-        if(WaitForSingleObject(g_hBrokerProcess, 0) == WAIT_TIMEOUT)
+        if(WaitForSingleObject(g_hBrokerProcess, 0) == WAIT_TIMEOUT &&
+            !InterlockedCompareExchange(&g_hardBrokerTerminationIssued, 0, 0))
+        {
             TerminateProcess(g_hBrokerProcess, 1);
+        }
         CloseHandle(g_hBrokerProcess);
         g_hBrokerProcess = NULL;
         g_brokerPid = 0;
@@ -1113,10 +1206,30 @@ void force_shutdown_owned_broker_after_watchdog()
 
 bool release_owned_broker_job_for_cleanup()
 {
-    if(!broker_action_gate_stop_committed(&g_brokerActionGate))
-        return false;
     HANDLE job = take_broker_job();
-    return !job || CloseHandle(job) != FALSE;
+    bool closed = !job || CloseHandle(job) != FALSE;
+    if(job && closed)
+    {
+        InterlockedExchange(&g_hardBrokerJobClosed, 1);
+        InterlockedExchange(&g_hardBrokerTerminationIssued, 1);
+    }
+    return closed;
+}
+
+bool release_emergency_broker_for_cleanup()
+{
+    HANDLE emergency = emergency_handle_seal_take(&g_emergencyBroker);
+    if(!emergency)
+        return true;
+    if(WaitForSingleObject(emergency, 0) == WAIT_TIMEOUT)
+    {
+        if(TerminateProcess(emergency, 1))
+        {
+            InterlockedExchange(&g_emergencyBrokerTerminationIssued, 1);
+            InterlockedExchange(&g_hardBrokerTerminationIssued, 1);
+        }
+    }
+    return CloseHandle(emergency) != FALSE;
 }
 
 void notify_broker_down_once()

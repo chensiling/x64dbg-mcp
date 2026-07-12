@@ -85,12 +85,14 @@ static bool try_joined_graceful_cleanup_until(void* context, ULONGLONG deadline)
 static bool release_deadline_owned_resources(void* rawContext)
 {
     (void)rawContext;
-    bool listenerReleased = release_http_listener_for_cleanup();
+    bool listenerReleased = seal_http_listener_for_cleanup();
+    bool emergencyReleased = release_emergency_broker_for_cleanup();
     bool jobReleased = release_owned_broker_job_for_cleanup();
+    bool metadataCleared = clear_http_listener_metadata_until(g_unloadDeadline);
     InterlockedExchange(&g_sessionRegistered, 0);
     g_httpPort = 0;
     delete_instance_file();
-    return listenerReleased && jobReleased;
+    return listenerReleased && emergencyReleased && jobReleased && metadataCleared;
 }
 
 static void signal_deadline_owned_resources_released(void* rawContext)
@@ -118,10 +120,19 @@ static void release_plugin_owned_resources(void* rawContext)
 static void drain_plugin_workers(void* rawContext)
 {
     plugin_cleanup_context* context = (plugin_cleanup_context*)rawContext;
-    if(!context->hardResult.ownedResourcesReleased)
+    if(!context->hardResult.stopCommitted)
     {
         commit_broker_action_stop();
-        release_deadline_owned_resources(context);
+        context->hardResult.stopCommitted = true;
+    }
+    if(!context->hardResult.ownedResourcesReleased)
+    {
+        release_http_listener_for_cleanup();
+        release_emergency_broker_for_cleanup();
+        release_owned_broker_job_for_cleanup();
+        InterlockedExchange(&g_sessionRegistered, 0);
+        g_httpPort = 0;
+        delete_instance_file();
         signal_cleanup_complete(context);
     }
 
@@ -245,6 +256,11 @@ static void start_mcp_server_locked()
         log_msg("[MCP Bridge] MCP startup rejected: cleanup in progress; retry Start after the previous workers drain");
         return;
     }
+    if(!reset_http_listener_for_start())
+    {
+        log_msg("[MCP Bridge] MCP startup rejected: cleanup in progress; retry Start after the previous listener drains");
+        return;
+    }
     reset_broker_action_stop();
     if(InterlockedCompareExchange(&g_mcpRunning, 1, 0) != 0)
     {
@@ -361,8 +377,10 @@ static bool stop_mcp_server_locked(bool unregisterSession)
     if(g_hStopEvent)
         SetEvent(g_hStopEvent);
     interrupt_http_clients();
+    unsigned short stoppedPort = g_httpPort;
+    bool listenerReleased = release_http_listener_for_cleanup_until(stopDeadline);
 
-    bool quiescent = true;
+    bool quiescent = listenerReleased;
     if(!commit_broker_action_stop_until(stopDeadline))
     {
         log_msg("[MCP Bridge] Broker recovery action did not stop within the teardown deadline");
@@ -388,7 +406,7 @@ static bool stop_mcp_server_locked(bool unregisterSession)
     if(unregisterSession && watchdogStopped && InterlockedCompareExchange(&g_sessionRegistered, 0, 0))
     {
         char pluginId[64] = {0};
-        snprintf(pluginId, sizeof(pluginId), "%lu:%u", GetCurrentProcessId(), (unsigned int)g_httpPort);
+        snprintf(pluginId, sizeof(pluginId), "%lu:%u", GetCurrentProcessId(), (unsigned int)stoppedPort);
         json_t* root = json_object();
         json_object_set_new(root, "plugin_id", json_string(pluginId));
         char* body = json_dumps(root, JSON_COMPACT);
@@ -469,6 +487,8 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     strncpy(initStruct->pluginName, "MCP Bridge Plugin", 256);
     g_pluginHandle = initStruct->pluginHandle;
     if(!initialize_cleanup_coordinator())
+        return false;
+    if(!initialize_http_listener_admission())
         return false;
     return true;
 }

@@ -24,11 +24,13 @@ C++, consumed by Python, and required by both startup reuse and shutdown.
    process actions. It attempts joined graceful shutdown, but a deadline
    fallback closes the listener and kill-on-close Job before any unbounded
    thread drain.
-6. Process termination closes the last Job Object handle and ends the child
+6. Immediate stop request and emergency owned-child state let the hard phase
+   release the broker and a sealed listener even when final gate commit misses.
+7. Process termination closes the last Job Object handle and ends the child
    even when `plugstop` cannot execute.
-7. A cleanup coordinator retains the DLL only for an in-flight x64dbg SDK call;
+8. A cleanup coordinator retains the DLL only for an in-flight x64dbg SDK call;
    physical unload is deferred without retaining the broker, Job, or port.
-8. The build copies the changed Python server and tests the package entry point,
+9. The build copies the changed Python server and tests the package entry point,
    not a mock broker implementation.
 
 ## Delivery Order

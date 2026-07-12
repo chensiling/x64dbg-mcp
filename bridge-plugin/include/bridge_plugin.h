@@ -33,6 +33,8 @@
 #include "deferred_cleanup.h"
 #include "owned_listener.h"
 #include "owned_handle.h"
+#include "emergency_handle.h"
+#include "listener_admission.h"
 
 // ---------------------------------------------------------------------------
 // Global state
@@ -178,7 +180,12 @@ void interrupt_http_clients();
 bool http_clients_quiescent();
 bool wait_for_http_clients(DWORD timeoutMs);
 void cleanup_http_transport();
+bool initialize_http_listener_admission();
+bool reset_http_listener_for_start();
+bool seal_http_listener_for_cleanup();
+bool clear_http_listener_metadata_until(ULONGLONG deadline);
 bool release_http_listener_for_cleanup();
+bool release_http_listener_for_cleanup_until(ULONGLONG deadline);
 
 // ---------------------------------------------------------------------------
 // Broker management (src/transport/broker.cpp)
@@ -206,6 +213,7 @@ void reset_broker_action_stop();
 bool shutdown_owned_broker_until(ULONGLONG deadline);
 void force_shutdown_owned_broker_after_watchdog();
 bool release_owned_broker_job_for_cleanup();
+bool release_emergency_broker_for_cleanup();
 void notify_broker_down_once();
 void reset_broker_notifications();
 void register_or_unregister_session();

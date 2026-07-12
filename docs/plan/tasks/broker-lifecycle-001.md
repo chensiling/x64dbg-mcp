@@ -46,6 +46,10 @@ when the configured broker port is occupied.
   `TerminateThread`, and never delays broker/Job/port release.
 - Prove no infinite operation, action, watchdog, HTTP, or worker wait occurs
   before the deadline fallback closes the listener and Job Object.
+- Force final action-gate commit to miss and prove emergency owned-child and
+  sealed-listener cleanup still releases the port by the original deadline.
+- Interleave listener admission with cleanup and prove a late publish fails,
+  closes its local socket, and cannot recreate the instance file or port state.
 - Live-test menu stop/restart, normal exit, forced exit, port conflict, fake
   health, second owner, launch race, and graceful-shutdown timeout.
 - Require the conflict message to name both `config.json` and the Agent/Codex

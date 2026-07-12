@@ -26,9 +26,6 @@ bool deadline_cleanup_run(const deadline_cleanup_plan* plan, deadline_cleanup_re
     else
         result->stopCommitted = plan->commitStopUntil(plan->context, commitDeadline);
 
-    if(!result->stopCommitted)
-        return false;
-
     if(!plan->releaseOwnedResources(plan->context))
         return false;
     result->ownedResourcesReleased = true;

@@ -61,6 +61,8 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         cls.action_gate = (ROOT / "bridge-plugin/src/common/broker_action_gate.cpp").read_text(encoding="utf-8")
         cls.transactions = (ROOT / "bridge-plugin/src/common/broker_action_transactions.cpp").read_text(encoding="utf-8")
         cls.deadline_cleanup = (ROOT / "bridge-plugin/src/common/deadline_cleanup.cpp").read_text(encoding="utf-8")
+        cls.emergency = (ROOT / "bridge-plugin/src/common/emergency_handle.cpp").read_text(encoding="utf-8")
+        cls.listener_admission = (ROOT / "bridge-plugin/src/common/listener_admission.cpp").read_text(encoding="utf-8")
         cls.deferred = (ROOT / "bridge-plugin/src/common/deferred_cleanup.cpp").read_text(encoding="utf-8")
         cls.http = (ROOT / "bridge-plugin/src/transport/http_server.cpp").read_text(encoding="utf-8")
         cls.owned_handle = (ROOT / "bridge-plugin/src/common/owned_handle.cpp").read_text(encoding="utf-8")
@@ -122,10 +124,21 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         assign = _function_body(self.broker, "static bool assign_broker_job")
         resume = _function_body(self.broker, "static bool resume_broker_process")
         publish = _function_body(self.broker, "static bool publish_broker_process")
+        emergency_publish = _function_body(self.broker, "static bool publish_emergency_broker_process")
         self.assertIn("CreateProcessA", create)
         self.assertIn("AssignProcessToJobObject", assign)
         self.assertIn("ResumeThread", resume)
         self.assertIn("g_hBrokerProcess = context->process.hProcess", publish)
+        self.assertIn("DuplicateHandle", emergency_publish)
+        self.assertIn("emergency_handle_publish(&g_emergencyBroker", emergency_publish)
+        self.assertIn("broker_stop_requested()", resume)
+        self.assertIn("broker_stop_requested()", publish)
+        rollback = _function_body(self.broker, "static void rollback_broker_process")
+        self.assertIn("EMERGENCY_HANDLE_MISMATCH", publish)
+        self.assertIn("CloseHandle(context->emergencyDuplicate)", publish)
+        self.assertIn("CloseHandle(context->emergencyDuplicate)", rollback)
+        self.assertIn("context->cleanupOwnsEmergency &&", rollback)
+        self.assertIn(")) ||\n            (context->jobAssigned && InterlockedCompareExchange(&g_hardBrokerJobClosed", rollback)
         launch = _function_body(self.broker, "static broker_start_result launch_owned_broker_locked")
         self.assertIn("broker_run_launch_transaction(&g_brokerActionGate", launch)
 
@@ -146,9 +159,9 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         retained_run = _function_body(self.transactions, "static bool run_retained")
         self.assertIn("broker_action_gate_run(gate, run_launch", launch_wrapper)
         self.assertIn("broker_action_gate_run(gate, run_retained", retained_wrapper)
-        for stage in ("create", "assignJob", "resume", "publish", "rollback"):
+        for stage in ("create", "publishEmergency", "assignJob", "resume", "publish", "rollback"):
             self.assertIn(stage, launch_run)
-        self.assertIn("broker_action_gate_stop_requested", launch_run)
+        self.assertGreaterEqual(launch_run.count("broker_action_gate_stop_requested"), 3)
         for stage in ("probe", "terminate", "close", "replace"):
             self.assertIn(stage, retained_run)
         self.assertIn("broker_action_gate_stop_requested", retained_run)
@@ -158,9 +171,10 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         self.assertIn("AcquireSRWLockExclusive(&gate->lock)", run)
         self.assertIn("stopRequested", run)
         self.assertIn("acquire_until(&gate->lock", stop)
-        self.assertEqual(self.broker.count("TerminateProcess("), 4)
+        self.assertEqual(self.broker.count("TerminateProcess("), 5)
 
         for production_file in ("broker_action_transactions.cpp", "deadline_cleanup.cpp",
+                                "emergency_handle.cpp", "listener_admission.cpp",
                                 "owned_handle.cpp", "owned_listener.cpp"):
             self.assertIn(production_file, self.cmake)
             self.assertIn(production_file, self.build_bat)
@@ -168,6 +182,8 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         self.assertIn("broker_run_launch_transaction", self.lifecycle_harness)
         self.assertIn("broker_run_retained_transaction", self.lifecycle_harness)
         self.assertIn("deadline_cleanup_run", self.lifecycle_harness)
+        self.assertIn("test_final_commit_miss_emergency_cleanup", self.lifecycle_harness)
+        self.assertIn("test_listener_late_publish_is_sealed", self.lifecycle_harness)
 
     def test_menu_operations_and_unload_cleanup_have_one_owner(self) -> None:
         start = _function_body(self.plugin, "void start_mcp_server()")
@@ -195,8 +211,12 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         self.assertNotIn("INFINITE", graceful)
 
         deadline_owned = _function_body(self.plugin, "static bool release_deadline_owned_resources")
-        self.assertLess(deadline_owned.index("release_http_listener_for_cleanup"),
+        self.assertLess(deadline_owned.index("seal_http_listener_for_cleanup"),
+                        deadline_owned.index("release_emergency_broker_for_cleanup"))
+        self.assertLess(deadline_owned.index("release_emergency_broker_for_cleanup"),
                         deadline_owned.index("release_owned_broker_job_for_cleanup"))
+        self.assertLess(deadline_owned.index("release_owned_broker_job_for_cleanup"),
+                        deadline_owned.index("clear_http_listener_metadata_until"))
         hard = _function_body(self.deadline_cleanup, "bool deadline_cleanup_run")
         self.assertLess(hard.index("commitStopUntil(plan->context, softDeadline)"),
                         hard.index("result->graceful = plan->tryGracefulUntil"))
@@ -205,27 +225,49 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         self.assertLess(hard.index("if(!plan->releaseOwnedResources"),
                         hard.index("plan->signalOwnedResourcesReleased(plan->context)"))
         self.assertNotIn("commitStopUntil(plan->context, plan->deadline)", hard)
+        self.assertNotIn("if(!result->stopCommitted)", hard)
         self.assertNotIn("INFINITE", hard)
 
         late = _function_body(self.plugin, "static void drain_plugin_workers")
+        late_commit = late.index("commit_broker_action_stop")
         active_wait = late.index("lifecycle_wait_operation")
         watchdog_wait = late.index("WaitForSingleObject(watchdog, INFINITE)")
         process_reap = late.index("force_shutdown_owned_broker_after_watchdog")
         http_wait = late.index("WaitForSingleObject(http, INFINITE)")
         worker_wait = late.index("wait_for_http_clients(INFINITE)")
+        self.assertLess(late_commit, active_wait)
         self.assertLess(active_wait, watchdog_wait)
         self.assertLess(watchdog_wait, process_reap)
         self.assertLess(process_reap, http_wait)
         self.assertLess(http_wait, worker_wait)
 
-        listener_release = _function_body(self.http, "bool release_http_listener_for_cleanup")
-        self.assertIn("owned_listener_close(&g_httpListener)", listener_release)
+        listener_release = _function_body(self.http, "bool release_http_listener_for_cleanup_until")
+        self.assertIn("seal_http_listener_for_cleanup", listener_release)
+        self.assertIn("clear_http_listener_metadata_until", listener_release)
         http_thread = _function_body(self.http, "DWORD WINAPI http_thread")
-        self.assertIn("owned_listener_publish(&g_httpListener", http_thread)
-        self.assertIn("owned_listener_close_if(&g_httpListener", http_thread)
+        self.assertLess(http_thread.index("listener_admission_begin_publish"), http_thread.index("socket(AF_INET"))
+        self.assertIn("listener_admission_finish_publish(&g_httpAdmission", http_thread)
+        self.assertIn("listener_admission_close_if(&g_httpAdmission", http_thread)
+        self.assertNotIn("listener_admission_initialize", http_thread)
+
+        admission_publish = _function_body(self.listener_admission, "bool listener_admission_finish_publish")
+        admission_seal = _function_body(self.listener_admission, "bool listener_admission_seal_until")
+        admission_clear = _function_body(self.listener_admission, "bool listener_admission_clear_metadata_until")
+        self.assertIn("metadataSealed", admission_publish)
+        self.assertIn("owned_listener_publish", admission_publish)
+        self.assertIn("listener_admission_seal(admission)", admission_seal)
+        self.assertIn("publishers", admission_clear)
+        self.assertIn("acquire_until", admission_clear)
+
         job_release = _function_body(self.broker, "bool release_owned_broker_job_for_cleanup")
-        self.assertIn("broker_action_gate_stop_committed", job_release)
         self.assertIn("take_broker_job", job_release)
+        emergency_release = _function_body(self.broker, "bool release_emergency_broker_for_cleanup")
+        self.assertIn("emergency_handle_seal_take", emergency_release)
+        self.assertIn("g_hardBrokerTerminationIssued", emergency_release)
+        late_force = _function_body(self.broker, "static bool force_shutdown_broker_action")
+        self.assertIn("!InterlockedCompareExchange(&g_hardBrokerTerminationIssued", late_force)
+        self.assertEqual(self.plugin.count("release_http_listener_for_cleanup();"), 1)
+        self.assertIn("release_http_listener_for_cleanup();", late)
 
         deferred = _function_body(self.deferred, "bool deferred_cleanup_run")
         self.assertLess(deferred.index("releaseOwnedResources"), deferred.index("drainWorkers"))

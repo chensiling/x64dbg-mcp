@@ -10,6 +10,7 @@ struct broker_launch_transaction
 {
     void* context;
     broker_transaction_step create;
+    broker_transaction_step publishEmergency;
     broker_transaction_step assignJob;
     broker_transaction_step resume;
     broker_transaction_step publish;

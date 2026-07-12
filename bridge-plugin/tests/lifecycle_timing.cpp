@@ -6,13 +6,16 @@
 #include <stdio.h>
 #include "broker_action_transactions.h"
 #include "deadline_cleanup.h"
+#include "emergency_handle.h"
 #include "lifecycle_gate.h"
+#include "listener_admission.h"
 #include "owned_handle.h"
 #include "owned_listener.h"
 
 struct action_counts
 {
     volatile LONG create;
+    volatile LONG emergency;
     volatile LONG assign;
     volatile LONG resume;
     volatile LONG publish;
@@ -44,6 +47,13 @@ static bool count_assign(void* rawContext)
 {
     transaction_fixture* context = (transaction_fixture*)rawContext;
     InterlockedIncrement(&context->counts.assign);
+    return true;
+}
+
+static bool count_emergency(void* rawContext)
+{
+    transaction_fixture* context = (transaction_fixture*)rawContext;
+    InterlockedIncrement(&context->counts.emergency);
     return true;
 }
 
@@ -117,6 +127,7 @@ static broker_launch_transaction make_launch_transaction(transaction_fixture* fi
     broker_launch_transaction transaction = {
         fixture,
         count_create,
+        count_emergency,
         count_assign,
         count_resume,
         count_publish,
@@ -212,7 +223,7 @@ static int test_production_transactions()
     SetEvent(release);
     if(WaitForSingleObject(actionThread, 1000) != WAIT_OBJECT_0 ||
         WaitForSingleObject(stopThread, 1000) != WAIT_OBJECT_0 || !launchContext.result ||
-        !broker_action_gate_stop_committed(&gate) || launch.counts.create != 1 ||
+        !broker_action_gate_stop_committed(&gate) || launch.counts.create != 1 || launch.counts.emergency != 1 ||
         launch.counts.assign != 1 || launch.counts.resume != 1 || launch.counts.publish != 1 ||
         launch.counts.rollback != 0)
     {
@@ -223,7 +234,7 @@ static int test_production_transactions()
 
     transaction_fixture rejected = {{0}, NULL, NULL, false, false};
     broker_launch_transaction rejectedLaunch = make_launch_transaction(&rejected);
-    if(broker_run_launch_transaction(&gate, &rejectedLaunch) || rejected.counts.create ||
+    if(broker_run_launch_transaction(&gate, &rejectedLaunch) || rejected.counts.create || rejected.counts.emergency ||
         rejected.counts.assign || rejected.counts.resume || rejected.counts.publish || rejected.counts.rollback)
     {
         return 14;
@@ -491,6 +502,421 @@ static int test_deadline_coordinator()
     return 0;
 }
 
+struct emergency_deadline_fixture
+{
+    broker_action_gate gate;
+    emergency_handle emergency;
+    owned_handle job;
+    listener_admission admission;
+    PROCESS_INFORMATION process;
+    HANDLE emergencyDuplicate;
+    HANDLE emergencyPublished;
+    HANDLE releaseAction;
+    HANDLE cleanupComplete;
+    DWORD port;
+    volatile LONG metadataWrites;
+    volatile LONG metadataPort;
+    volatile LONG assignCount;
+    volatile LONG resumeCount;
+    volatile LONG publishCount;
+    volatile LONG hardTerminateCount;
+    volatile LONG hardCloseCount;
+    volatile LONG actionTerminateCount;
+    volatile LONG actionCloseCount;
+    ULONGLONG deadline;
+    ULONGLONG releaseActionAt;
+    bool actionResult;
+};
+
+static SOCKET create_bound_listener_socket(DWORD requestedPort, DWORD* outPort)
+{
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if(listener == INVALID_SOCKET)
+        return INVALID_SOCKET;
+    BOOL exclusive = TRUE;
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&exclusive, sizeof(exclusive));
+    sockaddr_in address = {0};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons((u_short)requestedPort);
+    if(bind(listener, (sockaddr*)&address, sizeof(address)) != 0 || listen(listener, 1) != 0)
+    {
+        closesocket(listener);
+        return INVALID_SOCKET;
+    }
+    int size = sizeof(address);
+    if(getsockname(listener, (sockaddr*)&address, &size) != 0)
+    {
+        closesocket(listener);
+        return INVALID_SOCKET;
+    }
+    if(outPort)
+        *outPort = ntohs(address.sin_port);
+    return listener;
+}
+
+static void emergency_publish_metadata(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    InterlockedIncrement(&fixture->metadataWrites);
+    InterlockedExchange(&fixture->metadataPort, (LONG)fixture->port);
+}
+
+static void emergency_clear_metadata(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    InterlockedExchange(&fixture->metadataPort, 0);
+}
+
+static bool emergency_create_process(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    char systemDirectory[MAX_PATH] = {0};
+    char command[2 * MAX_PATH] = {0};
+    if(!GetSystemDirectoryA(systemDirectory, MAX_PATH))
+        return false;
+    snprintf(command, sizeof(command), "\"%s\\cmd.exe\" /d /c ping -n 30 127.0.0.1 >nul", systemDirectory);
+    STARTUPINFOA startup = {0};
+    startup.cb = sizeof(startup);
+    return CreateProcessA(NULL, command, NULL, NULL, FALSE,
+        CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &startup, &fixture->process) != FALSE;
+}
+
+static bool emergency_publish_process(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    if(!DuplicateHandle(GetCurrentProcess(), fixture->process.hProcess, GetCurrentProcess(),
+        &fixture->emergencyDuplicate, PROCESS_TERMINATE | SYNCHRONIZE, FALSE, 0) ||
+        !emergency_handle_publish(&fixture->emergency, fixture->emergencyDuplicate))
+    {
+        fixture->emergencyDuplicate = NULL;
+        return false;
+    }
+    SetEvent(fixture->emergencyPublished);
+    WaitForSingleObject(fixture->releaseAction, INFINITE);
+    return true;
+}
+
+static bool emergency_assign(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    InterlockedIncrement(&fixture->assignCount);
+    return true;
+}
+
+static bool emergency_resume(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    InterlockedIncrement(&fixture->resumeCount);
+    return true;
+}
+
+static bool emergency_main_publish(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    InterlockedIncrement(&fixture->publishCount);
+    return true;
+}
+
+static void emergency_rollback(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    if(fixture->emergencyDuplicate)
+    {
+        emergency_handle_retract_result result = emergency_handle_retract(
+            &fixture->emergency, fixture->emergencyDuplicate);
+        if(result == EMERGENCY_HANDLE_RETRACTED)
+        {
+            if(WaitForSingleObject(fixture->process.hProcess, 0) == WAIT_TIMEOUT)
+            {
+                TerminateProcess(fixture->process.hProcess, 1);
+                InterlockedIncrement(&fixture->actionTerminateCount);
+            }
+            CloseHandle(fixture->emergencyDuplicate);
+        }
+        fixture->emergencyDuplicate = NULL;
+    }
+    if(fixture->process.hThread)
+    {
+        CloseHandle(fixture->process.hThread);
+        fixture->process.hThread = NULL;
+        InterlockedIncrement(&fixture->actionCloseCount);
+    }
+    if(fixture->process.hProcess)
+    {
+        CloseHandle(fixture->process.hProcess);
+        fixture->process.hProcess = NULL;
+        InterlockedIncrement(&fixture->actionCloseCount);
+    }
+}
+
+static DWORD WINAPI emergency_action_thread(LPVOID param)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)param;
+    broker_launch_transaction transaction = {
+        fixture,
+        emergency_create_process,
+        emergency_publish_process,
+        emergency_assign,
+        emergency_resume,
+        emergency_main_publish,
+        emergency_rollback,
+    };
+    fixture->actionResult = broker_run_launch_transaction(&fixture->gate, &transaction);
+    return 0;
+}
+
+static bool emergency_commit_until(void* rawContext, ULONGLONG deadline)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    return broker_commit_stop_transaction_until(&fixture->gate, deadline);
+}
+
+static bool emergency_no_graceful(void* context, ULONGLONG deadline)
+{
+    (void)context;
+    (void)deadline;
+    return false;
+}
+
+static bool emergency_release_owned(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    bool listener = listener_admission_seal_until(&fixture->admission, fixture->deadline,
+        emergency_clear_metadata, fixture);
+    HANDLE emergency = emergency_handle_seal_take(&fixture->emergency);
+    bool emergencyClosed = true;
+    if(emergency)
+    {
+        if(WaitForSingleObject(emergency, 0) == WAIT_TIMEOUT)
+        {
+            TerminateProcess(emergency, 1);
+            InterlockedIncrement(&fixture->hardTerminateCount);
+        }
+        emergencyClosed = CloseHandle(emergency) != FALSE;
+        InterlockedIncrement(&fixture->hardCloseCount);
+    }
+    bool job = owned_handle_close(&fixture->job);
+    return listener && emergencyClosed && job;
+}
+
+static void emergency_signal_complete(void* rawContext)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)rawContext;
+    SetEvent(fixture->cleanupComplete);
+}
+
+static DWORD WINAPI release_emergency_action_late(LPVOID param)
+{
+    emergency_deadline_fixture* fixture = (emergency_deadline_fixture*)param;
+    while(GetTickCount64() < fixture->releaseActionAt)
+        Sleep(1);
+    SetEvent(fixture->releaseAction);
+    return 0;
+}
+
+static int test_final_commit_miss_emergency_cleanup()
+{
+    emergency_deadline_fixture fixture = {0};
+    broker_action_gate_initialize(&fixture.gate);
+    emergency_handle_initialize(&fixture.emergency);
+    owned_handle_initialize(&fixture.job);
+    listener_admission_initialize(&fixture.admission);
+    fixture.emergencyPublished = CreateEventA(NULL, TRUE, FALSE, NULL);
+    fixture.releaseAction = CreateEventA(NULL, TRUE, FALSE, NULL);
+    fixture.cleanupComplete = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE job = CreateJobObjectA(NULL, NULL);
+    if(!fixture.emergencyPublished || !fixture.releaseAction || !fixture.cleanupComplete ||
+        !job || !owned_handle_publish(&fixture.job, job))
+    {
+        return 40;
+    }
+    SOCKET listener = create_bound_listener_socket(0, &fixture.port);
+    if(listener == INVALID_SOCKET || !listener_admission_publish(&fixture.admission, listener,
+        true, emergency_publish_metadata, &fixture))
+    {
+        return 41;
+    }
+
+    HANDLE actionThread = CreateThread(NULL, 0, emergency_action_thread, &fixture, 0, NULL);
+    if(!actionThread || WaitForSingleObject(fixture.emergencyPublished, 1000) != WAIT_OBJECT_0)
+        return 42;
+
+    ULONGLONG started = GetTickCount64();
+    fixture.deadline = started + 700;
+    fixture.releaseActionAt = started + 900;
+    HANDLE releaseThread = CreateThread(NULL, 0, release_emergency_action_late, &fixture, 0, NULL);
+    if(!releaseThread)
+        return 43;
+    deadline_cleanup_plan plan = {
+        &fixture,
+        fixture.deadline,
+        450,
+        150,
+        emergency_commit_until,
+        emergency_no_graceful,
+        emergency_release_owned,
+        emergency_signal_complete,
+    };
+    deadline_cleanup_result result = {0};
+    bool hardComplete = deadline_cleanup_run(&plan, &result);
+    HANDLE processForWait = fixture.process.hProcess;
+    if(!hardComplete || result.stopCommitted || !result.ownedResourcesReleased || !result.withinDeadline ||
+        result.releasedAt > fixture.deadline || WaitForSingleObject(fixture.cleanupComplete, 0) != WAIT_OBJECT_0 ||
+        WaitForSingleObject(processForWait, lifecycle_deadline_remaining(fixture.deadline)) != WAIT_OBJECT_0 ||
+        !port_can_bind(fixture.port) || fixture.metadataPort != 0 || fixture.hardTerminateCount != 1 ||
+        fixture.hardCloseCount != 1)
+    {
+        return 44;
+    }
+    HANDLE lateCommitComplete = CreateEventA(NULL, TRUE, FALSE, NULL);
+    stop_thread_context lateStop = {&fixture.gate, lateCommitComplete};
+    HANDLE lateCommitThread = CreateThread(NULL, 0, commit_stop_thread, &lateStop, 0, NULL);
+    if(!lateCommitComplete || !lateCommitThread)
+        return 45;
+    if(WaitForSingleObject(actionThread, 2000) != WAIT_OBJECT_0 ||
+        WaitForSingleObject(releaseThread, 1000) != WAIT_OBJECT_0 ||
+        WaitForSingleObject(lateCommitThread, 1000) != WAIT_OBJECT_0 || fixture.actionResult ||
+        fixture.assignCount || fixture.resumeCount || fixture.publishCount || fixture.actionTerminateCount ||
+        fixture.actionCloseCount != 2 || !emergency_handle_is_sealed(&fixture.emergency) ||
+        !broker_action_gate_stop_committed(&fixture.gate))
+    {
+        return 46;
+    }
+
+    printf("final commit miss: emergency broker/listener released in %llu ms (budget 700 ms)\n",
+        (unsigned long long)(result.releasedAt - started));
+    CloseHandle(actionThread);
+    CloseHandle(releaseThread);
+    CloseHandle(lateCommitThread);
+    CloseHandle(lateCommitComplete);
+    CloseHandle(fixture.emergencyPublished);
+    CloseHandle(fixture.releaseAction);
+    CloseHandle(fixture.cleanupComplete);
+    return 0;
+}
+
+struct late_listener_fixture
+{
+    listener_admission admission;
+    SOCKET listener;
+    DWORD port;
+    HANDLE passedRunningCheck;
+    HANDLE continuePublish;
+    HANDLE cleanupComplete;
+    volatile LONG metadataWrites;
+    volatile LONG metadataPort;
+    volatile LONG instancePresent;
+    bool publishResult;
+};
+
+static void late_listener_publish_metadata(void* rawContext)
+{
+    late_listener_fixture* fixture = (late_listener_fixture*)rawContext;
+    InterlockedIncrement(&fixture->metadataWrites);
+    InterlockedExchange(&fixture->metadataPort, (LONG)fixture->port);
+    InterlockedExchange(&fixture->instancePresent, 1);
+}
+
+static void late_listener_clear_metadata(void* rawContext)
+{
+    late_listener_fixture* fixture = (late_listener_fixture*)rawContext;
+    InterlockedExchange(&fixture->metadataPort, 0);
+    InterlockedExchange(&fixture->instancePresent, 0);
+}
+
+static DWORD WINAPI late_listener_publish_thread(LPVOID param)
+{
+    late_listener_fixture* fixture = (late_listener_fixture*)param;
+    if(!listener_admission_begin_publish(&fixture->admission))
+        return 1;
+    SetEvent(fixture->passedRunningCheck);
+    WaitForSingleObject(fixture->continuePublish, INFINITE);
+    fixture->publishResult = listener_admission_finish_publish(&fixture->admission,
+        fixture->listener, true, late_listener_publish_metadata, fixture);
+    fixture->listener = INVALID_SOCKET;
+    return 0;
+}
+
+static DWORD WINAPI late_listener_cleanup_thread(LPVOID param)
+{
+    late_listener_fixture* fixture = (late_listener_fixture*)param;
+    bool cleaned = listener_admission_seal_until(&fixture->admission, GetTickCount64() + 1000,
+        late_listener_clear_metadata, fixture);
+    if(cleaned)
+        SetEvent(fixture->cleanupComplete);
+    return cleaned ? 0 : 1;
+}
+
+static int test_listener_late_publish_is_sealed()
+{
+    late_listener_fixture fixture = {0};
+    listener_admission_initialize(&fixture.admission);
+    fixture.passedRunningCheck = CreateEventA(NULL, TRUE, FALSE, NULL);
+    fixture.continuePublish = CreateEventA(NULL, TRUE, FALSE, NULL);
+    fixture.cleanupComplete = CreateEventA(NULL, TRUE, FALSE, NULL);
+    fixture.listener = create_bound_listener_socket(0, &fixture.port);
+    if(!fixture.passedRunningCheck || !fixture.continuePublish || !fixture.cleanupComplete ||
+        fixture.listener == INVALID_SOCKET)
+    {
+        return 50;
+    }
+    HANDLE publishThread = CreateThread(NULL, 0, late_listener_publish_thread, &fixture, 0, NULL);
+    if(!publishThread || WaitForSingleObject(fixture.passedRunningCheck, 1000) != WAIT_OBJECT_0)
+        return 51;
+    HANDLE cleanupThread = CreateThread(NULL, 0, late_listener_cleanup_thread, &fixture, 0, NULL);
+    if(!cleanupThread)
+        return 52;
+    ULONGLONG sealDeadline = GetTickCount64() + 500;
+    while(listener_admission_state(&fixture.admission) != OWNED_LISTENER_SEALED &&
+        GetTickCount64() < sealDeadline)
+    {
+        Sleep(1);
+    }
+    if(listener_admission_state(&fixture.admission) != OWNED_LISTENER_SEALED ||
+        WaitForSingleObject(fixture.cleanupComplete, 0) != WAIT_TIMEOUT)
+    {
+        return 53;
+    }
+    SetEvent(fixture.continuePublish);
+    if(WaitForSingleObject(publishThread, 1000) != WAIT_OBJECT_0 ||
+        WaitForSingleObject(cleanupThread, 1000) != WAIT_OBJECT_0 || fixture.publishResult ||
+        fixture.metadataWrites || fixture.metadataPort || fixture.instancePresent || !port_can_bind(fixture.port))
+    {
+        return 54;
+    }
+
+    SOCKET beforeReset = create_bound_listener_socket(fixture.port, NULL);
+    if(beforeReset == INVALID_SOCKET || listener_admission_publish(&fixture.admission, beforeReset,
+        true, late_listener_publish_metadata, &fixture) || !port_can_bind(fixture.port))
+    {
+        return 55;
+    }
+    if(!listener_admission_reset(&fixture.admission))
+        return 56;
+    SOCKET afterReset = create_bound_listener_socket(fixture.port, NULL);
+    if(afterReset == INVALID_SOCKET || !listener_admission_publish(&fixture.admission, afterReset,
+        true, late_listener_publish_metadata, &fixture) || fixture.metadataWrites != 1 ||
+        fixture.metadataPort != (LONG)fixture.port || !fixture.instancePresent)
+    {
+        return 57;
+    }
+    if(!listener_admission_seal_until(&fixture.admission, GetTickCount64() + 500,
+        late_listener_clear_metadata, &fixture) || !port_can_bind(fixture.port) ||
+        fixture.metadataPort || fixture.instancePresent)
+    {
+        return 58;
+    }
+
+    CloseHandle(publishThread);
+    CloseHandle(cleanupThread);
+    CloseHandle(fixture.passedRunningCheck);
+    CloseHandle(fixture.continuePublish);
+    CloseHandle(fixture.cleanupComplete);
+    puts("listener admission: late publish closed locally, metadata stayed cleared, reset enabled new lifecycle");
+    return 0;
+}
+
 int main()
 {
     volatile LONG activeOperation = 0;
@@ -529,9 +955,16 @@ int main()
     if(WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
         return 4;
     int coordinatorResult = test_deadline_coordinator();
-    WSACleanup();
     if(coordinatorResult)
         return coordinatorResult;
+
+    int emergencyResult = test_final_commit_miss_emergency_cleanup();
+    if(emergencyResult)
+        return emergencyResult;
+    int listenerResult = test_listener_late_publish_is_sealed();
+    WSACleanup();
+    if(listenerResult)
+        return listenerResult;
 
     puts("production transactions and deadline coordinator released broker/job/listener before deadline");
     return 0;

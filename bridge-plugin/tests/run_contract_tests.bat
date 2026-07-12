@@ -25,7 +25,9 @@ cl.exe /nologo /EHsc /O2 /utf-8 ^
     "%PLUGIN_DIR%\src\common\broker_action_gate.cpp" ^
     "%PLUGIN_DIR%\src\common\broker_action_transactions.cpp" ^
     "%PLUGIN_DIR%\src\common\deadline_cleanup.cpp" ^
+    "%PLUGIN_DIR%\src\common\emergency_handle.cpp" ^
     "%PLUGIN_DIR%\src\common\lifecycle_gate.cpp" ^
+    "%PLUGIN_DIR%\src\common\listener_admission.cpp" ^
     "%PLUGIN_DIR%\src\common\owned_handle.cpp" ^
     "%PLUGIN_DIR%\src\common\owned_listener.cpp" ^
     Ws2_32.lib ^

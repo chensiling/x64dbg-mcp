@@ -17,7 +17,9 @@ add_library(mcp_bridge SHARED
     src/common/broker_action_transactions.cpp
     src/common/deadline_cleanup.cpp
     src/common/deferred_cleanup.cpp
+    src/common/emergency_handle.cpp
     src/common/lifecycle_gate.cpp
+    src/common/listener_admission.cpp
     src/common/module_lifetime.cpp
     src/common/owned_handle.cpp
     src/common/owned_listener.cpp

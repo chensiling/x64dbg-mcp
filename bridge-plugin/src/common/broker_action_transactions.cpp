@@ -13,6 +13,11 @@ static bool run_launch(void* rawContext)
     if(!transaction->create(transaction->context))
         return false;
 
+    if(!transaction->publishEmergency(transaction->context))
+    {
+        transaction->rollback(transaction->context);
+        return false;
+    }
     if(broker_action_gate_stop_requested(run->gate) || !transaction->assignJob(transaction->context))
     {
         transaction->rollback(transaction->context);
@@ -33,7 +38,7 @@ static bool run_launch(void* rawContext)
 
 bool broker_run_launch_transaction(broker_action_gate* gate, const broker_launch_transaction* transaction)
 {
-    if(!gate || !transaction || !transaction->create || !transaction->assignJob ||
+    if(!gate || !transaction || !transaction->create || !transaction->publishEmergency || !transaction->assignJob ||
         !transaction->resume || !transaction->publish || !transaction->rollback)
     {
         return false;

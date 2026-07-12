@@ -33,7 +33,9 @@ cl.exe /nologo /O2 /MD /LD /EHsc ^
     "%SCRIPT_DIR%src\common\broker_action_transactions.cpp" ^
     "%SCRIPT_DIR%src\common\deadline_cleanup.cpp" ^
     "%SCRIPT_DIR%src\common\deferred_cleanup.cpp" ^
+    "%SCRIPT_DIR%src\common\emergency_handle.cpp" ^
     "%SCRIPT_DIR%src\common\lifecycle_gate.cpp" ^
+    "%SCRIPT_DIR%src\common\listener_admission.cpp" ^
     "%SCRIPT_DIR%src\common\module_lifetime.cpp" ^
     "%SCRIPT_DIR%src\common\owned_handle.cpp" ^
     "%SCRIPT_DIR%src\common\owned_listener.cpp" ^

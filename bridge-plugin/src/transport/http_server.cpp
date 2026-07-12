@@ -14,7 +14,13 @@ struct http_client_context
 static SRWLOCK g_httpClientsLock = SRWLOCK_INIT;
 static http_client_context* g_httpClients = NULL;
 static volatile LONG g_httpWsaActive = 0;
-static owned_listener g_httpListener = {(PVOID)(UINT_PTR)INVALID_SOCKET};
+static listener_admission g_httpAdmission = {SRWLOCK_INIT, {(PVOID)(UINT_PTR)INVALID_SOCKET}, 0, 0};
+static volatile LONG g_httpAdmissionInitialized = 0;
+
+struct http_listener_metadata
+{
+    unsigned short port;
+};
 
 static size_t http_client_count_locked()
 {
@@ -131,12 +137,55 @@ void cleanup_http_transport()
         WSACleanup();
 }
 
-bool release_http_listener_for_cleanup()
+static void publish_http_listener_metadata(void* rawContext)
 {
-    bool released = owned_listener_close(&g_httpListener);
+    http_listener_metadata* metadata = (http_listener_metadata*)rawContext;
+    g_httpPort = metadata->port;
+    write_instance_file();
+}
+
+static void clear_http_listener_metadata(void* context)
+{
+    (void)context;
     g_httpPort = 0;
     delete_instance_file();
-    return released;
+}
+
+bool initialize_http_listener_admission()
+{
+    if(InterlockedCompareExchange(&g_httpAdmissionInitialized, 1, 0) == 0)
+        listener_admission_initialize(&g_httpAdmission);
+    return true;
+}
+
+bool reset_http_listener_for_start()
+{
+    if(g_hHttpThread)
+        return false;
+    return listener_admission_reset(&g_httpAdmission);
+}
+
+bool release_http_listener_for_cleanup_until(ULONGLONG deadline)
+{
+    bool listener = seal_http_listener_for_cleanup();
+    bool metadata = clear_http_listener_metadata_until(deadline);
+    return listener && metadata;
+}
+
+bool seal_http_listener_for_cleanup()
+{
+    return listener_admission_seal(&g_httpAdmission);
+}
+
+bool clear_http_listener_metadata_until(ULONGLONG deadline)
+{
+    return listener_admission_clear_metadata_until(&g_httpAdmission, deadline,
+        clear_http_listener_metadata, NULL);
+}
+
+bool release_http_listener_for_cleanup()
+{
+    return release_http_listener_for_cleanup_until(~(ULONGLONG)0);
 }
 
 static void signal_http_start(bool succeeded)
@@ -379,7 +428,6 @@ bool bind_http_socket(SOCKET listenSocket, unsigned short* outPort)
 DWORD WINAPI http_thread(LPVOID param)
 {
     (void)param;
-    owned_listener_initialize(&g_httpListener);
 
     WSADATA wsa = {0};
     if(WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
@@ -390,10 +438,19 @@ DWORD WINAPI http_thread(LPVOID param)
     }
     InterlockedExchange(&g_httpWsaActive, 1);
 
+    if(!listener_admission_begin_publish(&g_httpAdmission))
+    {
+        WSACleanup();
+        InterlockedExchange(&g_httpWsaActive, 0);
+        signal_http_start(false);
+        return 0;
+    }
+
     SOCKET listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if(listenSocket == INVALID_SOCKET)
     {
         log_msg("[MCP Bridge] Failed to create HTTP socket");
+        listener_admission_cancel_publish(&g_httpAdmission);
         WSACleanup();
         InterlockedExchange(&g_httpWsaActive, 0);
         signal_http_start(false);
@@ -405,6 +462,7 @@ DWORD WINAPI http_thread(LPVOID param)
     {
         log_msg("[MCP Bridge] Failed to bind HTTP server on %s:%u-%u", HTTP_HOST, HTTP_PORT_START, HTTP_PORT_END);
         closesocket(listenSocket);
+        listener_admission_cancel_publish(&g_httpAdmission);
         WSACleanup();
         InterlockedExchange(&g_httpWsaActive, 0);
         signal_http_start(false);
@@ -414,22 +472,23 @@ DWORD WINAPI http_thread(LPVOID param)
     if(!InterlockedCompareExchange(&g_running, 0, 0))
     {
         closesocket(listenSocket);
+        listener_admission_cancel_publish(&g_httpAdmission);
         WSACleanup();
         InterlockedExchange(&g_httpWsaActive, 0);
         signal_http_start(false);
         return 0;
     }
 
-    if(!owned_listener_publish(&g_httpListener, listenSocket))
+    http_listener_metadata metadata = {port};
+    if(!listener_admission_finish_publish(&g_httpAdmission, listenSocket,
+        InterlockedCompareExchange(&g_running, 0, 0) != 0,
+        publish_http_listener_metadata, &metadata))
     {
-        closesocket(listenSocket);
         WSACleanup();
         InterlockedExchange(&g_httpWsaActive, 0);
         signal_http_start(false);
         return 0;
     }
-    g_httpPort = port;
-    write_instance_file();
     log_msg("[MCP Bridge] HTTP server listening on http://%s:%u", HTTP_HOST, (unsigned int)g_httpPort);
     signal_http_start(true);
 
@@ -463,7 +522,7 @@ DWORD WINAPI http_thread(LPVOID param)
         }
     }
 
-    owned_listener_close_if(&g_httpListener, listenSocket);
+    listener_admission_close_if(&g_httpAdmission, listenSocket);
     interrupt_http_clients();
     bool workersStopped = reap_http_clients(false, 0);
     if(!workersStopped)

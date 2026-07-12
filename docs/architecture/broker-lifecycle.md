@@ -51,6 +51,16 @@ close the listener and kill-on-close Job first; watchdog and worker joins then
 continue under the retained module reference. No infinite wait may precede
 broker, Job, listener, or port release.
 
+Stop request is published immediately, before waiting for action-gate commit.
+Every launch transaction makes an emergency handle to its plugin-created child
+available before resume, and checks the stop request before publish. If gate
+commit misses the final reserve, hard cleanup still seals the listener slot and
+terminates only that emergency owned handle by the original deadline; gate
+commit and ordinary handle reaping continue later. The HTTP listener slot has
+distinct empty and sealed states. Cleanup seals it atomically, late publish
+fails and closes its local socket, and only a later Start after thread join may
+reset the slot to empty.
+
 Broker, Job, watchdog, and listening-port teardown remain bounded by the
 normal-exit deadline. An HTTP worker that has already entered an x64dbg SDK
 call cannot be terminated safely. The plugin therefore holds an explicit
