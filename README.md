@@ -1,14 +1,14 @@
-# x64dbg-mcp
+# x64dbg MCP Bridge
 
-x64dbg MCP Server——通过 MCP 协议让 AI Agent 操作本机 x64dbg 调试器。
+面向 x64dbg 的本地 MCP 桥接服务。项目提供结构化调试、逆向分析与受验证的修改操作，供支持 MCP Streamable HTTP 或 stdio 的客户端使用。
 
-## 架构
+## 架构概览
 
 ```
-AI Agent (MCP 客户端)
+MCP 客户端
     │  MCP Streamable HTTP :21463 或 stdio
     ▼
-Python Agent 工具层 (agent_tools/)  ← 25 个意图级工具
+Python 意图工具层 (`agent_tools/`)  ← 25 个 MCP 工具
     │  组合调用
     ▼
 Python 桥命令 SDK (bridge_commands.py)  ← 38 个内部原子操作
@@ -20,16 +20,16 @@ C++ 桥接插件 (mcp_bridge.dp64)
 x64dbg 调试引擎
 ```
 
-**两层设计**：
-- **Agent 工具层**（暴露给 LLM）：25 个意图驱动的工具（`status`、`pause`、`state`、`module_summary`、`analyze_function` 等），每个回答 LLM 的一个具体调试/逆向问题
-- **桥命令 SDK**（内部，不暴露）：38 个原子操作函数（`read_memory`、`get_registers`、`disassemble` 等），仅供 Agent 工具层组合编织
+**分层职责**：
+- **意图工具层**：对外提供 25 个任务级工具，例如 `status`、`pause`、`state`、`module_summary` 和 `analyze_function`。
+- **桥命令 SDK**：内部提供 38 个原子操作，例如 `read_memory`、`get_registers` 和 `disassemble`；仅由意图工具层组合调用。
 
 地址在全链路以十六进制字符串传递，PID、generation 和 event counter 使用规范十进制字符串，任意 MCP 客户端均不会发生整数精度丢失。插件默认只监听 `127.0.0.1`，从 `21464` 开始自动选择可用端口。Broker 默认监听 `127.0.0.1:21463`，`/health` 提供可视化状态页，`/api/health` 提供 watchdog JSON 状态。
 
-## 结果合同与 LLM 分工
+## 结果合同与客户端职责
 
-- MCP 层负责地址规范化、进制/数量解析、范围计算、读取覆盖、来源绑定和变更读回验证；LLM 不应自行修正这些确定性结果。
-- 每个工具返回结构化 `ok/data/error`，并区分直接 `observations`、可复算 `derivations`、规则命中 `signals` 和 `limitations`。LLM 只基于这些证据提出语义假设，并说明置信度与限制。
+- MCP 层负责地址规范化、进制/数量解析、范围计算、读取覆盖、来源绑定和变更读回验证；客户端不应自行修正这些确定性结果。
+- 每个工具返回结构化 `ok/data/error`，并区分直接 `observations`、可复算 `derivations`、规则命中 `signals` 和 `limitations`。调用方应仅基于这些证据提出语义假设，并说明置信度与限制。
 - 当前交付只支持一个明确的活动目标。Broker 保留实例发现、alias 和原始 RPC 路由，但 MCP 层没有 session 选择/切换工具；多 session 行为已延期。
 - `DbgXrefGet` 无法区分“没有记录”和内部失败。空 xref 集合必须返回 `partial=true` 和 `EMPTY_UNVERIFIED`，不能表述为“没有 xrefs”。
 
@@ -171,7 +171,7 @@ mcp-server\                        ← 复制到 build\x64dbg-mcp\
   server.py                       MCP服务端——broker模式（HTTP）或stdio模式（MCP客户端）
   bridge_client.py                HTTP客户端——连接broker或直连插件实例
   bridge_commands.py              桥命令SDK——38个内部原子操作（不暴露给MCP）
-  agent_tools\                    Agent工具层——25个意图级MCP工具
+  agent_tools\                    意图工具层——25个任务级 MCP 工具
     __init__.py                   对外导出 get_tools/execute_agent_tool/is_agent_tool
     definitions.py                MCP 工具 schema
     dispatch.py                   工具名到 handler 的映射
@@ -189,7 +189,7 @@ mcp-server\                        ← 复制到 build\x64dbg-mcp\
 mcp-server\tool_registry.py 是旧版工具映射，仅在源码中保留参考，不会复制到 `build\x64dbg-mcp\`；构建脚本会在组包时删除历史残留的 `tool_registry.py`、旧版 `agent_tools.py` 和 Python `__pycache__` 缓存目录。
 ```
 
-`build` 由 `build.bat` 或 CMake 从 `bridge-plugin`（编译为 `mcp_bridge.dp64`）和 `mcp-server`（复制到 `x64dbg-mcp\`）生成。部署时应整体使用这两个产物。
+`build` 由 `build.bat` 或 CMake 从 `bridge-plugin`（编译为 `mcp_bridge.dp64`）和 `mcp-server`（复制到 `x64dbg-mcp\`）生成。部署时必须整体使用这两个产物。
 
 C++ 后端已完成 `BACKEND_REFACTOR.md` 的 primitive 化：文件按领域拆分，C++ 只保留基础 x64dbg 操作。`run_to`、`set_eip`、`get_string`、`find_string`、`find_bytes`、`append_breakpoint_condition`、`set_bp_filter` 已从 C++ 协议、dispatch、头文件和 Python SDK 中移除；等待、搜索、字符串解码、条件组合、临时断点和 undo 由 `agent_tools/` 组合完成。
 
@@ -207,7 +207,7 @@ C++ 后端已完成 `BACKEND_REFACTOR.md` 的 primitive 化：文件按领域拆
 | Modules/symbols | `get_modules`, `get_module_info`, `get_symbols`, `get_function_info`, `get_xrefs` |
 | Runtime views | `get_call_stack`, `get_threads` |
 | Metadata | `get_label`, `set_label`, `get_comment`, `set_comment`, `enum_labels`, `enum_comments`, `enum_imports`, `enum_exports` |
-| Raw internal | `cmd_exec`（SDK/插件内部保留，不在 MCP Agent 工具层暴露） |
+| Raw internal | `cmd_exec`（SDK/插件内部保留，不对 MCP 工具层暴露） |
 
 关键契约：
 
@@ -232,9 +232,9 @@ C++ 后端已完成 `BACKEND_REFACTOR.md` 的 primitive 化：文件按领域拆
 1. 启动 x64dbg，载入调试目标
 2. 在菜单栏点击 **Plugins → MCP Bridge Plugin → 启动MCP服务器**
 3. 插件自动启动 broker（`x64dbg-mcp\server.py --broker`），broker 监听 `http://127.0.0.1:21463`
-4. 配置 MCP 客户端连接 broker
+4. 在 MCP 客户端中配置 broker URL
 
-MCP 客户端配置使用 URL：
+支持 Streamable HTTP 的 MCP 客户端可使用以下 URL 配置：
 
 ```json
 {
@@ -253,7 +253,7 @@ MCP 客户端配置使用 URL：
 
 1. 启动 x64dbg，载入调试目标
 2. 点击 Plugins → MCP Bridge Plugin → 启动MCP服务器
-3. 连接 MCP 客户端，开始通过 AI 控制调试器
+3. 连接 MCP 客户端并执行调试操作
 4. 调试结束后点击 关闭MCP服务器 断开连接
 
 ## Broker 与实例发现
@@ -267,7 +267,7 @@ http://127.0.0.1:21463/api/instances
 http://127.0.0.1:21463/api/sessions
 ```
 
-如果配置端口已被其他进程占用，插件不会复用或终止该进程，也不会自动选择其他端口。请选择未占用端口，并同步修改 `x64dbg\plugins\x64dbg-mcp\config.json` 的 `broker_url` 与 Agent MCP URL；Codex 对应 `%USERPROFILE%\.codex\config.toml` 的 `[mcp_servers.x64dbg].url`。随后重启 x64dbg 和 MCP 客户端。
+如果配置端口已被其他进程占用，插件不会复用或终止该进程，也不会自动选择其他端口。请选择未占用端口，并同步修改 `x64dbg\plugins\x64dbg-mcp\config.json` 的 `broker_url` 与 MCP 客户端中的服务 URL；随后重启 x64dbg 和 MCP 客户端。
 
 每个 x64dbg 插件实例也会启动一个 HTTP server，并在临时目录写入实例文件：
 
@@ -310,9 +310,9 @@ python -c "import sys; sys.path.insert(0, 'mcp-server'); from agent_tools import
 python -m pip check
 ```
 
-当前 discovery 基线为 172 项测试；schema 命令应输出 `25 tools / 50 schemas OK`。真机验证仍需将最终 `build\mcp_bridge.dp64` 和 `build\x64dbg-mcp\` 一起部署到 x64dbg。
+当前 discovery 基线为 173 项测试；schema 命令应输出 `25 tools / 50 schemas OK`。真机验证仍需将最终 `build\mcp_bridge.dp64` 和 `build\x64dbg-mcp\` 一起部署到 x64dbg。
 
-## Agent 工具列表 (25)
+## MCP 工具列表 (25)
 
 ### 定位与恢复
 
@@ -328,7 +328,7 @@ python -m pip check
 |------|------|
 | `step_into` | 单步进入，等待 x64dbg 异步 step 完成后返回 diff；如果 IP 未推进会给出 warning，命中断点时自动返回完整 state |
 | `step_over` | 单步跳过，等待 x64dbg 异步 step 完成后返回 diff；命中断点时自动返回完整 state |
-| `step_out` | 执行到当前函数返回；如果底层先停在 `ret`，Agent 层会补执行 RET 并校验 caller 地址 |
+| `step_out` | 执行到当前函数返回；如果底层先停在 `ret`，工具层会补执行 RET 并校验 caller 地址 |
 | `go_to` | 设临时断点并运行到目标地址，返回 diff + 命中/未命中 + 命中断点时自动返回完整 state |
 | `run` | 继续运行；启动早期可停在入口点，入口点之后停在断点/异常/退出/人工暂停处并返回完整 state 和 `stop_reason`，等待超时只返回 `state=running,timed_out=true`，不会暂停 debuggee |
 
@@ -374,9 +374,9 @@ python -m pip check
 | `labels` | 列出所有用户自定义标签 |
 | `comments` | 列出所有用户自定义注释 |
 
-### LLM 暴露层删减
+### 对外工具边界
 
-`cmd_exec` 已从 Agent 工具列表移除。它仍作为 C++/Python SDK 的内部 primitive 保留，但不再暴露给 LLM，避免模型绕过意图级工具直接执行任意 x64dbg 控制台命令。`tool_registry.py` 也是废弃参考文件，不再列出 `cmd_exec`。
+`cmd_exec` 已从 MCP 工具列表移除。它仍作为 C++/Python SDK 的内部 primitive 保留，但不对 MCP 客户端暴露，避免绕过意图级工具直接执行任意 x64dbg 控制台命令。`tool_registry.py` 也是废弃参考文件，不再列出 `cmd_exec`。
 
 ## 条件断点
 
@@ -415,24 +415,24 @@ breakpoint action="set" addr="0x7FFC91037160" type="hardware" hw_type="write" hw
 
 ## 设计要点
 
-- **意图驱动工具**——Agent 工具回答 LLM 的调试意图(如 "看看这个地址是什么")，而非暴露底层 API("read_memory + disassemble + get_label")
-- **LLM 自恢复**——`status` 可在任意状态探测会话；`pause` 让模型遇到 `DEBUGGER_RUNNING` 后能自行拉回 paused 状态
+- **意图驱动工具**——意图工具回答调试需求（如“检查这个地址”），而非暴露底层 API（`read_memory + disassemble + get_label`）
+- **状态恢复**——`status` 可在任意状态探测会话；`pause` 可在 `DEBUGGER_RUNNING` 后恢复到 paused 状态
 - **逆向证据摘要**——`module_summary` 聚合 imports/exports/strings/可执行页和精确名称规则信号；`analyze_function` 聚合结构化指令事实、边界覆盖、xref 限制和证据，不直接宣称程序行为
-- **机器可读推进字段**——任务级工具返回 `findings`、`evidence`、`next_actions`、`warnings`、`truncated`，让 LLM 能基于证据继续推进
+- **机器可读推进字段**——任务级工具返回 `findings`、`evidence`、`next_actions`、`warnings`、`truncated`，便于客户端基于证据继续工作
 - **字符串误报过滤**——指针解释默认不把可执行页机器码解码成字符串；严格过滤短 UTF-16 随机文本，降低乱码对逆向判断的干扰
-- **C++ 后端 primitive 化**——C++ 只做基础 x64dbg 操作；等待、搜索、字符串解码、临时断点、条件组合和撤销逻辑都在 Python Agent 层完成
+- **C++ 后端 primitive 化**——C++ 只做基础 x64dbg 操作；等待、搜索、字符串解码、临时断点、条件组合和撤销逻辑都在 Python 意图工具层完成
 - **全链路地址字符串**——地址以规范 `0x...` 字符串跨 JSON 边界传递；数量参数在 MCP schema 中也是字符串，避免客户端数值精度丢失
-- **自动类型检测**——`examine` 工具自动判断地址内容是代码/字符串/数据，LLM 无需猜测该用哪个工具
-- **自动求值内存操作数**——`state` 反汇编行的内存引用（如 `ds:[0x...]`、`[rsp+0x18]`）自动标注解析值，LLM 无需手动计算
+- **自动类型检测**——`examine` 工具自动判断地址内容是代码/字符串/数据，调用方无需猜测该用哪个工具
+- **自动求值内存操作数**——`state` 反汇编行的内存引用（如 `ds:[0x...]`、`[rsp+0x18]`）自动标注解析值，调用方无需手动计算
 - **操作返回变化摘要**——`step_into`/`step_over` 自动 diff 寄存器，标注哪些寄存器变了、从哪变到哪
 - **移动工具稳定等待**——`step_into`/`step_over` 会等待 x64dbg 异步 step 完成，避免刚发命令后读取到旧 RIP；未推进时返回 warning
 - **真正 step out 语义**——`step_out` 若先停在当前函数 `ret`，会继续执行 RET 并校验栈上返回地址，尽量返回 caller 上下文
 - **run 不误停目标**——`run(timeout_ms)` 的 timeout 只限制 MCP 等待时间；启动早期允许停在程序入口点，入口点之后应继续到断点/异常/退出/人工暂停；超时时 debuggee 仍保持运行，并返回 `stop_reason=wait_timeout`
 - **断点自动感知**——移动工具命中启用的断点时自动返回完整调试上下文（state），无需手动调用
 - **内置撤销**——`patch` 按实际写入长度保存旧字节，`undo` 只恢复对应字节范围
-- **危险入口降级**——`cmd_exec` 只保留为内部 primitive，不暴露给 LLM；常规操作必须走意图级工具
+- **危险入口降级**——`cmd_exec` 只保留为内部 primitive，不对 MCP 客户端暴露；常规操作必须走意图级工具
 - **显式桥边界限制**——`read_memory` 单次最多读取 64KB；大范围搜索和字符串枚举由 Python 分块扫描
-- **结构化桥错误**——C++ 桥错误返回 `{code,message}`，Python 层再映射成 LLM 可操作错误
+- **结构化桥错误**——C++ 桥错误返回 `{code,message}`，Python 层再映射成可操作错误
 - **状态前置检查**——需要暂停状态的工具自动检测，运行中调用返回 `DEBUGGER_RUNNING`(可操作：调用 `pause`)、已停止返回 `DEBUGGER_STOPPED`
 - **Token 优化**——XMM 全零寄存器不返回、调用栈去冗余嵌套、flags 只传 bitfield；大结果返回 `truncated`
 - **统一参数命名**——数量类参数统一用 `count`；地址类统一用 `addr`；模块标识统一用 `module`
@@ -443,7 +443,7 @@ breakpoint action="set" addr="0x7FFC91037160" type="hardware" hw_type="write" hw
 
 ## 错误码
 
-| 错误码 | 含义 | LLM 应如何纠正 |
+| 错误码 | 含义 | 客户端处理建议 |
 |--------|------|---------------|
 | `DEBUGGER_RUNNING` | 调试器正在运行 | 先调用 `pause`，进入 paused 后重试原工具 |
 | `DEBUGGER_STOPPED` | 没有调试目标 | 提示用户在 x64dbg 中加载可执行文件 |

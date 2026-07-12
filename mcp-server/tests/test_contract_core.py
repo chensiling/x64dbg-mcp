@@ -962,6 +962,28 @@ class MovementAndMcpTests(unittest.TestCase):
         self.assertEqual(bridge.breakpoints[0], existing)
         self.assertFalse(any(command == "run" for command, _ in bridge.calls))
 
+    def test_pause_returns_compact_snapshot_without_full_state_collection(self):
+        class PauseBridge(FakeBridge):
+            def __call__(self, command: str, params: dict | None = None):
+                if command == "pause":
+                    self.calls.append((command, params))
+                    self.state = "paused"
+                    return ok({"ok": True, "state": "paused"})
+                return super().__call__(command, params)
+
+        bridge = PauseBridge()
+        bridge.state = "running"
+        result = execute_agent_tool("pause", {"timeout_ms": "1000"}, bridge)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["state"], "paused")
+        self.assertEqual(result["data"]["ip"], "0x1000")
+        self.assertFalse(result["data"]["timed_out"])
+        self.assertEqual(
+            [command for command, _ in bridge.calls],
+            ["get_debug_state", "pause", "get_debug_state"],
+        )
+
     def test_public_envelope_and_mcp_sdk_contract(self):
         result = execute_agent_tool("evaluate", {"expression": "0x10"}, self.bridge)
         self.assertEqual(result["schema_version"], "1")

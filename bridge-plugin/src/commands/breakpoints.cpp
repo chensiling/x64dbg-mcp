@@ -268,17 +268,58 @@ void handle_toggle_breakpoint(json_t* req, json_t* params, json_t** out_resp)
     if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
 
+    const DBGFUNCTIONS* funcs = DbgFunctions();
+    if(!funcs || !funcs->BpGetFieldNumber)
+    {
+        *out_resp = build_error_response_code(id, "UNSUPPORTED", "breakpoint field API is unavailable");
+        return;
+    }
+
+    BP_REF ref = {0};
+    BPXTYPE actualType = bp_none;
+    if(!resolve_bp_ref(addr, bp_none, &ref, &actualType))
+    {
+        *out_resp = build_error_response_code(id, "NOT_FOUND", "breakpoint not found at address");
+        return;
+    }
+
+    duint enabled = 0;
+    if(!funcs->BpGetFieldNumber(&ref, bpf_enabled, &enabled))
+    {
+        *out_resp = build_error_response_code(id, "COMMAND_FAILED", "failed to read breakpoint enabled state");
+        return;
+    }
+
+    const char* command = NULL;
+    switch(actualType)
+    {
+    case bp_normal:
+        command = enabled ? "bpd" : "bpe";
+        break;
+    case bp_hardware:
+        command = enabled ? "bphd" : "bphe";
+        break;
+    case bp_memory:
+        command = enabled ? "bpmd" : "bpme";
+        break;
+    default:
+        *out_resp = build_error_response_code(id, "UNSUPPORTED", "breakpoint type cannot be toggled by this bridge");
+        return;
+    }
+
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "bptoggle %llX", (unsigned long long)addr);
-    bool ok = DbgCmdExecDirect(cmd);
-    if(!ok)
+    snprintf(cmd, sizeof(cmd), "%s %llX", command, (unsigned long long)addr);
+    if(!DbgCmdExecDirect(cmd))
     {
         *out_resp = build_error_response_code(id, "COMMAND_FAILED", "failed to toggle breakpoint");
         return;
     }
 
+    GuiUpdateBreakpointsView();
     json_t* data = json_object();
     json_object_set_new(data, "ok", json_true());
+    json_object_set_new(data, "enabled", json_boolean(!enabled));
+    json_object_set_new(data, "type", json_string(bp_type_to_string(actualType)));
     *out_resp = build_value_response(id, data);
 }
 

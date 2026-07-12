@@ -23,8 +23,8 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | F-03 | done | bridge-001 / agent-core-001 | Expression and register validation | Invalid evaluate/set returns `INVALID_EXPRESSION`; register remains unchanged |
 | F-04 | done | agent-core-001 | Uniform response normalization | `success=false` and domain failures set `ok=false` and MCP `isError=true`; `error:null` stays successful |
 | F-05 | done | agent-core-001 | Empty, failed, and partial results are distinct | Required source failures cannot produce a successful empty result |
-| F-06 | done | agent-core-001 | Transactional patch/set/undo | Success requires independent readback match; undo is retained after failed restore; partial writes are reported |
-| F-07 | done | agent-core-001 | Transactional breakpoint lifecycle | Validate before set; set/delete/toggle/condition are independently verified; partial changes are explicit |
+| F-06 | done | agent-core-001 | Transactional patch/set/undo | No live regression established: the reported prior RAX was compared across different pause points, so no behavior change is justified |
+| F-07 | done | live-mcp-001 | Transactional breakpoint lifecycle | Documented enable/disable commands now implement toggle; deployed MCP acceptance verified set, disable, enable, delete, and independent readback |
 | F-08 | done | agent-core-001 | Stable movement result | Step/run/go-to retain from/to/target/diffs/watch data when a breakpoint is hit |
 | F-09 | done | bridge-001 / agent-analysis-001 | Structured disassembly and operands | Plugin returns structured instruction facts; Agent Tools do not regex-parse display text for deterministic fields |
 | F-10 | done | bridge-001 / agent-analysis-001 | Stable single-target identity and event context | Status distinguishes target image/PID from current module and reports state/event metadata |
@@ -35,6 +35,7 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | F-15 | done | integration-001 | Automated regression and package verification | Contract tests, error tests, py_compile, C++ build, and packaged-server smoke checks pass |
 | F-16 | deferred | backlog | Multi-session selection and switching | Deferred by user; no current implementation requirement |
 | F-17 | done | broker-lifecycle-001 | Managed broker ownership, shutdown, and port conflict | Menu stop/restart reuses the owned PID; normal/forced x64dbg exit ends it; foreign listeners are reported and never changed |
+| F-18 | done | live-mcp-001 | Bounded pause response | Pause returns its already-observed compact debugger state; deployed running-to-paused MCP acceptance completed in about 3.1 seconds |
 
 ## Task Completion Log
 
@@ -45,6 +46,7 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | `agent-analysis-001` | `done` | Implemented through `8dbd967`; independent reviews blocked rounds 1-11, then passed round 12 at `24b6983` with no findings | Merged at `585eae0`; 128 tests, Python byte-compilation, dependency check, 25 tools/50 schemas, static structured-fact audit, and independent 15-case/417-assertion fallback matrix passed | Deploy the final package and validate real event timing, native disassembly/function bounds, cross-page reads, and xref empty-result limitations in x64dbg |
 | `integration-001` | `done` | Implemented in `fa2a36f`, `174e454`, and `7205fd4`; independent reviews blocked rounds 1-2, then passed round 3 at `321fe34`; P3 README drift closed in `fa7fce9` | Merged at `56db95e`; main passed 162 tests, 19-file byte-compilation, dependency and 25 tools/50 schemas checks, VS2022 17.14 x64 clean build, exact 17-file package audit, and package-only MCP smoke | Deploy `build\mcp_bridge.dp64` with `build\x64dbg-mcp\` and run the unified live validation below |
 | `broker-lifecycle-001` | `done` | Managed child identity, suspended Job assignment, strict port conflict, bounded shutdown, and unload-safe HTTP/watchdog teardown implemented; review 6 passed at `5fffefb` | Merged at `6167f07`; master passed 172 tests, native lifecycle harnesses, VS2022 x64 build, package audit, and packaged-broker smoke | Deploy the final package and run the managed-broker lifecycle matrix |
+| `live-mcp-001` | `done` | Pause returns compact state; toggle reads enabled state and dispatches documented type-specific enable/disable commands | 173 Python tests, VS2022 x64 build/package, deployed pause acceptance, and deployed set/disable/enable/delete acceptance passed | None |
 
 ## Unified Live Validation
 
@@ -59,6 +61,10 @@ Use the user-authorized Notepad target and record the target image, PID, generat
 7. Single-step and run/go-to a controlled breakpoint. Movement results must retain from/to/target, stop reason, register diff, and watched-memory fields.
 
 Live acceptance passes only if every mutation reports `verification.matched=true`, restoration succeeds, context remains on the same target generation, and all limitations are surfaced in the final user-facing answer.
+
+## Live MCP Follow-up: 2026-07-12
+
+The complete 25-tool MCP acceptance record is `docs/plan/reviews/mcp-tool-live-001.md`. It found F-07 and F-18 in real Notepad/x64dbg calls; both passed deployed acceptance after repair. The initial F-06 concern compared different pause points and was not a defect. Patch/undo, breakpoint set/condition/delete, run, go-to, and all three stepping tools passed; the test patch was restored and no test breakpoint remained.
 
 ## Live Baseline Evidence
 

@@ -209,17 +209,53 @@ def _pause(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
         return _ok(f"Debugger is {st}", state=st,
                    **_workflow_fields(warnings=[f"Unexpected debugger state after pause: {st}"]))
 
-    result = _state({"disasm_count": "8", "stack_frames": "3",
-                     "include_threads": "true", "include_breakpoints": "true"}, bridge)
-    if result.get("ok") and isinstance(result.get("data"), dict):
-        result["data"].update(_workflow_fields(
-            evidence=[{"type": "debugger_state", "state": "paused"}],
+    # Pause is a control operation. Do not turn the successful stop into a
+    # full state collection, which can make its response exceed timeout_ms.
+    target = {
+        "pid": state_d.get("target_pid"),
+        "image": state_d.get("target_image"),
+        "generation": state_d.get("target_generation"),
+    }
+    last_event = state_d.get("last_event") if isinstance(state_d.get("last_event"), dict) else {}
+    event = {"seq": state_d.get("event_seq"), **last_event}
+    current_raw = state_d.get("current") if isinstance(state_d.get("current"), dict) else {}
+    ip = current_raw.get("ip")
+    current = (
+        {
+            "ip": ip,
+            "module": current_raw.get("module"),
+            "path": current_raw.get("module_path"),
+        }
+        if ip else None
+    )
+    evidence = [
+        {"type": "debugger_state", "state": "paused"},
+        {"type": "target_identity", **target},
+        {"type": "debugger_event", **event},
+    ]
+    if current:
+        evidence.append({"type": "current_location", **current})
+
+    summary = "Debugger paused"
+    if ip:
+        summary += f" at {ip}"
+    return _ok(
+        summary,
+        state="paused",
+        target=target,
+        current=current,
+        event=event,
+        ip=ip,
+        timed_out=False,
+        **_workflow_fields(
+            evidence=evidence,
             next_actions=[
+                {"tool": "state", "args": {}, "reason": "get full paused context"},
                 {"tool": "analyze_function", "args": {}, "reason": "summarize code at current IP"},
                 {"tool": "module_summary", "args": {}, "reason": "triage current module"},
             ],
-        ))
-    return result
+        ),
+    )
 
 
 def _state(args: dict[str, Any], bridge: BridgeCall) -> dict[str, Any]:
