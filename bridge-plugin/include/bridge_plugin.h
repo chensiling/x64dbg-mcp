@@ -28,7 +28,11 @@
 #include "module_lifetime.h"
 #include "owned_socket_io.h"
 #include "broker_action_gate.h"
+#include "broker_action_transactions.h"
+#include "deadline_cleanup.h"
 #include "deferred_cleanup.h"
+#include "owned_listener.h"
+#include "owned_handle.h"
 
 // ---------------------------------------------------------------------------
 // Global state
@@ -38,7 +42,6 @@ extern HANDLE g_hWatchdogThread;
 extern HANDLE g_hBrokerProcess;
 extern HANDLE g_hStopEvent;
 extern HANDLE g_hHttpReadyEvent;
-extern SOCKET g_listenSocket;
 extern volatile LONG g_running;
 extern volatile LONG g_httpStartSucceeded;
 extern int g_pluginHandle;
@@ -175,6 +178,7 @@ void interrupt_http_clients();
 bool http_clients_quiescent();
 bool wait_for_http_clients(DWORD timeoutMs);
 void cleanup_http_transport();
+bool release_http_listener_for_cleanup();
 
 // ---------------------------------------------------------------------------
 // Broker management (src/transport/broker.cpp)
@@ -201,6 +205,7 @@ void commit_broker_action_stop();
 void reset_broker_action_stop();
 bool shutdown_owned_broker_until(ULONGLONG deadline);
 void force_shutdown_owned_broker_after_watchdog();
+bool release_owned_broker_job_for_cleanup();
 void notify_broker_down_once();
 void reset_broker_notifications();
 void register_or_unregister_session();

@@ -14,9 +14,13 @@ add_library(mcp_bridge SHARED
     src/dispatch.cpp
     src/common/util.cpp
     src/common/broker_action_gate.cpp
+    src/common/broker_action_transactions.cpp
+    src/common/deadline_cleanup.cpp
     src/common/deferred_cleanup.cpp
     src/common/lifecycle_gate.cpp
     src/common/module_lifetime.cpp
+    src/common/owned_handle.cpp
+    src/common/owned_listener.cpp
     src/transport/http_server.cpp
     src/transport/broker.cpp
     src/transport/socket_owner.cpp

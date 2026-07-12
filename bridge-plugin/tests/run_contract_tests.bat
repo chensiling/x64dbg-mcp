@@ -23,7 +23,12 @@ cl.exe /nologo /EHsc /O2 /utf-8 ^
     /I"%PLUGIN_DIR%\include" ^
     "%SCRIPT_DIR%lifecycle_timing.cpp" ^
     "%PLUGIN_DIR%\src\common\broker_action_gate.cpp" ^
+    "%PLUGIN_DIR%\src\common\broker_action_transactions.cpp" ^
+    "%PLUGIN_DIR%\src\common\deadline_cleanup.cpp" ^
     "%PLUGIN_DIR%\src\common\lifecycle_gate.cpp" ^
+    "%PLUGIN_DIR%\src\common\owned_handle.cpp" ^
+    "%PLUGIN_DIR%\src\common\owned_listener.cpp" ^
+    Ws2_32.lib ^
     /Fe:"%OUT_DIR%\lifecycle_timing.exe"
 if errorlevel 1 exit /b %errorlevel%
 "%OUT_DIR%\lifecycle_timing.exe"

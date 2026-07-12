@@ -42,10 +42,14 @@ receiving owner protocol bytes.
 | Plugin unload or normal x64dbg exit | stopped | graceful shutdown, then forced fallback | Broker exits and its port stops accepting connections within 3 seconds |
 | Forced x64dbg termination | unavailable | Job Object termination | Broker exits and its port stops accepting connections within 1 second |
 
-The watchdog must be stopped and joined before broker shutdown so it cannot
-restart the child during unload. The stop transition and every irreversible
-watchdog process action share one linearization boundary: after stop commits,
-the watchdog cannot create, resume, terminate, or replace a broker process.
+The watchdog is normally stopped and joined before graceful broker shutdown.
+The stop transition and every irreversible watchdog process action share one
+linearization boundary: after stop commits, the watchdog cannot create,
+resume, terminate, or replace a broker process. If joining would exceed the
+hard deadline, the committed action gate permits the cleanup coordinator to
+close the listener and kill-on-close Job first; watchdog and worker joins then
+continue under the retained module reference. No infinite wait may precede
+broker, Job, listener, or port release.
 
 Broker, Job, watchdog, and listening-port teardown remain bounded by the
 normal-exit deadline. An HTTP worker that has already entered an x64dbg SDK

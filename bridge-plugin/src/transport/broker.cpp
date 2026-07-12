@@ -8,7 +8,7 @@
 #define BROKER_START_INTERVAL_MS 250
 #define BROKER_START_TIMEOUT_MS 5000
 
-static HANDLE g_hBrokerJob = NULL;
+static owned_handle g_brokerJob = {NULL};
 static SRWLOCK g_brokerLock = SRWLOCK_INIT;
 static broker_action_gate g_brokerActionGate = {SRWLOCK_INIT, 0, 0};
 static DWORD g_brokerPid = 0;
@@ -21,6 +21,21 @@ static volatile LONG g_conflictLogged = 0;
 static volatile LONG g_conflictDialogShown = 0;
 static volatile LONG g_downLogged = 0;
 
+static HANDLE load_broker_job()
+{
+    return owned_handle_load(&g_brokerJob);
+}
+
+static HANDLE take_broker_job()
+{
+    return owned_handle_take(&g_brokerJob);
+}
+
+static bool publish_broker_job(HANDLE job)
+{
+    return owned_handle_publish(&g_brokerJob, job);
+}
+
 static bool broker_stop_requested()
 {
     return broker_action_gate_stop_requested(&g_brokerActionGate) || lifecycle_stop_requested(g_hStopEvent);
@@ -28,22 +43,22 @@ static bool broker_stop_requested()
 
 void request_broker_action_stop()
 {
-    broker_action_gate_request_stop(&g_brokerActionGate);
+    broker_request_stop_transaction(&g_brokerActionGate);
 }
 
 bool commit_broker_action_stop_until(ULONGLONG deadline)
 {
-    return broker_action_gate_commit_stop_until(&g_brokerActionGate, deadline);
+    return broker_commit_stop_transaction_until(&g_brokerActionGate, deadline);
 }
 
 void commit_broker_action_stop()
 {
-    broker_action_gate_commit_stop(&g_brokerActionGate);
+    broker_commit_stop_transaction(&g_brokerActionGate);
 }
 
 void reset_broker_action_stop()
 {
-    broker_action_gate_reset(&g_brokerActionGate);
+    broker_reset_stop_transaction(&g_brokerActionGate);
 }
 
 void get_target_hint(char* out, size_t outSize)
@@ -559,7 +574,7 @@ static char* build_broker_environment(size_t* outSize)
 
 static bool ensure_broker_job()
 {
-    if(g_hBrokerJob)
+    if(load_broker_job())
         return true;
     HANDLE job = CreateJobObjectA(NULL, NULL);
     if(!job)
@@ -577,7 +592,11 @@ static bool ensure_broker_job()
         log_msg("[MCP Bridge] Broker startup failed: configuring kill-on-close Job Object error %lu", error);
         return false;
     }
-    g_hBrokerJob = job;
+    if(!publish_broker_job(job))
+    {
+        CloseHandle(job);
+        return load_broker_job() != NULL;
+    }
     return true;
 }
 
@@ -647,33 +666,81 @@ bool broker_health_ok()
     return healthy;
 }
 
-struct close_owned_process_context
+struct retained_process_context
 {
+    bool authenticatedProbe;
     bool terminateIfRunning;
+    DWORD processState;
+    owner_probe_result ownerProbe;
+    broker_retained_decision decision;
 };
 
-static bool close_owned_process_action(void* rawContext)
+static broker_retained_decision retained_process_probe(void* rawContext)
 {
-    close_owned_process_context* context = (close_owned_process_context*)rawContext;
+    retained_process_context* context = (retained_process_context*)rawContext;
+    context->ownerProbe = OWNER_PROBE_UNREACHABLE;
     if(!g_hBrokerProcess)
-        return true;
-    DWORD state = WaitForSingleObject(g_hBrokerProcess, 0);
-    if(context->terminateIfRunning && state == WAIT_TIMEOUT)
+        return context->decision = BROKER_RETAINED_KEEP;
+
+    context->processState = WaitForSingleObject(g_hBrokerProcess, 0);
+    if(context->processState == WAIT_FAILED)
+        return context->decision = BROKER_RETAINED_FAIL;
+    if(context->processState == WAIT_OBJECT_0)
+        return context->decision = BROKER_RETAINED_CLOSE;
+    if(context->authenticatedProbe)
     {
-        TerminateProcess(g_hBrokerProcess, 1);
-        WaitForSingleObject(g_hBrokerProcess, 1000);
+        context->ownerProbe = probe_owned_broker_locked(broker_deadline_after(BROKER_IO_TIMEOUT_MS));
+        if(context->ownerProbe == OWNER_PROBE_MATCH)
+            return context->decision = BROKER_RETAINED_KEEP;
+        return context->decision = BROKER_RETAINED_TERMINATE_CLOSE;
     }
-    CloseHandle(g_hBrokerProcess);
+    return context->decision = context->terminateIfRunning ?
+        BROKER_RETAINED_TERMINATE_CLOSE : BROKER_RETAINED_CLOSE;
+}
+
+static bool retained_process_terminate(void* context)
+{
+    (void)context;
+    if(!g_hBrokerProcess || WaitForSingleObject(g_hBrokerProcess, 0) != WAIT_TIMEOUT)
+        return true;
+    if(!TerminateProcess(g_hBrokerProcess, 1))
+        return false;
+    WaitForSingleObject(g_hBrokerProcess, 100);
+    return true;
+}
+
+static bool retained_process_close(void* context)
+{
+    (void)context;
+    return !g_hBrokerProcess || CloseHandle(g_hBrokerProcess) != FALSE;
+}
+
+static bool retained_process_replace(void* context)
+{
+    (void)context;
     g_hBrokerProcess = NULL;
     g_brokerPid = 0;
     g_brokerInstanceId[0] = '\0';
     return true;
 }
 
+static bool run_retained_process_transaction(retained_process_context* context)
+{
+    broker_retained_transaction transaction = {
+        context,
+        retained_process_probe,
+        retained_process_terminate,
+        retained_process_close,
+        retained_process_replace,
+    };
+    return broker_run_retained_transaction(&g_brokerActionGate, &transaction);
+}
+
 static bool close_owned_process(bool terminateIfRunning)
 {
-    close_owned_process_context context = {terminateIfRunning};
-    return broker_action_gate_run(&g_brokerActionGate, close_owned_process_action, &context);
+    retained_process_context context = {false, terminateIfRunning, WAIT_FAILED,
+        OWNER_PROBE_UNREACHABLE, BROKER_RETAINED_FAIL};
+    return run_retained_process_transaction(&context);
 }
 
 static void log_broker_conflict()
@@ -722,51 +789,81 @@ struct launch_broker_action_context
 {
     char* command;
     char* environment;
+    PROCESS_INFORMATION process;
 };
 
-static bool launch_broker_action(void* rawContext)
+static bool create_broker_process(void* rawContext)
 {
     launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
     if(!ensure_broker_job())
         return false;
 
     STARTUPINFOA startup = {0};
-    PROCESS_INFORMATION process = {0};
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESHOWWINDOW;
     startup.wShowWindow = SW_HIDE;
     if(!CreateProcessA(NULL, context->command, NULL, NULL, FALSE,
-        CREATE_NO_WINDOW | CREATE_SUSPENDED, context->environment, NULL, &startup, &process))
+        CREATE_NO_WINDOW | CREATE_SUSPENDED, context->environment, NULL, &startup, &context->process))
     {
         log_msg("[MCP Bridge] Broker startup failed: CreateProcess error %lu", GetLastError());
         return false;
     }
-
-    if(!AssignProcessToJobObject(g_hBrokerJob, process.hProcess))
-    {
-        DWORD error = GetLastError();
-        TerminateProcess(process.hProcess, 1);
-        WaitForSingleObject(process.hProcess, 1000);
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-        log_msg("[MCP Bridge] Broker startup failed: AssignProcessToJobObject error %lu; suspended child was reclaimed", error);
-        return false;
-    }
-    if(ResumeThread(process.hThread) == (DWORD)-1)
-    {
-        DWORD error = GetLastError();
-        TerminateProcess(process.hProcess, 1);
-        WaitForSingleObject(process.hProcess, 1000);
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-        log_msg("[MCP Bridge] Broker startup failed: ResumeThread error %lu; owned child was reclaimed", error);
-        return false;
-    }
-
-    g_hBrokerProcess = process.hProcess;
-    g_brokerPid = process.dwProcessId;
-    CloseHandle(process.hThread);
     return true;
+}
+
+static bool assign_broker_job(void* rawContext)
+{
+    launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
+    HANDLE job = load_broker_job();
+    if(!job || !AssignProcessToJobObject(job, context->process.hProcess))
+    {
+        DWORD error = GetLastError();
+        log_msg("[MCP Bridge] Broker startup failed: AssignProcessToJobObject error %lu", error);
+        return false;
+    }
+    return true;
+}
+
+static bool resume_broker_process(void* rawContext)
+{
+    launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
+    if(ResumeThread(context->process.hThread) == (DWORD)-1)
+    {
+        DWORD error = GetLastError();
+        log_msg("[MCP Bridge] Broker startup failed: ResumeThread error %lu", error);
+        return false;
+    }
+    return true;
+}
+
+static bool publish_broker_process(void* rawContext)
+{
+    launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
+    if(g_hBrokerProcess)
+        return false;
+    g_hBrokerProcess = context->process.hProcess;
+    g_brokerPid = context->process.dwProcessId;
+    CloseHandle(context->process.hThread);
+    context->process.hThread = NULL;
+    context->process.hProcess = NULL;
+    return true;
+}
+
+static void rollback_broker_process(void* rawContext)
+{
+    launch_broker_action_context* context = (launch_broker_action_context*)rawContext;
+    if(context->process.hProcess)
+    {
+        if(WaitForSingleObject(context->process.hProcess, 0) == WAIT_TIMEOUT)
+            TerminateProcess(context->process.hProcess, 1);
+        CloseHandle(context->process.hProcess);
+        context->process.hProcess = NULL;
+    }
+    if(context->process.hThread)
+    {
+        CloseHandle(context->process.hThread);
+        context->process.hThread = NULL;
+    }
 }
 
 static broker_start_result launch_owned_broker_locked(const char* host, unsigned short port, bool interactiveConflict)
@@ -807,8 +904,16 @@ static broker_start_result launch_owned_broker_locked(const char* host, unsigned
         return BROKER_START_FAILED;
     }
 
-    launch_broker_action_context actionContext = {cmd, environment};
-    bool launched = broker_action_gate_run(&g_brokerActionGate, launch_broker_action, &actionContext);
+    launch_broker_action_context actionContext = {cmd, environment, {0}};
+    broker_launch_transaction transaction = {
+        &actionContext,
+        create_broker_process,
+        assign_broker_job,
+        resume_broker_process,
+        publish_broker_process,
+        rollback_broker_process,
+    };
+    bool launched = broker_run_launch_transaction(&g_brokerActionGate, &transaction);
     SecureZeroMemory(environment, environmentSize);
     HeapFree(GetProcessHeap(), 0, environment);
     SecureZeroMemory(cmd, sizeof(cmd));
@@ -868,34 +973,30 @@ static broker_start_result ensure_owned_broker_locked(bool interactiveConflict)
 
     if(g_hBrokerProcess)
     {
-        DWORD processState = WaitForSingleObject(g_hBrokerProcess, 0);
-        if(processState == WAIT_TIMEOUT)
+        retained_process_context retained = {true, true, WAIT_FAILED,
+            OWNER_PROBE_UNREACHABLE, BROKER_RETAINED_FAIL};
+        if(!run_retained_process_transaction(&retained))
         {
-            owner_probe_result probe = probe_owned_broker_locked(broker_deadline_after(BROKER_IO_TIMEOUT_MS));
-            if(probe == OWNER_PROBE_MATCH)
-                return BROKER_START_OWNED_HEALTHY;
-            if(!close_owned_process(true))
-                return BROKER_START_FAILED;
-            endpoint_state endpointAfterOwnedExit = classify_endpoint(host, port);
-            if(endpointAfterOwnedExit == ENDPOINT_IN_USE)
-            {
-                notify_broker_conflict(interactiveConflict);
-                return BROKER_START_IDENTITY_MISMATCH;
-            }
-            if(endpointAfterOwnedExit != ENDPOINT_FREE)
-            {
-                log_msg("[MCP Bridge] Broker restart failed: unable to recheck the endpoint after reclaiming the unresponsive owned child");
-                return BROKER_START_FAILED;
-            }
-            return launch_owned_broker_locked(host, port, interactiveConflict);
-        }
-        if(processState == WAIT_FAILED)
-        {
-            log_msg("[MCP Bridge] Broker startup failed: unable to query retained process handle (error %lu)", GetLastError());
+            if(retained.processState == WAIT_FAILED)
+                log_msg("[MCP Bridge] Broker startup failed: unable to query retained process handle (error %lu)", GetLastError());
             return BROKER_START_FAILED;
         }
-        if(!close_owned_process(false))
+        if(retained.decision == BROKER_RETAINED_KEEP)
+            return BROKER_START_OWNED_HEALTHY;
+
+        endpoint_state endpointAfterOwnedExit = classify_endpoint(host, port);
+        if(endpointAfterOwnedExit == ENDPOINT_IN_USE)
+        {
+            notify_broker_conflict(interactiveConflict);
+            return retained.processState == WAIT_TIMEOUT ?
+                BROKER_START_IDENTITY_MISMATCH : BROKER_START_PORT_IN_USE;
+        }
+        if(endpointAfterOwnedExit != ENDPOINT_FREE)
+        {
+            log_msg("[MCP Bridge] Broker restart failed: unable to recheck the endpoint after reclaiming the retained child");
             return BROKER_START_FAILED;
+        }
+        return launch_owned_broker_locked(host, port, interactiveConflict);
     }
 
     endpoint_state endpoint = classify_endpoint(host, port);
@@ -947,11 +1048,9 @@ static void shutdown_owned_broker_locked(ULONGLONG deadline)
         g_brokerPid = 0;
         g_brokerInstanceId[0] = '\0';
     }
-    if(g_hBrokerJob)
-    {
-        CloseHandle(g_hBrokerJob);
-        g_hBrokerJob = NULL;
-    }
+    HANDLE job = take_broker_job();
+    if(job)
+        CloseHandle(job);
     SecureZeroMemory(g_ownerToken, sizeof(g_ownerToken));
     g_ownerPid[0] = '\0';
     g_ownerCreationTime[0] = '\0';
@@ -978,7 +1077,7 @@ bool shutdown_owned_broker_until(ULONGLONG deadline)
         return false;
     }
     shutdown_broker_action_context context = {deadline};
-    bool stopped = broker_action_gate_run_cleanup(&g_brokerActionGate, shutdown_broker_action, &context);
+    bool stopped = broker_run_shutdown_transaction(&g_brokerActionGate, shutdown_broker_action, &context);
     ReleaseSRWLockExclusive(&g_brokerLock);
     return stopped;
 }
@@ -995,11 +1094,9 @@ static bool force_shutdown_broker_action(void* context)
         g_brokerPid = 0;
         g_brokerInstanceId[0] = '\0';
     }
-    if(g_hBrokerJob)
-    {
-        CloseHandle(g_hBrokerJob);
-        g_hBrokerJob = NULL;
-    }
+    HANDLE job = take_broker_job();
+    if(job)
+        CloseHandle(job);
     SecureZeroMemory(g_ownerToken, sizeof(g_ownerToken));
     g_ownerPid[0] = '\0';
     g_ownerCreationTime[0] = '\0';
@@ -1010,8 +1107,16 @@ static bool force_shutdown_broker_action(void* context)
 void force_shutdown_owned_broker_after_watchdog()
 {
     AcquireSRWLockExclusive(&g_brokerLock);
-    broker_action_gate_run_cleanup(&g_brokerActionGate, force_shutdown_broker_action, NULL);
+    broker_run_shutdown_transaction(&g_brokerActionGate, force_shutdown_broker_action, NULL);
     ReleaseSRWLockExclusive(&g_brokerLock);
+}
+
+bool release_owned_broker_job_for_cleanup()
+{
+    if(!broker_action_gate_stop_committed(&g_brokerActionGate))
+        return false;
+    HANDLE job = take_broker_job();
+    return !job || CloseHandle(job) != FALSE;
 }
 
 void notify_broker_down_once()

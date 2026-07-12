@@ -14,6 +14,7 @@ struct http_client_context
 static SRWLOCK g_httpClientsLock = SRWLOCK_INIT;
 static http_client_context* g_httpClients = NULL;
 static volatile LONG g_httpWsaActive = 0;
+static owned_listener g_httpListener = {(PVOID)(UINT_PTR)INVALID_SOCKET};
 
 static size_t http_client_count_locked()
 {
@@ -128,6 +129,14 @@ void cleanup_http_transport()
 {
     if(reap_http_clients(false, 0) && InterlockedExchange(&g_httpWsaActive, 0))
         WSACleanup();
+}
+
+bool release_http_listener_for_cleanup()
+{
+    bool released = owned_listener_close(&g_httpListener);
+    g_httpPort = 0;
+    delete_instance_file();
+    return released;
 }
 
 static void signal_http_start(bool succeeded)
@@ -370,6 +379,7 @@ bool bind_http_socket(SOCKET listenSocket, unsigned short* outPort)
 DWORD WINAPI http_thread(LPVOID param)
 {
     (void)param;
+    owned_listener_initialize(&g_httpListener);
 
     WSADATA wsa = {0};
     if(WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
@@ -410,7 +420,14 @@ DWORD WINAPI http_thread(LPVOID param)
         return 0;
     }
 
-    g_listenSocket = listenSocket;
+    if(!owned_listener_publish(&g_httpListener, listenSocket))
+    {
+        closesocket(listenSocket);
+        WSACleanup();
+        InterlockedExchange(&g_httpWsaActive, 0);
+        signal_http_start(false);
+        return 0;
+    }
     g_httpPort = port;
     write_instance_file();
     log_msg("[MCP Bridge] HTTP server listening on http://%s:%u", HTTP_HOST, (unsigned int)g_httpPort);
@@ -446,8 +463,7 @@ DWORD WINAPI http_thread(LPVOID param)
         }
     }
 
-    closesocket(listenSocket);
-    g_listenSocket = INVALID_SOCKET;
+    owned_listener_close_if(&g_httpListener, listenSocket);
     interrupt_http_clients();
     bool workersStopped = reap_http_clients(false, 0);
     if(!workersStopped)

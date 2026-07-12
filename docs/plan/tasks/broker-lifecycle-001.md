@@ -44,6 +44,8 @@ when the configured broker port is occupied.
   create/resume/terminate/replace action starts after stop commits.
 - Prove deferred DLL unload uses the production lifecycle primitive, never
   `TerminateThread`, and never delays broker/Job/port release.
+- Prove no infinite operation, action, watchdog, HTTP, or worker wait occurs
+  before the deadline fallback closes the listener and Job Object.
 - Live-test menu stop/restart, normal exit, forced exit, port conflict, fake
   health, second owner, launch race, and graceful-shutdown timeout.
 - Require the conflict message to name both `config.json` and the Agent/Codex

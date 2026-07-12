@@ -2,13 +2,19 @@
 
 static bool acquire_until(SRWLOCK* lock, ULONGLONG deadline)
 {
-    while(!TryAcquireSRWLockExclusive(lock))
+    for(;;)
     {
         if(GetTickCount64() >= deadline)
             return false;
+        if(TryAcquireSRWLockExclusive(lock))
+        {
+            if(GetTickCount64() < deadline)
+                return true;
+            ReleaseSRWLockExclusive(lock);
+            return false;
+        }
         Sleep(1);
     }
-    return true;
 }
 
 void broker_action_gate_initialize(broker_action_gate* gate)

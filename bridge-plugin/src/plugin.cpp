@@ -8,7 +8,6 @@ HANDLE g_hWatchdogThread = NULL;
 HANDLE g_hBrokerProcess = NULL;
 HANDLE g_hStopEvent = NULL;
 HANDLE g_hHttpReadyEvent = NULL;
-SOCKET g_listenSocket = INVALID_SOCKET;
 volatile LONG g_running = 0;
 volatile LONG g_httpStartSucceeded = 0;
 int g_pluginHandle = 0;
@@ -24,6 +23,9 @@ static HANDLE g_hCleanupAcknowledgedEvent = NULL;
 static volatile LONG g_pluginUnloading = 0;
 static volatile LONG g_lifecycleOperationActive = 0;
 static ULONGLONG g_unloadDeadline = 0;
+
+#define UNLOAD_SOFT_FALLBACK_MARGIN_MS 750
+#define UNLOAD_OWNED_RELEASE_RESERVE_MS 100
 
 broker_config g_brokerConfig = {
     "http://127.0.0.1:21463",
@@ -53,57 +55,91 @@ static void close_global_handle(HANDLE* handle)
 
 struct plugin_cleanup_context
 {
-    bool withinDeadline;
+    deadline_cleanup_result hardResult;
+    volatile LONG cleanupCompleteSignaled;
 };
+
+static void signal_cleanup_complete(plugin_cleanup_context* context)
+{
+    if(InterlockedCompareExchange(&context->cleanupCompleteSignaled, 1, 0) == 0)
+        SetEvent(g_hCleanupCompleteEvent);
+}
+
+static bool commit_cleanup_stop_until(void* context, ULONGLONG deadline)
+{
+    (void)context;
+    return commit_broker_action_stop_until(deadline);
+}
+
+static bool try_joined_graceful_cleanup_until(void* context, ULONGLONG deadline)
+{
+    (void)context;
+    if(!lifecycle_wait_operation_until(&g_lifecycleOperationActive, deadline))
+        return false;
+    HANDLE watchdog = g_hWatchdogThread;
+    if(watchdog && !lifecycle_wait_handle_until(watchdog, deadline))
+        return false;
+    return shutdown_owned_broker_until(deadline);
+}
+
+static bool release_deadline_owned_resources(void* rawContext)
+{
+    (void)rawContext;
+    bool listenerReleased = release_http_listener_for_cleanup();
+    bool jobReleased = release_owned_broker_job_for_cleanup();
+    InterlockedExchange(&g_sessionRegistered, 0);
+    g_httpPort = 0;
+    delete_instance_file();
+    return listenerReleased && jobReleased;
+}
+
+static void signal_deadline_owned_resources_released(void* rawContext)
+{
+    signal_cleanup_complete((plugin_cleanup_context*)rawContext);
+}
 
 static void release_plugin_owned_resources(void* rawContext)
 {
     plugin_cleanup_context* context = (plugin_cleanup_context*)rawContext;
-    context->withinDeadline = lifecycle_wait_operation_until(&g_lifecycleOperationActive, g_unloadDeadline);
-    if(!context->withinDeadline)
-        lifecycle_wait_operation(&g_lifecycleOperationActive);
+    deadline_cleanup_plan plan = {
+        context,
+        g_unloadDeadline,
+        UNLOAD_SOFT_FALLBACK_MARGIN_MS,
+        UNLOAD_OWNED_RELEASE_RESERVE_MS,
+        commit_cleanup_stop_until,
+        try_joined_graceful_cleanup_until,
+        release_deadline_owned_resources,
+        signal_deadline_owned_resources_released,
+    };
+    if(!deadline_cleanup_run(&plan, &context->hardResult))
+        log_msg("[MCP Bridge] Hard cleanup missed the owned-resource deadline; cleanup continues under the module lifetime guard");
+}
 
-    if(context->withinDeadline)
-        context->withinDeadline = commit_broker_action_stop_until(g_unloadDeadline);
-    if(!context->withinDeadline)
+static void drain_plugin_workers(void* rawContext)
+{
+    plugin_cleanup_context* context = (plugin_cleanup_context*)rawContext;
+    if(!context->hardResult.ownedResourcesReleased)
+    {
         commit_broker_action_stop();
+        release_deadline_owned_resources(context);
+        signal_cleanup_complete(context);
+    }
 
+    lifecycle_wait_operation(&g_lifecycleOperationActive);
     HANDLE watchdog = g_hWatchdogThread;
     if(watchdog)
     {
-        if(context->withinDeadline)
-            context->withinDeadline = lifecycle_wait_handle_until(watchdog, g_unloadDeadline);
-        if(!context->withinDeadline)
-            WaitForSingleObject(watchdog, INFINITE);
+        WaitForSingleObject(watchdog, INFINITE);
         close_global_handle(&g_hWatchdogThread);
     }
-
-    bool brokerStopped = context->withinDeadline && shutdown_owned_broker_until(g_unloadDeadline);
-    if(!brokerStopped)
-    {
-        context->withinDeadline = false;
-        force_shutdown_owned_broker_after_watchdog();
-    }
+    force_shutdown_owned_broker_after_watchdog();
 
     HANDLE http = g_hHttpThread;
     if(http)
     {
-        if(context->withinDeadline)
-            context->withinDeadline = lifecycle_wait_handle_until(http, g_unloadDeadline);
-        if(!context->withinDeadline)
-            WaitForSingleObject(http, INFINITE);
+        WaitForSingleObject(http, INFINITE);
         close_global_handle(&g_hHttpThread);
     }
-
-    InterlockedExchange(&g_sessionRegistered, 0);
-    g_httpPort = 0;
-    delete_instance_file();
-    SetEvent(g_hCleanupCompleteEvent);
-}
-
-static void drain_plugin_workers(void* context)
-{
-    (void)context;
     wait_for_http_clients(INFINITE);
     cleanup_http_transport();
 }
@@ -123,7 +159,7 @@ static DWORD WINAPI cleanup_coordinator_thread(LPVOID param)
 {
     HMODULE moduleReference = (HMODULE)param;
     WaitForSingleObject(g_hCleanupRequestEvent, INFINITE);
-    plugin_cleanup_context context = {true};
+    plugin_cleanup_context context = {{0}, 0};
     deferred_cleanup_plan plan = {
         &context,
         release_plugin_owned_resources,
@@ -448,9 +484,6 @@ extern "C" __declspec(dllexport) bool plugstop()
     if(g_hStopEvent)
         SetEvent(g_hStopEvent);
     interrupt_http_clients();
-
-    commit_broker_action_stop_until(g_unloadDeadline);
-
     SetEvent(g_hCleanupRequestEvent);
     WaitForSingleObject(g_hCleanupCompleteEvent, remaining_before(g_unloadDeadline));
     SetEvent(g_hCleanupAcknowledgedEvent);
