@@ -310,7 +310,7 @@ python -c "import sys; sys.path.insert(0, 'mcp-server'); from agent_tools import
 python -m pip check
 ```
 
-当前 discovery 基线为 167 项测试；schema 命令应输出 `25 tools / 50 schemas OK`。真机验证仍需将最终 `build\mcp_bridge.dp64` 和 `build\x64dbg-mcp\` 一起部署到 x64dbg。
+当前 discovery 基线为 172 项测试；schema 命令应输出 `25 tools / 50 schemas OK`。真机验证仍需将最终 `build\mcp_bridge.dp64` 和 `build\x64dbg-mcp\` 一起部署到 x64dbg。
 
 ## Agent 工具列表 (25)
 

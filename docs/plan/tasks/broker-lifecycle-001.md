@@ -1,7 +1,7 @@
 ---
 id: broker-lifecycle-001
 scope: managed-broker-lifecycle
-status: review
+status: done
 depends-on: []
 ---
 
@@ -71,7 +71,7 @@ when the configured broker port is occupied.
 
 # Automated Verification
 
-- 5 focused broker lifecycle tests and all 167 discovery tests pass.
+- 5 focused broker lifecycle tests and all 172 discovery tests pass.
 - All source Python files byte-compile; 25 tools and 50 schemas validate; `pip
   check` reports no broken requirements.
 - VS2022 x64 compile, link, and 17-file package assembly pass. Source and
