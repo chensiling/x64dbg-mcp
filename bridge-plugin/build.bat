@@ -47,6 +47,8 @@ cl.exe /nologo /O2 /MD /LD /EHsc ^
     "%PLUGINSDK%\jansson\jansson_x64.lib" ^
     Ws2_32.lib ^
     User32.lib ^
+    Bcrypt.lib ^
+    Iphlpapi.lib ^
     /link /NODEFAULTLIB:libcmt /IMPLIB:"%INTERMEDIATE_DIR%\%PLUGIN_NAME%.lib" /PDB:"%INTERMEDIATE_DIR%\%PLUGIN_NAME%.pdb"
 
 if %ERRORLEVEL% NEQ 0 (

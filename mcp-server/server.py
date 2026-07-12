@@ -4,13 +4,17 @@ All addresses use HEX STRINGS to avoid JSON integer precision loss.
 """
 import asyncio
 from datetime import datetime, timezone
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import re
+import secrets
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Mapping
 import urllib.error
 import urllib.request
 
@@ -23,6 +27,15 @@ BROKER_PLUGINS: dict[str, dict[str, Any]] = {}
 BROKER_SESSIONS: dict[str, dict[str, Any]] = {}
 BROKER_WEB_ROOT: Path | None = None
 BROKER_STALE_AFTER_SECONDS = 30
+BROKER_LIFECYCLE_PROTOCOL = "1"
+BROKER_OWNER_HEADER = "x-x64dbg-mcp-owner-token"
+BROKER_OWNER_ENV = {
+    "pid": "X64DBG_MCP_OWNER_PID",
+    "creation_time": "X64DBG_MCP_OWNER_CREATION_TIME",
+    "instance_id": "X64DBG_MCP_OWNER_INSTANCE_ID",
+    "token": "X64DBG_MCP_OWNER_TOKEN",
+    "protocol": "X64DBG_MCP_LIFECYCLE_PROTOCOL",
+}
 
 SERVER_INSTRUCTIONS = (
     "Operate only when exactly one active debugger session is unambiguous; this delivery has no MCP tool "
@@ -35,6 +48,69 @@ SERVER_INSTRUCTIONS = (
     "Obtain user authorization before mutations, execution, stepping, or breakpoint changes. "
     "Report a mutation as successful only when verification.matched is true and include before, requested, and observed values."
 )
+
+
+class BrokerLifecycle:
+    """Managed-broker identity and the only authorized shutdown boundary."""
+
+    def __init__(self, owner: dict[str, str] | None = None) -> None:
+        self._owner = dict(owner) if owner is not None else None
+        self._server: Any | None = None
+        self.broker_instance_id = secrets.token_hex(16)
+
+    @classmethod
+    def from_environment(cls, environ: Mapping[str, str] | None = None) -> "BrokerLifecycle":
+        source = os.environ if environ is None else environ
+        values = {key: source.get(name, "") for key, name in BROKER_OWNER_ENV.items()}
+        present = {key for key, value in values.items() if value}
+        if not present:
+            return cls()
+        if len(present) != len(values):
+            missing = sorted(BROKER_OWNER_ENV[key] for key in values.keys() - present)
+            raise RuntimeError("incomplete managed broker environment: missing " + ", ".join(missing))
+
+        if not values["pid"].isdigit() or not 0 < int(values["pid"]) <= 0xFFFFFFFF:
+            raise RuntimeError("invalid managed broker owner PID")
+        if re.fullmatch(r"[0-9A-Fa-f]{16}", values["creation_time"]) is None:
+            raise RuntimeError("invalid managed broker owner creation time")
+        if re.fullmatch(r"[0-9A-Fa-f]{32}", values["instance_id"]) is None:
+            raise RuntimeError("invalid managed broker owner instance ID")
+        if re.fullmatch(r"[0-9A-Fa-f]{64}", values["token"]) is None:
+            raise RuntimeError("invalid managed broker owner token")
+        if values["protocol"] != BROKER_LIFECYCLE_PROTOCOL:
+            raise RuntimeError("unsupported managed broker lifecycle protocol")
+        return cls(values)
+
+    @property
+    def managed(self) -> bool:
+        return self._owner is not None
+
+    def attach_server(self, server: Any) -> None:
+        self._server = server
+
+    def authorized(self, supplied_token: str) -> bool:
+        if self._owner is None or re.fullmatch(r"[0-9A-Fa-f]{64}", supplied_token) is None:
+            return False
+        return hmac.compare_digest(supplied_token, self._owner["token"])
+
+    def identity(self) -> dict[str, Any]:
+        if self._owner is None:
+            raise RuntimeError("broker is not managed by an x64dbg plugin")
+        return {
+            "ok": True,
+            "managed": True,
+            "protocol": self._owner["protocol"],
+            "owner_pid": self._owner["pid"],
+            "owner_creation_time": self._owner["creation_time"],
+            "owner_instance_id": self._owner["instance_id"],
+            "broker_instance_id": self.broker_instance_id,
+        }
+
+    def request_shutdown(self) -> bool:
+        if self._server is None:
+            return False
+        self._server.should_exit = True
+        return True
 
 
 def _utc_now() -> str:
@@ -436,6 +512,36 @@ async def _api_health_route(request):
     return _json_response(_broker_snapshot())
 
 
+def _owner_auth_error():
+    return _json_response({
+        "ok": False,
+        "error": {
+            "code": "OWNER_AUTH_REQUIRED",
+            "message": "valid managed-broker owner authentication is required",
+        },
+    }, 403)
+
+
+async def _owner_identity_route(request):
+    lifecycle: BrokerLifecycle = request.app.state.broker_lifecycle
+    if not lifecycle.managed:
+        return _json_response({"ok": False, "error": {"code": "UNMANAGED_BROKER", "message": "broker has no plugin owner"}}, 404)
+    if not lifecycle.authorized(request.headers.get(BROKER_OWNER_HEADER, "")):
+        return _owner_auth_error()
+    return _json_response(lifecycle.identity())
+
+
+async def _owner_shutdown_route(request):
+    lifecycle: BrokerLifecycle = request.app.state.broker_lifecycle
+    if not lifecycle.managed:
+        return _json_response({"ok": False, "error": {"code": "UNMANAGED_BROKER", "message": "broker has no plugin owner"}}, 404)
+    if not lifecycle.authorized(request.headers.get(BROKER_OWNER_HEADER, "")):
+        return _owner_auth_error()
+    if not lifecycle.request_shutdown():
+        return _json_response({"ok": False, "error": {"code": "SHUTDOWN_UNAVAILABLE", "message": "broker server is not running"}}, 503)
+    return _json_response({"ok": True, "shutting_down": True})
+
+
 async def _api_instances_route(request):
     return _json_response({"ok": True, "instances": _broker_snapshot()["plugin_list"]})
 
@@ -563,6 +669,54 @@ class _StreamableHTTPASGIApp:
         await self.session_manager.handle_request(scope, receive, send)
 
 
+def _create_broker_application(lifecycle: BrokerLifecycle):
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    mcp_server = _create_broker_mcp_server()
+    session_manager = StreamableHTTPSessionManager(
+        app=mcp_server,
+        json_response=False,
+        stateless=False,
+    )
+    mcp_app = _StreamableHTTPASGIApp(session_manager)
+    app = Starlette(
+        routes=[
+            Route("/", endpoint=mcp_app, methods=["GET", "POST", "DELETE"]),
+            Route("/health", endpoint=_health_route, methods=["GET"]),
+            Route("/api/health", endpoint=_api_health_route, methods=["GET"]),
+            Route("/api/owner", endpoint=_owner_identity_route, methods=["GET"]),
+            Route("/api/owner/shutdown", endpoint=_owner_shutdown_route, methods=["POST"]),
+            Route("/api/instances", endpoint=_api_instances_route, methods=["GET"]),
+            Route("/api/sessions", endpoint=_api_sessions_route, methods=["GET"]),
+            Route("/api/register_session", endpoint=_register_session_route, methods=["POST"]),
+            Route("/api/unregister_session", endpoint=_unregister_session_route, methods=["POST"]),
+            Route("/rpc", endpoint=_rpc_proxy_route, methods=["POST"]),
+            Route("/{alias:str}/rpc", endpoint=_rpc_proxy_route, methods=["POST"]),
+        ],
+        lifespan=lambda app: session_manager.run(),
+    )
+    app.state.broker_lifecycle = lifecycle
+    return app
+
+
+def _create_broker_server(host: str, port: int, lifecycle: BrokerLifecycle):
+    import uvicorn
+
+    app = _create_broker_application(lifecycle)
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        timeout_graceful_shutdown=1,
+    )
+    server = uvicorn.Server(config)
+    lifecycle.attach_server(server)
+    return server
+
+
 def run_broker(argv: list[str]) -> None:
     global BROKER_WEB_ROOT
     host = BROKER_HOST
@@ -576,37 +730,11 @@ def run_broker(argv: list[str]) -> None:
         web_root = Path(argv[argv.index("--web-root") + 1])
     BROKER_WEB_ROOT = web_root
 
-    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    import uvicorn
+    lifecycle = BrokerLifecycle.from_environment()
+    server = _create_broker_server(host, port, lifecycle)
 
-    mcp_server = _create_broker_mcp_server()
-    session_manager = StreamableHTTPSessionManager(
-        app=mcp_server,
-        json_response=False,
-        stateless=False,
-    )
-    mcp_app = _StreamableHTTPASGIApp(session_manager)
-
-    app = Starlette(
-        routes=[
-            Route("/", endpoint=mcp_app, methods=["GET", "POST", "DELETE"]),
-            Route("/health", endpoint=_health_route, methods=["GET"]),
-            Route("/api/health", endpoint=_api_health_route, methods=["GET"]),
-            Route("/api/instances", endpoint=_api_instances_route, methods=["GET"]),
-            Route("/api/sessions", endpoint=_api_sessions_route, methods=["GET"]),
-            Route("/api/register_session", endpoint=_register_session_route, methods=["POST"]),
-            Route("/api/unregister_session", endpoint=_unregister_session_route, methods=["POST"]),
-            Route("/rpc", endpoint=_rpc_proxy_route, methods=["POST"]),
-            Route("/{alias:str}/rpc", endpoint=_rpc_proxy_route, methods=["POST"]),
-        ],
-        lifespan=lambda app: session_manager.run(),
-    )
-
-    print(f"x64dbg MCP broker listening on http://{host}:{port}", flush=True)
-    print(f"x64dbg MCP health page: http://{host}:{port}/health", flush=True)
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    print(f"x64dbg MCP broker starting on http://{host}:{port}", flush=True)
+    server.run()
 
 
 async def run_mcp() -> None:

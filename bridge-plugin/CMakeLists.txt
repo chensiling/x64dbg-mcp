@@ -70,6 +70,8 @@ target_link_libraries(mcp_bridge
     ${PLUGINSDK_DIR}/jansson/jansson_x64.lib
     Ws2_32.lib
     User32.lib
+    Bcrypt.lib
+    Iphlpapi.lib
 )
 
 add_custom_command(TARGET mcp_bridge POST_BUILD

@@ -34,6 +34,7 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | F-14 | done | integration-001 | Dependency, docs, and descriptions align | Runtime dependency is pinned to a verified range; schemas/descriptions match behavior; README is current |
 | F-15 | done | integration-001 | Automated regression and package verification | Contract tests, error tests, py_compile, C++ build, and packaged-server smoke checks pass |
 | F-16 | deferred | backlog | Multi-session selection and switching | Deferred by user; no current implementation requirement |
+| F-17 | review | broker-lifecycle-001 | Managed broker ownership, shutdown, and port conflict | Menu stop/restart reuses the owned PID; normal/forced x64dbg exit ends it; foreign listeners are reported and never changed |
 
 ## Task Completion Log
 
@@ -43,6 +44,7 @@ Make debugger results deterministic, mutations verifiable, heuristic signals non
 | `agent-core-001` | `done` | Implemented in `d1b3939`, `f38f8b3`, and `1bc9a39`; independent reviews blocked two rounds, then passed round 3 at `b0c4638` with no findings | 38 contract tests, full Python byte-compilation, 25 schema pairs, MCP 1.28 in-memory transport, and `pip check` passed after merge | Deploy the final package and validate mutation readback, target-bound undo, breakpoint rollback, and movement results in x64dbg |
 | `agent-analysis-001` | `done` | Implemented through `8dbd967`; independent reviews blocked rounds 1-11, then passed round 12 at `24b6983` with no findings | Merged at `585eae0`; 128 tests, Python byte-compilation, dependency check, 25 tools/50 schemas, static structured-fact audit, and independent 15-case/417-assertion fallback matrix passed | Deploy the final package and validate real event timing, native disassembly/function bounds, cross-page reads, and xref empty-result limitations in x64dbg |
 | `integration-001` | `done` | Implemented in `fa2a36f`, `174e454`, and `7205fd4`; independent reviews blocked rounds 1-2, then passed round 3 at `321fe34`; P3 README drift closed in `fa7fce9` | Merged at `56db95e`; main passed 162 tests, 19-file byte-compilation, dependency and 25 tools/50 schemas checks, VS2022 17.14 x64 clean build, exact 17-file package audit, and package-only MCP smoke | Deploy `build\mcp_bridge.dp64` with `build\x64dbg-mcp\` and run the unified live validation below |
+| `broker-lifecycle-001` | `review` | Managed child identity, suspended Job assignment, strict port conflict, bounded shutdown, and unload-safe HTTP/watchdog teardown implemented; independent review pending | 167 tests, full Python byte-compilation, 25 tools/50 schemas, dependency check, VS2022 x64 build, exact package audit, and package-only managed shutdown smoke pass | Deploy once after independent review, then run the managed-broker lifecycle matrix |
 
 ## Unified Live Validation
 

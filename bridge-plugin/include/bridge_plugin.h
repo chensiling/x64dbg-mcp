@@ -30,8 +30,11 @@
 extern HANDLE g_hHttpThread;
 extern HANDLE g_hWatchdogThread;
 extern HANDLE g_hBrokerProcess;
+extern HANDLE g_hStopEvent;
+extern HANDLE g_hHttpReadyEvent;
 extern SOCKET g_listenSocket;
 extern volatile LONG g_running;
+extern volatile LONG g_httpStartSucceeded;
 extern int g_pluginHandle;
 extern HMODULE g_hModule;
 extern volatile LONG g_mcpRunning;
@@ -161,6 +164,9 @@ void handle_http_client(SOCKET client);
 DWORD WINAPI http_client_thread(LPVOID param);
 bool bind_http_socket(SOCKET listenSocket, unsigned short* outPort);
 DWORD WINAPI http_thread(LPVOID param);
+bool prepare_http_clients();
+void interrupt_http_clients();
+bool http_clients_quiescent();
 
 // ---------------------------------------------------------------------------
 // Broker management (src/transport/broker.cpp)
@@ -173,7 +179,15 @@ void load_broker_config();
 bool parse_http_url(const char* url, char* host, size_t hostSize, unsigned short* port, char* path, size_t pathSize);
 bool broker_request(const char* method, const char* pathSuffix, const char* body, char* response, size_t responseSize);
 bool broker_health_ok();
-bool start_broker_process();
+enum broker_start_result
+{
+    BROKER_START_OWNED_HEALTHY,
+    BROKER_START_PORT_IN_USE,
+    BROKER_START_IDENTITY_MISMATCH,
+    BROKER_START_FAILED,
+};
+broker_start_result ensure_owned_broker(bool interactiveConflict);
+void shutdown_owned_broker(DWORD timeoutMs);
 void notify_broker_down_once();
 void register_or_unregister_session();
 DWORD WINAPI watchdog_thread(LPVOID param);
@@ -184,7 +198,7 @@ DWORD WINAPI watchdog_thread(LPVOID param);
 #define MENU_ENTRY_START_MCP 1
 #define MENU_ENTRY_STOP_MCP  2
 void start_mcp_server();
-void stop_mcp_server();
+bool stop_mcp_server(bool unregisterSession = true);
 
 // ---------------------------------------------------------------------------
 // Instance file management (src/transport/instance_file.cpp)

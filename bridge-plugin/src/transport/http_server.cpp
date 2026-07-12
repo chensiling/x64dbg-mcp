@@ -1,5 +1,125 @@
 #include "bridge_plugin.h"
 
+#define HTTP_CLIENT_IO_TIMEOUT_MS 1000
+#define HTTP_CLIENT_STOP_TIMEOUT_MS 1000
+#define HTTP_MAX_CLIENTS 64
+
+struct http_client_context
+{
+    SOCKET client;
+    HANDLE thread;
+    HANDLE startEvent;
+    http_client_context* next;
+};
+
+static SRWLOCK g_httpClientsLock = SRWLOCK_INIT;
+static http_client_context* g_httpClients = NULL;
+static volatile LONG g_httpWsaActive = 0;
+
+static size_t http_client_count_locked()
+{
+    size_t count = 0;
+    for(http_client_context* current = g_httpClients; current; current = current->next)
+        count++;
+    return count;
+}
+
+static bool remove_http_client_context(http_client_context* target)
+{
+    bool removed = false;
+    AcquireSRWLockExclusive(&g_httpClientsLock);
+    http_client_context** link = &g_httpClients;
+    while(*link)
+    {
+        if(*link == target)
+        {
+            *link = target->next;
+            removed = true;
+            break;
+        }
+        link = &(*link)->next;
+    }
+    ReleaseSRWLockExclusive(&g_httpClientsLock);
+    return removed;
+}
+
+static bool reap_http_clients(bool waitForAll, DWORD timeoutMs)
+{
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for(;;)
+    {
+        http_client_context* target = NULL;
+        AcquireSRWLockShared(&g_httpClientsLock);
+        for(http_client_context* current = g_httpClients; current; current = current->next)
+        {
+            if(WaitForSingleObject(current->thread, 0) == WAIT_OBJECT_0)
+            {
+                target = current;
+                break;
+            }
+            if(waitForAll && !target)
+                target = current;
+        }
+        bool empty = g_httpClients == NULL;
+        ReleaseSRWLockShared(&g_httpClientsLock);
+
+        if(empty)
+            return true;
+        if(!target)
+            return false;
+
+        DWORD wait = 0;
+        if(waitForAll)
+        {
+            ULONGLONG now = GetTickCount64();
+            if(now >= deadline)
+                return false;
+            wait = (DWORD)(deadline - now);
+        }
+        if(WaitForSingleObject(target->thread, wait) != WAIT_OBJECT_0)
+            return false;
+        if(remove_http_client_context(target))
+        {
+            CloseHandle(target->thread);
+            HeapFree(GetProcessHeap(), 0, target);
+        }
+    }
+}
+
+bool prepare_http_clients()
+{
+    return http_clients_quiescent();
+}
+
+void interrupt_http_clients()
+{
+    AcquireSRWLockShared(&g_httpClientsLock);
+    for(http_client_context* current = g_httpClients; current; current = current->next)
+    {
+        if(current->client != INVALID_SOCKET)
+            shutdown(current->client, SD_BOTH);
+        CancelSynchronousIo(current->thread);
+    }
+    ReleaseSRWLockShared(&g_httpClientsLock);
+}
+
+bool http_clients_quiescent()
+{
+    if(g_hHttpThread)
+        return false;
+    bool quiescent = reap_http_clients(false, 0);
+    if(quiescent && !g_hHttpThread && InterlockedExchange(&g_httpWsaActive, 0))
+        WSACleanup();
+    return quiescent;
+}
+
+static void signal_http_start(bool succeeded)
+{
+    InterlockedExchange(&g_httpStartSucceeded, succeeded ? 1 : 0);
+    if(g_hHttpReadyEvent)
+        SetEvent(g_hHttpReadyEvent);
+}
+
 bool send_all(SOCKET sock, const char* data, int len)
 {
     int sentTotal = 0;
@@ -76,6 +196,8 @@ void handle_http_client(SOCKET client)
         send_http_response(client, 500, "Internal Server Error", "application/json", "{\"error\":\"allocation failed\"}");
         return;
     }
+    buf[0] = '\0';
+    out_buf[0] = '\0';
 
     int total = 0;
     int headerLen = 0;
@@ -154,11 +276,60 @@ void handle_http_client(SOCKET client)
 
 DWORD WINAPI http_client_thread(LPVOID param)
 {
-    SOCKET client = (SOCKET)(UINT_PTR)param;
-    handle_http_client(client);
-    shutdown(client, SD_BOTH);
-    closesocket(client);
+    http_client_context* context = (http_client_context*)param;
+    DWORD startResult = WaitForSingleObject(context->startEvent, INFINITE);
+    CloseHandle(context->startEvent);
+    context->startEvent = NULL;
+    SOCKET client = context->client;
+    if(startResult == WAIT_OBJECT_0)
+        handle_http_client(client);
+    AcquireSRWLockExclusive(&g_httpClientsLock);
+    if(context->client != INVALID_SOCKET)
+    {
+        shutdown(context->client, SD_BOTH);
+        closesocket(context->client);
+        context->client = INVALID_SOCKET;
+    }
+    ReleaseSRWLockExclusive(&g_httpClientsLock);
     return 0;
+}
+
+static bool start_http_client(SOCKET client)
+{
+    int timeout = HTTP_CLIENT_IO_TIMEOUT_MS;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+
+    AcquireSRWLockShared(&g_httpClientsLock);
+    bool atCapacity = http_client_count_locked() >= HTTP_MAX_CLIENTS;
+    ReleaseSRWLockShared(&g_httpClientsLock);
+    if(atCapacity)
+        return false;
+
+    http_client_context* context = (http_client_context*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(http_client_context));
+    if(!context)
+        return false;
+    context->client = client;
+    context->startEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if(!context->startEvent)
+    {
+        HeapFree(GetProcessHeap(), 0, context);
+        return false;
+    }
+    context->thread = CreateThread(NULL, 0, http_client_thread, context, 0, NULL);
+    if(!context->thread)
+    {
+        CloseHandle(context->startEvent);
+        HeapFree(GetProcessHeap(), 0, context);
+        return false;
+    }
+
+    AcquireSRWLockExclusive(&g_httpClientsLock);
+    context->next = g_httpClients;
+    g_httpClients = context;
+    ReleaseSRWLockExclusive(&g_httpClientsLock);
+    SetEvent(context->startEvent);
+    return true;
 }
 
 bool bind_http_socket(SOCKET listenSocket, unsigned short* outPort)
@@ -187,14 +358,18 @@ DWORD WINAPI http_thread(LPVOID param)
     if(WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
     {
         log_msg("[MCP Bridge] WSAStartup failed");
+        signal_http_start(false);
         return 0;
     }
+    InterlockedExchange(&g_httpWsaActive, 1);
 
     SOCKET listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if(listenSocket == INVALID_SOCKET)
     {
         log_msg("[MCP Bridge] Failed to create HTTP socket");
         WSACleanup();
+        InterlockedExchange(&g_httpWsaActive, 0);
+        signal_http_start(false);
         return 0;
     }
 
@@ -204,6 +379,17 @@ DWORD WINAPI http_thread(LPVOID param)
         log_msg("[MCP Bridge] Failed to bind HTTP server on %s:%u-%u", HTTP_HOST, HTTP_PORT_START, HTTP_PORT_END);
         closesocket(listenSocket);
         WSACleanup();
+        InterlockedExchange(&g_httpWsaActive, 0);
+        signal_http_start(false);
+        return 0;
+    }
+
+    if(!InterlockedCompareExchange(&g_running, 0, 0))
+    {
+        closesocket(listenSocket);
+        WSACleanup();
+        InterlockedExchange(&g_httpWsaActive, 0);
+        signal_http_start(false);
         return 0;
     }
 
@@ -211,29 +397,50 @@ DWORD WINAPI http_thread(LPVOID param)
     g_httpPort = port;
     write_instance_file();
     log_msg("[MCP Bridge] HTTP server listening on http://%s:%u", HTTP_HOST, (unsigned int)g_httpPort);
+    signal_http_start(true);
 
     while(InterlockedCompareExchange(&g_running, 0, 0))
     {
-        SOCKET client = accept(listenSocket, NULL, NULL);
-        if(client == INVALID_SOCKET)
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(listenSocket, &readSet);
+        timeval timeout = {0};
+        timeout.tv_usec = 200000;
+        int selected = select(0, &readSet, NULL, NULL, &timeout);
+        reap_http_clients(false, 0);
+        if(selected == SOCKET_ERROR)
         {
             if(InterlockedCompareExchange(&g_running, 0, 0))
                 Sleep(50);
             continue;
         }
-        HANDLE thread = CreateThread(NULL, 0, http_client_thread, (LPVOID)(UINT_PTR)client, 0, NULL);
-        if(thread)
-            CloseHandle(thread);
-        else
+        if(selected == 0 || !FD_ISSET(listenSocket, &readSet))
+            continue;
+
+        SOCKET client = accept(listenSocket, NULL, NULL);
+        if(client == INVALID_SOCKET)
+            continue;
+        if(!InterlockedCompareExchange(&g_running, 0, 0) || !start_http_client(client))
         {
+            if(InterlockedCompareExchange(&g_running, 0, 0))
+                send_http_response(client, 503, "Service Unavailable", "application/json", "{\"error\":\"HTTP worker capacity reached\"}");
             shutdown(client, SD_BOTH);
             closesocket(client);
         }
     }
 
-    delete_instance_file();
-    g_listenSocket = INVALID_SOCKET;
     closesocket(listenSocket);
-    WSACleanup();
+    g_listenSocket = INVALID_SOCKET;
+    interrupt_http_clients();
+    bool workersStopped = reap_http_clients(true, HTTP_CLIENT_STOP_TIMEOUT_MS);
+    if(!workersStopped)
+        log_msg("[MCP Bridge] Active HTTP workers did not stop within 1 second");
+
+    delete_instance_file();
+    if(workersStopped)
+    {
+        WSACleanup();
+        InterlockedExchange(&g_httpWsaActive, 0);
+    }
     return 0;
 }

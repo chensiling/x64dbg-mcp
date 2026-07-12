@@ -1,0 +1,43 @@
+# Broker Lifecycle Delivery Analysis
+
+## Module Decomposition
+
+| Module | Inputs | Outputs | Dependencies |
+|---|---|---|---|
+| C++ broker ownership | `broker_url`, Windows process/job state, strict health response | Owned child handle/job/identity or a typed startup failure | Win32 process, Job Object, and Winsock APIs |
+| C++ plugin lifecycle | Menu events, `plugstop`, debugger detach/stop | Deterministic bridge and broker transitions | Broker ownership and HTTP worker shutdown |
+| Python broker lifecycle | Launch environment, owner probes, shutdown request | Identity-bearing health and bounded Uvicorn exit | Starlette, Uvicorn, MCP session manager |
+| Integration and packaging | C++ and Python implementations | Deployable package and live acceptance evidence | All modules above |
+
+These concerns form one delivery task because ownership identity is created by
+C++, consumed by Python, and required by both startup reuse and shutdown.
+
+## Integration Enumeration
+
+1. `start_mcp_server` asks the broker layer to classify the configured endpoint
+   before declaring the plugin bridge running.
+2. The broker layer creates Python suspended, assigns the Job Object, injects
+   owner identity, resumes it, and verifies the real authenticated endpoint.
+3. Menu stop joins watchdog/HTTP activity but retains the owned broker state.
+4. Menu restart proves the retained process and identity before reuse.
+5. `plugstop` joins plugin activity, requests authenticated Python shutdown,
+   waits, applies owned-handle fallback, and closes the Job Object.
+6. Process termination closes the last Job Object handle and ends the child
+   even when `plugstop` cannot execute.
+7. The build copies the changed Python server and tests the package entry point,
+   not a mock broker implementation.
+
+## Delivery Order
+
+```text
+architecture contract
+        |
+        v
+C++ ownership/lifecycle + Python shutdown protocol
+        |
+        v
+focused tests and package build
+        |
+        v
+independent review -> live x64dbg acceptance
+```
