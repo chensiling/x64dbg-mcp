@@ -184,6 +184,7 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         self.assertIn("deadline_cleanup_run", self.lifecycle_harness)
         self.assertIn("test_final_commit_miss_emergency_cleanup", self.lifecycle_harness)
         self.assertIn("test_listener_late_publish_is_sealed", self.lifecycle_harness)
+        self.assertIn("test_info_metadata_action_is_seal_aware", self.lifecycle_harness)
 
     def test_menu_operations_and_unload_cleanup_have_one_owner(self) -> None:
         start = _function_body(self.plugin, "void start_mcp_server()")
@@ -251,13 +252,34 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         self.assertNotIn("listener_admission_initialize", http_thread)
 
         admission_publish = _function_body(self.listener_admission, "bool listener_admission_finish_publish")
+        admission_metadata = _function_body(self.listener_admission, "bool listener_admission_run_metadata")
         admission_seal = _function_body(self.listener_admission, "bool listener_admission_seal_until")
         admission_clear = _function_body(self.listener_admission, "bool listener_admission_clear_metadata_until")
         self.assertIn("metadataSealed", admission_publish)
         self.assertIn("owned_listener_publish", admission_publish)
+        self.assertIn("listener_admission_begin_publish", admission_metadata)
+        self.assertIn("AcquireSRWLockExclusive(&admission->metadataLock)", admission_metadata)
+        self.assertIn("metadataSealed", admission_metadata)
+        self.assertIn("OWNED_LISTENER_EMPTY", admission_metadata)
+        self.assertIn("OWNED_LISTENER_HANDLE", admission_metadata)
+        self.assertIn("listener_admission_cancel_publish", admission_metadata)
         self.assertIn("listener_admission_seal(admission)", admission_seal)
         self.assertIn("publishers", admission_clear)
         self.assertIn("acquire_until", admission_clear)
+
+        metadata_writer = _function_body(self.http, "static void write_http_instance_metadata")
+        listener_metadata = _function_body(self.http, "static void publish_http_listener_metadata")
+        instance_info = _function_body(self.http, "void send_instance_info")
+        self.assertIn("write_instance_file()", metadata_writer)
+        self.assertIn("write_http_instance_metadata(NULL)", listener_metadata)
+        self.assertIn("listener_admission_run_metadata(&g_httpAdmission", instance_info)
+        self.assertIn("write_http_instance_metadata", instance_info)
+        self.assertLess(instance_info.index("listener_admission_run_metadata"),
+                        instance_info.index("build_instance_info_json"))
+        self.assertIn("send_http_response", instance_info)
+        self.assertNotIn("write_instance_file()", instance_info)
+        self.assertEqual(self.http.count("write_instance_file();"), 1)
+        self.assertEqual(self.all_native_sources.count("write_instance_file("), 3)
 
         job_release = _function_body(self.broker, "bool release_owned_broker_job_for_cleanup")
         self.assertIn("take_broker_job", job_release)

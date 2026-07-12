@@ -84,6 +84,23 @@ bool listener_admission_publish(listener_admission* admission, SOCKET listener, 
     return listener_admission_finish_publish(admission, listener, accepting, publishMetadata, context);
 }
 
+bool listener_admission_run_metadata(listener_admission* admission,
+    listener_metadata_callback action, void* context)
+{
+    if(!admission || !action || !listener_admission_begin_publish(admission))
+        return false;
+
+    AcquireSRWLockExclusive(&admission->metadataLock);
+    owned_listener_state state = owned_listener_get_state(&admission->listener);
+    bool allowed = !InterlockedCompareExchange(&admission->metadataSealed, 0, 0) &&
+        (state == OWNED_LISTENER_EMPTY || state == OWNED_LISTENER_HANDLE);
+    if(allowed)
+        action(context);
+    ReleaseSRWLockExclusive(&admission->metadataLock);
+    listener_admission_cancel_publish(admission);
+    return allowed;
+}
+
 bool listener_admission_seal(listener_admission* admission)
 {
     if(!admission)

@@ -22,6 +22,12 @@ struct http_listener_metadata
     unsigned short port;
 };
 
+static void write_http_instance_metadata(void* context)
+{
+    (void)context;
+    write_instance_file();
+}
+
 static size_t http_client_count_locked()
 {
     size_t count = 0;
@@ -141,7 +147,7 @@ static void publish_http_listener_metadata(void* rawContext)
 {
     http_listener_metadata* metadata = (http_listener_metadata*)rawContext;
     g_httpPort = metadata->port;
-    write_instance_file();
+    write_http_instance_metadata(NULL);
 }
 
 static void clear_http_listener_metadata(void* context)
@@ -245,7 +251,7 @@ int get_http_content_length(const char* headers)
 
 void send_instance_info(SOCKET client)
 {
-    write_instance_file();
+    listener_admission_run_metadata(&g_httpAdmission, write_http_instance_metadata, NULL);
     json_t* info = build_instance_info_json();
     char* body = json_dumps(info, JSON_COMPACT);
     json_decref(info);

@@ -917,6 +917,112 @@ static int test_listener_late_publish_is_sealed()
     return 0;
 }
 
+struct info_metadata_fixture
+{
+    listener_admission admission;
+    SOCKET listener;
+    DWORD port;
+    HANDLE accepted;
+    HANDLE continueWrite;
+    volatile LONG metadataWrites;
+    volatile LONG metadataPort;
+    char instanceFile[MAX_PATH];
+    bool writeResult;
+};
+
+static void info_publish_metadata(void* rawContext)
+{
+    info_metadata_fixture* fixture = (info_metadata_fixture*)rawContext;
+    InterlockedExchange(&fixture->metadataPort, (LONG)fixture->port);
+    snprintf(fixture->instanceFile, sizeof(fixture->instanceFile), "published-instance.json");
+}
+
+static void info_write_metadata(void* rawContext)
+{
+    info_metadata_fixture* fixture = (info_metadata_fixture*)rawContext;
+    InterlockedIncrement(&fixture->metadataWrites);
+    snprintf(fixture->instanceFile, sizeof(fixture->instanceFile), "info-instance.json");
+}
+
+static void info_clear_metadata(void* rawContext)
+{
+    info_metadata_fixture* fixture = (info_metadata_fixture*)rawContext;
+    InterlockedExchange(&fixture->metadataPort, 0);
+    fixture->instanceFile[0] = '\0';
+}
+
+static DWORD WINAPI delayed_info_write_thread(LPVOID param)
+{
+    info_metadata_fixture* fixture = (info_metadata_fixture*)param;
+    SetEvent(fixture->accepted);
+    WaitForSingleObject(fixture->continueWrite, INFINITE);
+    fixture->writeResult = listener_admission_run_metadata(&fixture->admission,
+        info_write_metadata, fixture);
+    return 0;
+}
+
+static int test_info_metadata_action_is_seal_aware()
+{
+    info_metadata_fixture fixture = {0};
+    listener_admission_initialize(&fixture.admission);
+    fixture.accepted = CreateEventA(NULL, TRUE, FALSE, NULL);
+    fixture.continueWrite = CreateEventA(NULL, TRUE, FALSE, NULL);
+    fixture.listener = create_bound_listener_socket(0, &fixture.port);
+    if(!fixture.accepted || !fixture.continueWrite || fixture.listener == INVALID_SOCKET ||
+        !listener_admission_publish(&fixture.admission, fixture.listener, true,
+            info_publish_metadata, &fixture))
+    {
+        return 60;
+    }
+    fixture.listener = INVALID_SOCKET;
+
+    HANDLE worker = CreateThread(NULL, 0, delayed_info_write_thread, &fixture, 0, NULL);
+    if(!worker || WaitForSingleObject(fixture.accepted, 1000) != WAIT_OBJECT_0)
+        return 61;
+    if(!listener_admission_seal_until(&fixture.admission, GetTickCount64() + 500,
+        info_clear_metadata, &fixture) || fixture.metadataPort || fixture.instanceFile[0] ||
+        !port_can_bind(fixture.port))
+    {
+        return 62;
+    }
+
+    LONG clearedPort = InterlockedCompareExchange(&fixture.metadataPort, 0, 0);
+    SetEvent(fixture.continueWrite);
+    if(WaitForSingleObject(worker, 1000) != WAIT_OBJECT_0 || fixture.writeResult ||
+        fixture.metadataWrites || fixture.metadataPort != clearedPort || fixture.instanceFile[0])
+    {
+        return 63;
+    }
+
+    if(!listener_admission_reset(&fixture.admission))
+        return 64;
+    fixture.listener = create_bound_listener_socket(fixture.port, NULL);
+    if(fixture.listener == INVALID_SOCKET || !listener_admission_publish(&fixture.admission,
+        fixture.listener, true, info_publish_metadata, &fixture))
+    {
+        return 65;
+    }
+    fixture.listener = INVALID_SOCKET;
+    InterlockedExchange(&fixture.metadataWrites, 0);
+    if(!listener_admission_run_metadata(&fixture.admission, info_write_metadata, &fixture) ||
+        fixture.metadataWrites != 1 || fixture.metadataPort != (LONG)fixture.port ||
+        strcmp(fixture.instanceFile, "info-instance.json") != 0)
+    {
+        return 66;
+    }
+    if(!listener_admission_seal_until(&fixture.admission, GetTickCount64() + 500,
+        info_clear_metadata, &fixture) || !port_can_bind(fixture.port))
+    {
+        return 67;
+    }
+
+    CloseHandle(worker);
+    CloseHandle(fixture.accepted);
+    CloseHandle(fixture.continueWrite);
+    puts("info metadata admission: sealed worker write rejected, normal lifecycle write allowed");
+    return 0;
+}
+
 int main()
 {
     volatile LONG activeOperation = 0;
@@ -962,9 +1068,12 @@ int main()
     if(emergencyResult)
         return emergencyResult;
     int listenerResult = test_listener_late_publish_is_sealed();
-    WSACleanup();
     if(listenerResult)
         return listenerResult;
+    int infoMetadataResult = test_info_metadata_action_is_seal_aware();
+    WSACleanup();
+    if(infoMetadataResult)
+        return infoMetadataResult;
 
     puts("production transactions and deadline coordinator released broker/job/listener before deadline");
     return 0;
