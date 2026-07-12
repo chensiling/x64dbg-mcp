@@ -29,8 +29,12 @@ cl.exe /nologo /O2 /MD /LD /EHsc ^
     "%SCRIPT_DIR%src\plugin.cpp" ^
     "%SCRIPT_DIR%src\dispatch.cpp" ^
     "%SCRIPT_DIR%src\common\util.cpp" ^
+    "%SCRIPT_DIR%src\common\lifecycle_gate.cpp" ^
+    "%SCRIPT_DIR%src\common\module_lifetime.cpp" ^
     "%SCRIPT_DIR%src\transport\http_server.cpp" ^
     "%SCRIPT_DIR%src\transport\broker.cpp" ^
+    "%SCRIPT_DIR%src\transport\socket_owner.cpp" ^
+    "%SCRIPT_DIR%src\transport\owned_socket_io.cpp" ^
     "%SCRIPT_DIR%src\transport\instance_file.cpp" ^
     "%SCRIPT_DIR%src\commands\memory.cpp" ^
     "%SCRIPT_DIR%src\commands\registers.cpp" ^

@@ -1,7 +1,6 @@
 #include "bridge_plugin.h"
 
 #define HTTP_CLIENT_IO_TIMEOUT_MS 1000
-#define HTTP_CLIENT_STOP_TIMEOUT_MS 1000
 #define HTTP_MAX_CLIENTS 64
 
 struct http_client_context
@@ -45,7 +44,8 @@ static bool remove_http_client_context(http_client_context* target)
 
 static bool reap_http_clients(bool waitForAll, DWORD timeoutMs)
 {
-    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    bool waitIndefinitely = timeoutMs == INFINITE;
+    ULONGLONG deadline = waitIndefinitely ? 0 : GetTickCount64() + timeoutMs;
     for(;;)
     {
         http_client_context* target = NULL;
@@ -71,10 +71,15 @@ static bool reap_http_clients(bool waitForAll, DWORD timeoutMs)
         DWORD wait = 0;
         if(waitForAll)
         {
-            ULONGLONG now = GetTickCount64();
-            if(now >= deadline)
-                return false;
-            wait = (DWORD)(deadline - now);
+            if(waitIndefinitely)
+                wait = INFINITE;
+            else
+            {
+                ULONGLONG now = GetTickCount64();
+                if(now >= deadline)
+                    return false;
+                wait = (DWORD)(deadline - now);
+            }
         }
         if(WaitForSingleObject(target->thread, wait) != WAIT_OBJECT_0)
             return false;
@@ -111,6 +116,18 @@ bool http_clients_quiescent()
     if(quiescent && !g_hHttpThread && InterlockedExchange(&g_httpWsaActive, 0))
         WSACleanup();
     return quiescent;
+}
+
+bool wait_for_http_clients(DWORD timeoutMs)
+{
+    interrupt_http_clients();
+    return reap_http_clients(true, timeoutMs);
+}
+
+void cleanup_http_transport()
+{
+    if(reap_http_clients(false, 0) && InterlockedExchange(&g_httpWsaActive, 0))
+        WSACleanup();
 }
 
 static void signal_http_start(bool succeeded)
@@ -432,9 +449,9 @@ DWORD WINAPI http_thread(LPVOID param)
     closesocket(listenSocket);
     g_listenSocket = INVALID_SOCKET;
     interrupt_http_clients();
-    bool workersStopped = reap_http_clients(true, HTTP_CLIENT_STOP_TIMEOUT_MS);
+    bool workersStopped = reap_http_clients(false, 0);
     if(!workersStopped)
-        log_msg("[MCP Bridge] Active HTTP workers did not stop within 1 second");
+        log_msg("[MCP Bridge] Active HTTP workers are draining under the plugin module lifetime guard");
 
     delete_instance_file();
     if(workersStopped)

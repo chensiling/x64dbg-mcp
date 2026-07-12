@@ -1,6 +1,5 @@
 #include "bridge_plugin.h"
 #include <bcrypt.h>
-#include <iphlpapi.h>
 
 #define BROKER_LIFECYCLE_PROTOCOL "1"
 #define BROKER_OWNER_HEADER "X-X64dbg-MCP-Owner-Token"
@@ -20,6 +19,12 @@ static char g_brokerInstanceId[33] = {0};
 static volatile LONG g_conflictLogged = 0;
 static volatile LONG g_conflictDialogShown = 0;
 static volatile LONG g_downLogged = 0;
+static volatile LONG g_runtimeConflictLogged = 0;
+
+static bool broker_stop_requested()
+{
+    return lifecycle_stop_requested(g_hStopEvent);
+}
 
 void get_target_hint(char* out, size_t outSize)
 {
@@ -229,7 +234,7 @@ static bool broker_send_all(SOCKET sock, const char* data, int length, ULONGLONG
 }
 
 static bool broker_request_internal(const char* method, const char* pathSuffix, const char* body,
-    const char* ownerToken, char* response, size_t responseSize, ULONGLONG deadline)
+    const char* ownerToken, char* response, size_t responseSize, ULONGLONG deadline, DWORD expectedPid)
 {
     char host[128] = {0};
     char basePath[256] = {0};
@@ -293,7 +298,6 @@ static bool broker_request_internal(const char* method, const char* pathSuffix, 
             return false;
         }
     }
-
     const char* payload = body ? body : "";
     char authHeader[160] = {0};
     if(ownerToken && ownerToken[0])
@@ -309,7 +313,9 @@ static bool broker_request_internal(const char* method, const char* pathSuffix, 
         "Connection: close\r\n"
         "\r\n",
         method, path, host, (unsigned int)port, authHeader, (unsigned int)strlen(payload));
-    bool ok = headerLen > 0 && broker_send_all(sock, header, headerLen, deadline) &&
+    DWORD prefixBytesSent = 0;
+    bool ok = headerLen > 0 && send_owned_socket_prefix(sock, g_hBrokerProcess, expectedPid,
+        header, headerLen, deadline, &prefixBytesSent) && prefixBytesSent == (DWORD)headerLen &&
         (!payload[0] || broker_send_all(sock, payload, (int)strlen(payload), deadline));
     char localResponse[2048] = {0};
     char* responseBuffer = response && responseSize > 0 ? response : localResponse;
@@ -353,8 +359,13 @@ static bool broker_request_internal(const char* method, const char* pathSuffix, 
 
 bool broker_request(const char* method, const char* pathSuffix, const char* body, char* response, size_t responseSize)
 {
-    return broker_request_internal(method, pathSuffix, body, NULL, response, responseSize,
-        broker_deadline_after(BROKER_IO_TIMEOUT_MS));
+    ULONGLONG deadline = broker_deadline_after(BROKER_IO_TIMEOUT_MS);
+    if(!lifecycle_acquire_lock_until(&g_brokerLock, deadline))
+        return false;
+    bool result = broker_request_internal(method, pathSuffix, body, NULL, response, responseSize,
+        deadline, g_brokerPid);
+    ReleaseSRWLockExclusive(&g_brokerLock);
+    return result;
 }
 
 enum endpoint_state
@@ -568,66 +579,14 @@ enum owner_probe_result
     OWNER_PROBE_MATCH,
     OWNER_PROBE_UNREACHABLE,
     OWNER_PROBE_MISMATCH,
-    OWNER_PROBE_FOREIGN,
 };
 
-enum listener_owner
-{
-    LISTENER_NONE,
-    LISTENER_OWNED,
-    LISTENER_FOREIGN,
-    LISTENER_QUERY_FAILED,
-};
-
-static listener_owner query_listener_owner()
-{
-    char host[128] = {0};
-    char path[8] = {0};
-    unsigned short configuredPort = 0;
-    if(!parse_http_url(g_brokerConfig.brokerUrl, host, sizeof(host), &configuredPort, path, sizeof(path)))
-        return LISTENER_QUERY_FAILED;
-
-    ULONG size = 0;
-    DWORD status = GetExtendedTcpTable(NULL, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
-    if(status != ERROR_INSUFFICIENT_BUFFER || size == 0)
-        return LISTENER_QUERY_FAILED;
-    MIB_TCPTABLE_OWNER_PID* table = (MIB_TCPTABLE_OWNER_PID*)HeapAlloc(GetProcessHeap(), 0, size);
-    if(!table)
-        return LISTENER_QUERY_FAILED;
-    status = GetExtendedTcpTable(table, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
-    if(status != NO_ERROR)
-    {
-        HeapFree(GetProcessHeap(), 0, table);
-        return LISTENER_QUERY_FAILED;
-    }
-
-    listener_owner result = LISTENER_NONE;
-    DWORD loopback = htonl(INADDR_LOOPBACK);
-    for(DWORD i = 0; i < table->dwNumEntries; i++)
-    {
-        const MIB_TCPROW_OWNER_PID* row = &table->table[i];
-        unsigned short rowPort = ntohs((u_short)row->dwLocalPort);
-        if(rowPort == configuredPort && row->dwLocalAddr == loopback)
-        {
-            result = row->dwOwningPid == g_brokerPid ? LISTENER_OWNED : LISTENER_FOREIGN;
-            break;
-        }
-    }
-    HeapFree(GetProcessHeap(), 0, table);
-    return result;
-}
-
-static owner_probe_result probe_owned_broker(ULONGLONG deadline)
+static owner_probe_result probe_owned_broker_locked(ULONGLONG deadline)
 {
     if(!g_hBrokerProcess || !g_ownerToken[0])
         return OWNER_PROBE_UNREACHABLE;
-    listener_owner owner = query_listener_owner();
-    if(owner == LISTENER_FOREIGN)
-        return OWNER_PROBE_FOREIGN;
-    if(owner != LISTENER_OWNED)
-        return OWNER_PROBE_UNREACHABLE;
     char response[4096] = {0};
-    if(!broker_request_internal("GET", "/api/owner", "", g_ownerToken, response, sizeof(response), deadline))
+    if(!broker_request_internal("GET", "/api/owner", "", g_ownerToken, response, sizeof(response), deadline, g_brokerPid))
         return OWNER_PROBE_UNREACHABLE;
 
     const char* body = strstr(response, "\r\n\r\n");
@@ -663,7 +622,7 @@ bool broker_health_ok()
 {
     AcquireSRWLockExclusive(&g_brokerLock);
     bool healthy = g_hBrokerProcess && WaitForSingleObject(g_hBrokerProcess, 0) == WAIT_TIMEOUT &&
-        probe_owned_broker(broker_deadline_after(BROKER_IO_TIMEOUT_MS)) == OWNER_PROBE_MATCH;
+        probe_owned_broker_locked(broker_deadline_after(BROKER_IO_TIMEOUT_MS)) == OWNER_PROBE_MATCH;
     ReleaseSRWLockExclusive(&g_brokerLock);
     return healthy;
 }
@@ -706,8 +665,27 @@ static void notify_broker_conflict(bool interactive)
     }
 }
 
-static broker_start_result launch_owned_broker(const char* host, unsigned short port, bool interactiveConflict)
+void reset_broker_notifications()
 {
+    InterlockedExchange(&g_conflictLogged, 0);
+    InterlockedExchange(&g_conflictDialogShown, 0);
+    InterlockedExchange(&g_downLogged, 0);
+    InterlockedExchange(&g_runtimeConflictLogged, 0);
+}
+
+static void transition_runtime_broker_conflict()
+{
+    bool firstNotification = lifecycle_transition_runtime_conflict(&g_mcpRunning, &g_running,
+        &g_sessionRegistered, g_hStopEvent, &g_runtimeConflictLogged);
+    interrupt_http_clients();
+    if(firstNotification)
+        log_msg("[MCP Bridge] MCP bridge stopped after a runtime broker port conflict; update both configured URLs, then use Start MCP again");
+}
+
+static broker_start_result launch_owned_broker_locked(const char* host, unsigned short port, bool interactiveConflict)
+{
+    if(broker_stop_requested())
+        return BROKER_START_FAILED;
     if(g_brokerConfig.serverScript[0] == '\0')
     {
         log_msg("[MCP Bridge] Broker startup failed: server_script is not configured");
@@ -718,7 +696,11 @@ static broker_start_result launch_owned_broker(const char* host, unsigned short 
         log_msg("[MCP Bridge] Broker startup failed: unable to create owner identity");
         return BROKER_START_FAILED;
     }
+    if(broker_stop_requested())
+        return BROKER_START_FAILED;
     if(!ensure_broker_job())
+        return BROKER_START_FAILED;
+    if(broker_stop_requested())
         return BROKER_START_FAILED;
 
     size_t environmentSize = 0;
@@ -743,6 +725,13 @@ static broker_start_result launch_owned_broker(const char* host, unsigned short 
         log_msg("[MCP Bridge] Broker startup failed: launch command is too long");
         return BROKER_START_FAILED;
     }
+    if(broker_stop_requested())
+    {
+        SecureZeroMemory(environment, environmentSize);
+        HeapFree(GetProcessHeap(), 0, environment);
+        SecureZeroMemory(cmd, sizeof(cmd));
+        return BROKER_START_FAILED;
+    }
 
     STARTUPINFOA si = {0};
     PROCESS_INFORMATION pi = {0};
@@ -761,6 +750,16 @@ static broker_start_result launch_owned_broker(const char* host, unsigned short 
         return BROKER_START_FAILED;
     }
 
+    if(broker_stop_requested())
+    {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        log_msg("[MCP Bridge] Broker launch was cancelled before Job assignment");
+        return BROKER_START_FAILED;
+    }
+
     if(!AssignProcessToJobObject(g_hBrokerJob, pi.hProcess))
     {
         DWORD error = GetLastError();
@@ -769,6 +768,15 @@ static broker_start_result launch_owned_broker(const char* host, unsigned short 
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         log_msg("[MCP Bridge] Broker startup failed: AssignProcessToJobObject error %lu; suspended child was reclaimed", error);
+        return BROKER_START_FAILED;
+    }
+    if(broker_stop_requested())
+    {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        log_msg("[MCP Bridge] Broker launch was cancelled before child resume");
         return BROKER_START_FAILED;
     }
     if(ResumeThread(pi.hThread) == (DWORD)-1)
@@ -793,10 +801,10 @@ static broker_start_result launch_owned_broker(const char* host, unsigned short 
     {
         if(WaitForSingleObject(g_hBrokerProcess, 0) == WAIT_OBJECT_0)
             break;
-        lastProbe = probe_owned_broker(broker_bounded_deadline(readinessDeadline, BROKER_IO_TIMEOUT_MS));
+        lastProbe = probe_owned_broker_locked(broker_bounded_deadline(readinessDeadline, BROKER_IO_TIMEOUT_MS));
         if(lastProbe == OWNER_PROBE_MATCH)
             return BROKER_START_OWNED_HEALTHY;
-        if(lastProbe == OWNER_PROBE_MISMATCH || lastProbe == OWNER_PROBE_FOREIGN)
+        if(lastProbe == OWNER_PROBE_MISMATCH)
             break;
         ULONGLONG now = GetTickCount64();
         if(now >= readinessDeadline)
@@ -817,7 +825,7 @@ static broker_start_result launch_owned_broker(const char* host, unsigned short 
         notify_broker_conflict(interactiveConflict);
         return BROKER_START_IDENTITY_MISMATCH;
     }
-    if(endpointBeforeCleanup == ENDPOINT_IN_USE || lastProbe == OWNER_PROBE_MISMATCH || lastProbe == OWNER_PROBE_FOREIGN)
+    if(endpointBeforeCleanup == ENDPOINT_IN_USE || lastProbe == OWNER_PROBE_MISMATCH)
         log_msg("[MCP Bridge] Broker startup failed: the reclaimed owned child did not return the expected authenticated identity");
     log_msg("[MCP Bridge] Broker startup failed: owned child did not pass authenticated readiness checks");
     return BROKER_START_FAILED;
@@ -825,7 +833,7 @@ static broker_start_result launch_owned_broker(const char* host, unsigned short 
 
 static broker_start_result ensure_owned_broker_locked(bool interactiveConflict)
 {
-    if(g_hStopEvent && WaitForSingleObject(g_hStopEvent, 0) == WAIT_OBJECT_0)
+    if(broker_stop_requested())
         return BROKER_START_FAILED;
     char host[128] = {0};
     char basePath[8] = {0};
@@ -841,7 +849,7 @@ static broker_start_result ensure_owned_broker_locked(bool interactiveConflict)
         DWORD processState = WaitForSingleObject(g_hBrokerProcess, 0);
         if(processState == WAIT_TIMEOUT)
         {
-            owner_probe_result probe = probe_owned_broker(broker_deadline_after(BROKER_IO_TIMEOUT_MS));
+            owner_probe_result probe = probe_owned_broker_locked(broker_deadline_after(BROKER_IO_TIMEOUT_MS));
             if(probe == OWNER_PROBE_MATCH)
                 return BROKER_START_OWNED_HEALTHY;
             close_owned_process(true);
@@ -856,7 +864,7 @@ static broker_start_result ensure_owned_broker_locked(bool interactiveConflict)
                 log_msg("[MCP Bridge] Broker restart failed: unable to recheck the endpoint after reclaiming the unresponsive owned child");
                 return BROKER_START_FAILED;
             }
-            return launch_owned_broker(host, port, interactiveConflict);
+            return launch_owned_broker_locked(host, port, interactiveConflict);
         }
         if(processState == WAIT_FAILED)
         {
@@ -877,7 +885,7 @@ static broker_start_result ensure_owned_broker_locked(bool interactiveConflict)
         log_msg("[MCP Bridge] Broker startup failed: unable to verify exclusive availability of %s", g_brokerConfig.brokerUrl);
         return BROKER_START_FAILED;
     }
-    return launch_owned_broker(host, port, interactiveConflict);
+    return launch_owned_broker_locked(host, port, interactiveConflict);
 }
 
 broker_start_result ensure_owned_broker(bool interactiveConflict)
@@ -894,9 +902,9 @@ static void shutdown_owned_broker_locked(ULONGLONG deadline)
     {
         DWORD state = WaitForSingleObject(g_hBrokerProcess, 0);
         if(state == WAIT_TIMEOUT &&
-            probe_owned_broker(broker_bounded_deadline(deadline, BROKER_IO_TIMEOUT_MS)) == OWNER_PROBE_MATCH)
+            probe_owned_broker_locked(broker_bounded_deadline(deadline, BROKER_IO_TIMEOUT_MS)) == OWNER_PROBE_MATCH)
         {
-            broker_request_internal("POST", "/api/owner/shutdown", "{}", g_ownerToken, NULL, 0, deadline);
+            broker_request_internal("POST", "/api/owner/shutdown", "{}", g_ownerToken, NULL, 0, deadline, g_brokerPid);
         }
 
         ULONGLONG now = GetTickCount64();
@@ -907,7 +915,8 @@ static void shutdown_owned_broker_locked(ULONGLONG deadline)
             log_msg("[MCP Bridge] Managed broker did not exit gracefully; terminating owned PID %lu", g_brokerPid);
             if(!TerminateProcess(g_hBrokerProcess, 1))
                 log_msg("[MCP Bridge] TerminateProcess failed for owned broker PID %lu (error %lu)", g_brokerPid, GetLastError());
-            WaitForSingleObject(g_hBrokerProcess, 250);
+            ULONGLONG now = GetTickCount64();
+            WaitForSingleObject(g_hBrokerProcess, now < deadline ? (DWORD)(deadline - now) : 0);
         }
         CloseHandle(g_hBrokerProcess);
         g_hBrokerProcess = NULL;
@@ -925,11 +934,39 @@ static void shutdown_owned_broker_locked(ULONGLONG deadline)
     g_ownerInstanceId[0] = '\0';
 }
 
-void shutdown_owned_broker(DWORD timeoutMs)
+bool shutdown_owned_broker_until(ULONGLONG deadline)
 {
-    ULONGLONG deadline = broker_deadline_after(timeoutMs);
-    AcquireSRWLockExclusive(&g_brokerLock);
+    if(!lifecycle_acquire_lock_until(&g_brokerLock, deadline))
+    {
+        log_msg("[MCP Bridge] Broker shutdown skipped because the ownership lock missed the teardown deadline");
+        return false;
+    }
     shutdown_owned_broker_locked(deadline);
+    ReleaseSRWLockExclusive(&g_brokerLock);
+    return true;
+}
+
+void force_shutdown_owned_broker_after_watchdog()
+{
+    AcquireSRWLockExclusive(&g_brokerLock);
+    if(g_hBrokerProcess)
+    {
+        if(WaitForSingleObject(g_hBrokerProcess, 0) == WAIT_TIMEOUT)
+            TerminateProcess(g_hBrokerProcess, 1);
+        CloseHandle(g_hBrokerProcess);
+        g_hBrokerProcess = NULL;
+        g_brokerPid = 0;
+        g_brokerInstanceId[0] = '\0';
+    }
+    if(g_hBrokerJob)
+    {
+        CloseHandle(g_hBrokerJob);
+        g_hBrokerJob = NULL;
+    }
+    SecureZeroMemory(g_ownerToken, sizeof(g_ownerToken));
+    g_ownerPid[0] = '\0';
+    g_ownerCreationTime[0] = '\0';
+    g_ownerInstanceId[0] = '\0';
     ReleaseSRWLockExclusive(&g_brokerLock);
 }
 
@@ -1010,7 +1047,10 @@ DWORD WINAPI watchdog_thread(LPVOID param)
                     continue;
                 }
                 if(result == BROKER_START_PORT_IN_USE || result == BROKER_START_IDENTITY_MISMATCH)
+                {
+                    transition_runtime_broker_conflict();
                     break;
+                }
             }
             if(failures >= g_brokerConfig.failuresBeforeNotify)
                 notify_broker_down_once();

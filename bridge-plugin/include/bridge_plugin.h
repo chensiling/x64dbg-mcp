@@ -23,6 +23,10 @@
 #include "instruction_facts.h"
 #include "context_guard.h"
 #include "memory_width.h"
+#include "socket_owner.h"
+#include "lifecycle_gate.h"
+#include "module_lifetime.h"
+#include "owned_socket_io.h"
 
 // ---------------------------------------------------------------------------
 // Global state
@@ -167,6 +171,8 @@ DWORD WINAPI http_thread(LPVOID param);
 bool prepare_http_clients();
 void interrupt_http_clients();
 bool http_clients_quiescent();
+bool wait_for_http_clients(DWORD timeoutMs);
+void cleanup_http_transport();
 
 // ---------------------------------------------------------------------------
 // Broker management (src/transport/broker.cpp)
@@ -187,8 +193,10 @@ enum broker_start_result
     BROKER_START_FAILED,
 };
 broker_start_result ensure_owned_broker(bool interactiveConflict);
-void shutdown_owned_broker(DWORD timeoutMs);
+bool shutdown_owned_broker_until(ULONGLONG deadline);
+void force_shutdown_owned_broker_after_watchdog();
 void notify_broker_down_once();
+void reset_broker_notifications();
 void register_or_unregister_session();
 DWORD WINAPI watchdog_thread(LPVOID param);
 

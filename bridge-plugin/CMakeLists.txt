@@ -13,8 +13,12 @@ add_library(mcp_bridge SHARED
     src/plugin.cpp
     src/dispatch.cpp
     src/common/util.cpp
+    src/common/lifecycle_gate.cpp
+    src/common/module_lifetime.cpp
     src/transport/http_server.cpp
     src/transport/broker.cpp
+    src/transport/socket_owner.cpp
+    src/transport/owned_socket_io.cpp
     src/transport/instance_file.cpp
     src/commands/memory.cpp
     src/commands/registers.cpp

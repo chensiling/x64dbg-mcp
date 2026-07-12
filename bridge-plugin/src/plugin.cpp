@@ -18,6 +18,13 @@ char g_instanceFile[MAX_PATH] = {0};
 volatile LONG g_sessionRegistered = 0;
 volatile LONG g_mcpRunning = 0;
 
+static HANDLE g_hCleanupRequestEvent = NULL;
+static HANDLE g_hCleanupCompleteEvent = NULL;
+static HANDLE g_hCleanupAcknowledgedEvent = NULL;
+static volatile LONG g_pluginUnloading = 0;
+static volatile LONG g_lifecycleOperationActive = 0;
+static ULONGLONG g_unloadDeadline = 0;
+
 broker_config g_brokerConfig = {
     "http://127.0.0.1:21463",
     "python",
@@ -34,28 +41,183 @@ broker_config g_brokerConfig = {
 
 static DWORD remaining_before(ULONGLONG deadline)
 {
-    ULONGLONG now = GetTickCount64();
-    return now < deadline ? (DWORD)(deadline - now) : 0;
+    return lifecycle_deadline_remaining(deadline);
 }
 
-void start_mcp_server()
+static void close_global_handle(HANDLE* handle)
 {
-    if(InterlockedCompareExchange(&g_mcpRunning, 1, 0) != 0)
+    HANDLE value = (HANDLE)InterlockedExchangePointer((PVOID volatile*)handle, NULL);
+    if(value)
+        CloseHandle(value);
+}
+
+static DWORD WINAPI cleanup_coordinator_thread(LPVOID param)
+{
+    HMODULE moduleReference = (HMODULE)param;
+    WaitForSingleObject(g_hCleanupRequestEvent, INFINITE);
+    bool handoffSignaled = false;
+    bool hardPhase = lifecycle_wait_operation_until(&g_lifecycleOperationActive, g_unloadDeadline);
+    if(!hardPhase)
+    {
+        SetEvent(g_hCleanupCompleteEvent);
+        handoffSignaled = true;
+        lifecycle_wait_operation(&g_lifecycleOperationActive);
+    }
+
+    HANDLE watchdog = g_hWatchdogThread;
+    if(watchdog)
+    {
+        if(hardPhase)
+            hardPhase = lifecycle_wait_handle_until(watchdog, g_unloadDeadline);
+        if(!hardPhase)
+        {
+            if(!handoffSignaled)
+            {
+                SetEvent(g_hCleanupCompleteEvent);
+                handoffSignaled = true;
+            }
+            WaitForSingleObject(watchdog, INFINITE);
+        }
+        close_global_handle(&g_hWatchdogThread);
+    }
+
+    bool brokerStopped = hardPhase && shutdown_owned_broker_until(g_unloadDeadline);
+    if(!brokerStopped)
+    {
+        if(!handoffSignaled)
+        {
+            SetEvent(g_hCleanupCompleteEvent);
+            handoffSignaled = true;
+        }
+        force_shutdown_owned_broker_after_watchdog();
+    }
+
+    HANDLE http = g_hHttpThread;
+    if(http)
+    {
+        if(!handoffSignaled && !lifecycle_wait_handle_until(http, g_unloadDeadline))
+        {
+            SetEvent(g_hCleanupCompleteEvent);
+            handoffSignaled = true;
+            WaitForSingleObject(http, INFINITE);
+        }
+        else if(handoffSignaled)
+        {
+            WaitForSingleObject(http, INFINITE);
+        }
+        close_global_handle(&g_hHttpThread);
+    }
+    if(!handoffSignaled)
+    {
+        SetEvent(g_hCleanupCompleteEvent);
+        handoffSignaled = true;
+    }
+    wait_for_http_clients(INFINITE);
+    cleanup_http_transport();
+
+    InterlockedExchange(&g_sessionRegistered, 0);
+    g_httpPort = 0;
+    delete_instance_file();
+    WaitForSingleObject(g_hCleanupAcknowledgedEvent, INFINITE);
+
+    close_global_handle(&g_hStopEvent);
+    close_global_handle(&g_hHttpReadyEvent);
+    close_global_handle(&g_hCleanupRequestEvent);
+    close_global_handle(&g_hCleanupCompleteEvent);
+    close_global_handle(&g_hCleanupAcknowledgedEvent);
+    release_module_and_exit_thread(moduleReference, 0);
+    return 0;
+}
+
+static bool initialize_cleanup_coordinator()
+{
+    g_hStopEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_hHttpReadyEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_hCleanupRequestEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_hCleanupCompleteEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_hCleanupAcknowledgedEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if(!g_hStopEvent || !g_hHttpReadyEvent || !g_hCleanupRequestEvent ||
+        !g_hCleanupCompleteEvent || !g_hCleanupAcknowledgedEvent)
+    {
+        close_global_handle(&g_hStopEvent);
+        close_global_handle(&g_hHttpReadyEvent);
+        close_global_handle(&g_hCleanupRequestEvent);
+        close_global_handle(&g_hCleanupCompleteEvent);
+        close_global_handle(&g_hCleanupAcknowledgedEvent);
+        return false;
+    }
+
+    HMODULE moduleReference = NULL;
+    if(!retain_module_for_address((const void*)&cleanup_coordinator_thread, &moduleReference))
+    {
+        close_global_handle(&g_hStopEvent);
+        close_global_handle(&g_hHttpReadyEvent);
+        close_global_handle(&g_hCleanupRequestEvent);
+        close_global_handle(&g_hCleanupCompleteEvent);
+        close_global_handle(&g_hCleanupAcknowledgedEvent);
+        return false;
+    }
+    HANDLE thread = CreateThread(NULL, 0, cleanup_coordinator_thread, moduleReference, CREATE_SUSPENDED, NULL);
+    if(!thread)
+    {
+        FreeLibrary(moduleReference);
+        close_global_handle(&g_hStopEvent);
+        close_global_handle(&g_hHttpReadyEvent);
+        close_global_handle(&g_hCleanupRequestEvent);
+        close_global_handle(&g_hCleanupCompleteEvent);
+        close_global_handle(&g_hCleanupAcknowledgedEvent);
+        return false;
+    }
+    if(ResumeThread(thread) == (DWORD)-1)
+    {
+        TerminateThread(thread, 1);
+        WaitForSingleObject(thread, 1000);
+        CloseHandle(thread);
+        FreeLibrary(moduleReference);
+        close_global_handle(&g_hStopEvent);
+        close_global_handle(&g_hHttpReadyEvent);
+        close_global_handle(&g_hCleanupRequestEvent);
+        close_global_handle(&g_hCleanupCompleteEvent);
+        close_global_handle(&g_hCleanupAcknowledgedEvent);
+        return false;
+    }
+    CloseHandle(thread);
+    return true;
+}
+
+static bool plugin_unloading()
+{
+    return InterlockedCompareExchange(&g_pluginUnloading, 0, 0) != 0;
+}
+
+static bool stop_mcp_server_locked(bool unregisterSession);
+
+static void start_mcp_server_locked()
+{
+    if(plugin_unloading())
+        return;
+    if(InterlockedCompareExchange(&g_mcpRunning, 0, 0))
     {
         log_msg("[MCP Bridge] MCP server is already running");
         return;
     }
     if(g_hHttpThread || g_hWatchdogThread)
     {
-        log_msg("[MCP Bridge] MCP startup blocked: previous server threads have not finished stopping");
-        InterlockedExchange(&g_mcpRunning, 0);
+        if(!stop_mcp_server_locked(false))
+        {
+            log_msg("[MCP Bridge] MCP startup is waiting for the previous stopped bridge workers to drain");
+            return;
+        }
+    }
+    if(InterlockedCompareExchange(&g_mcpRunning, 1, 0) != 0)
+    {
+        log_msg("[MCP Bridge] MCP server is already running");
         return;
     }
 
-    if(!g_hStopEvent)
-        g_hStopEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
-    if(!g_hHttpReadyEvent)
-        g_hHttpReadyEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    load_broker_config();
+    reset_broker_notifications();
+
     if(!g_hStopEvent || !g_hHttpReadyEvent || !prepare_http_clients())
     {
         log_msg("[MCP Bridge] MCP startup failed: unable to initialize lifecycle events");
@@ -63,9 +225,20 @@ void start_mcp_server()
         return;
     }
 
+    if(plugin_unloading())
+    {
+        InterlockedExchange(&g_mcpRunning, 0);
+        return;
+    }
     ResetEvent(g_hStopEvent);
     ResetEvent(g_hHttpReadyEvent);
     InterlockedExchange(&g_httpStartSucceeded, 0);
+    if(plugin_unloading())
+    {
+        SetEvent(g_hStopEvent);
+        InterlockedExchange(&g_mcpRunning, 0);
+        return;
+    }
 
     broker_start_result brokerResult = ensure_owned_broker(true);
     if(brokerResult != BROKER_START_OWNED_HEALTHY)
@@ -74,8 +247,21 @@ void start_mcp_server()
         log_msg("[MCP Bridge] MCP server was not started because the broker is unavailable");
         return;
     }
+    if(plugin_unloading())
+    {
+        InterlockedExchange(&g_mcpRunning, 0);
+        log_msg("[MCP Bridge] MCP startup cancelled because plugin cleanup has started");
+        return;
+    }
 
     InterlockedExchange(&g_running, 1);
+    if(plugin_unloading())
+    {
+        InterlockedExchange(&g_running, 0);
+        SetEvent(g_hStopEvent);
+        InterlockedExchange(&g_mcpRunning, 0);
+        return;
+    }
     g_hHttpThread = CreateThread(NULL, 0, http_thread, NULL, 0, NULL);
     if(!g_hHttpThread)
     {
@@ -90,7 +276,13 @@ void start_mcp_server()
     if(ready != WAIT_OBJECT_0 || !InterlockedCompareExchange(&g_httpStartSucceeded, 0, 0))
     {
         log_msg("[MCP Bridge] MCP startup failed: local HTTP server did not become ready");
-        stop_mcp_server();
+        stop_mcp_server_locked(true);
+        return;
+    }
+    if(plugin_unloading())
+    {
+        log_msg("[MCP Bridge] MCP startup cancelled before watchdog creation");
+        stop_mcp_server_locked(false);
         return;
     }
 
@@ -98,13 +290,26 @@ void start_mcp_server()
     if(!g_hWatchdogThread)
     {
         log_msg("[MCP Bridge] MCP startup failed: unable to create watchdog thread (error %lu)", GetLastError());
-        stop_mcp_server();
+        stop_mcp_server_locked(true);
         return;
     }
     log_msg("[MCP Bridge] MCP server started");
 }
 
-bool stop_mcp_server(bool unregisterSession)
+void start_mcp_server()
+{
+    if(!lifecycle_try_begin_operation(&g_lifecycleOperationActive, &g_pluginUnloading))
+    {
+        log_msg(plugin_unloading() ?
+            "[MCP Bridge] MCP startup rejected while plugin cleanup is in progress" :
+            "[MCP Bridge] MCP startup rejected because another lifecycle operation is active");
+        return;
+    }
+    start_mcp_server_locked();
+    lifecycle_end_operation(&g_lifecycleOperationActive);
+}
+
+static bool stop_mcp_server_locked(bool unregisterSession)
 {
     bool wasRunning = InterlockedExchange(&g_mcpRunning, 0) != 0;
     bool hadThreads = g_hHttpThread != NULL || g_hWatchdogThread != NULL;
@@ -185,6 +390,20 @@ bool stop_mcp_server(bool unregisterSession)
     return quiescent;
 }
 
+bool stop_mcp_server(bool unregisterSession)
+{
+    if(!lifecycle_try_begin_operation(&g_lifecycleOperationActive, &g_pluginUnloading))
+    {
+        log_msg(plugin_unloading() ?
+            "[MCP Bridge] MCP stop is already owned by plugin cleanup" :
+            "[MCP Bridge] MCP stop rejected because another lifecycle operation is active");
+        return false;
+    }
+    bool result = stop_mcp_server_locked(unregisterSession);
+    lifecycle_end_operation(&g_lifecycleOperationActive);
+    return result;
+}
+
 static void mcp_menu_callback(CBTYPE cbType, void* callbackInfo)
 {
     (void)cbType;
@@ -201,31 +420,31 @@ static void mcp_menu_callback(CBTYPE cbType, void* callbackInfo)
 
 extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
 {
+    if(InterlockedCompareExchange(&g_pluginUnloading, 0, 0))
+        return false;
     initStruct->sdkVersion = PLUG_SDKVERSION;
     initStruct->pluginVersion = 1;
     strncpy(initStruct->pluginName, "MCP Bridge Plugin", 256);
     g_pluginHandle = initStruct->pluginHandle;
+    if(!initialize_cleanup_coordinator())
+        return false;
     return true;
 }
 
 extern "C" __declspec(dllexport) bool plugstop()
 {
-    ULONGLONG teardownDeadline = GetTickCount64() + 2750;
-    bool quiescent = stop_mcp_server(false);
-    shutdown_owned_broker(remaining_before(teardownDeadline));
-    if(!quiescent)
-        return false;
-
-    if(g_hHttpReadyEvent)
-    {
-        CloseHandle(g_hHttpReadyEvent);
-        g_hHttpReadyEvent = NULL;
-    }
+    if(InterlockedCompareExchange(&g_pluginUnloading, 1, 0) != 0)
+        return true;
+    g_unloadDeadline = GetTickCount64() + 2750;
+    InterlockedExchange(&g_mcpRunning, 0);
+    InterlockedExchange(&g_running, 0);
     if(g_hStopEvent)
-    {
-        CloseHandle(g_hStopEvent);
-        g_hStopEvent = NULL;
-    }
+        SetEvent(g_hStopEvent);
+    interrupt_http_clients();
+
+    SetEvent(g_hCleanupRequestEvent);
+    WaitForSingleObject(g_hCleanupCompleteEvent, remaining_before(g_unloadDeadline));
+    SetEvent(g_hCleanupAcknowledgedEvent);
     return true;
 }
 
