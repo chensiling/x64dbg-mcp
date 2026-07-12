@@ -1,6 +1,6 @@
 # x64dbg-mcp
 
-x64dbg 的 MCP Server——通过 MCP 协议让 AI Agent 操作本机 x64dbg 调试器。
+x64dbg MCP Server——通过 MCP 协议让 AI Agent 操作本机 x64dbg 调试器。
 
 ## 架构
 
@@ -218,12 +218,12 @@ C++ 后端已完成 `BACKEND_REFACTOR.md` 的 primitive 化：文件按领域拆
 - `run`/`step_*` 只发起调试命令，不在 C++ 等待；Python 负责 poll、diff 和摘要。
 - `set_breakpoint_condition` 只接受最终 `condition` 字符串；多条件拼接在 Python 完成。
 
-`config.json` 中的 `server_script` 默认是相对路径 `server.py`，C++ 插件会按 `x64dbg\plugins\x64dbg-mcp` 目录解析。`python server.py --broker` 同时提供 Streamable HTTP MCP、健康检查和 broker 路由；不带 `--broker` 时运行 stdio MCP，并由 `BridgeClient` 连接一个插件实例。
+`config.json` 中的 `server_script` 默认是相对路径 `server.py`，C++ 插件会按 `x64dbg\plugins\x64dbg-mcp` 目录解析。`python server.py --broker` 同时提供 Streamable HTTP MCP、健康检查和 broker 路由；不带 `--broker` 时运行 stdio MCP，并由 `BridgeClient` 连接一个插件实例。插件创建的 broker 受 x64dbg 生命周期管理：菜单关闭会保留它供再次启动复用，插件卸载或 x64dbg 退出时才会结束该进程。
 
 重启 x64dbg，插件加载后会在 **Plugins 菜单** 中显示 `MCP Bridge Plugin`，其下有两个菜单项：
 
 - **启动MCP服务器** — 启动 HTTP 监听，连接 broker，注册 session
-- **关闭MCP服务器** — 断开 session，停止 HTTP，清理资源
+- **关闭MCP服务器** — 断开 session 并停止插件 HTTP；保留插件拥有的 broker 供再次启动复用
 
 插件加载后不会自动启动任何网络服务，所有日志输出到 x64dbg 的 Log 窗口。
 
@@ -258,7 +258,7 @@ MCP 客户端配置使用 URL：
 
 ## Broker 与实例发现
 
-插件会启动/复用 broker：
+插件只会启动或复用自己创建且身份完全匹配的 broker：
 
 ```
 http://127.0.0.1:21463/health
@@ -266,6 +266,8 @@ http://127.0.0.1:21463/api/health
 http://127.0.0.1:21463/api/instances
 http://127.0.0.1:21463/api/sessions
 ```
+
+如果配置端口已被其他进程占用，插件不会复用或终止该进程，也不会自动选择其他端口。请选择未占用端口，并同步修改 `x64dbg\plugins\x64dbg-mcp\config.json` 的 `broker_url` 与 Agent MCP URL；Codex 对应 `%USERPROFILE%\.codex\config.toml` 的 `[mcp_servers.x64dbg].url`。随后重启 x64dbg 和 MCP 客户端。
 
 每个 x64dbg 插件实例也会启动一个 HTTP server，并在临时目录写入实例文件：
 
@@ -308,7 +310,7 @@ python -c "import sys; sys.path.insert(0, 'mcp-server'); from agent_tools import
 python -m pip check
 ```
 
-当前 discovery 基线为 162 项测试；schema 命令应输出 `25 tools / 50 schemas OK`。真机验证仍需将最终 `build\mcp_bridge.dp64` 和 `build\x64dbg-mcp\` 一起部署到 x64dbg。
+当前 discovery 基线为 167 项测试；schema 命令应输出 `25 tools / 50 schemas OK`。真机验证仍需将最终 `build\mcp_bridge.dp64` 和 `build\x64dbg-mcp\` 一起部署到 x64dbg。
 
 ## Agent 工具列表 (25)
 
@@ -437,7 +439,7 @@ breakpoint action="set" addr="0x7FFC91037160" type="hardware" hw_type="write" hw
 - **C++ 插件 + localhost HTTP**——插件实例按端口区分；当前 MCP 交付只自动路由一个明确的 active session
 - **菜单控制启停**——插件加载后不自动启动；通过 Plugins 菜单手动启动/关闭 MCP 服务，无 CMD 窗口
 - **Broker health 页面**——`/health` 返回可视化 HTML，`/api/health` 返回 watchdog 使用的 JSON
-- **插件 watchdog**——C++ 插件定期检查 broker，不可用时尝试重启，连续失败后弹窗提醒
+- **插件 watchdog**——C++ 插件定期验证 owned broker 身份；端口冲突时停止重试并保留占用进程，避免重复提示或误终止
 
 ## 错误码
 

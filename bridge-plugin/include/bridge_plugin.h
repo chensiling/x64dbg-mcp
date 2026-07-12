@@ -23,6 +23,18 @@
 #include "instruction_facts.h"
 #include "context_guard.h"
 #include "memory_width.h"
+#include "socket_owner.h"
+#include "lifecycle_gate.h"
+#include "module_lifetime.h"
+#include "owned_socket_io.h"
+#include "broker_action_gate.h"
+#include "broker_action_transactions.h"
+#include "deadline_cleanup.h"
+#include "deferred_cleanup.h"
+#include "owned_listener.h"
+#include "owned_handle.h"
+#include "emergency_handle.h"
+#include "listener_admission.h"
 
 // ---------------------------------------------------------------------------
 // Global state
@@ -30,8 +42,10 @@
 extern HANDLE g_hHttpThread;
 extern HANDLE g_hWatchdogThread;
 extern HANDLE g_hBrokerProcess;
-extern SOCKET g_listenSocket;
+extern HANDLE g_hStopEvent;
+extern HANDLE g_hHttpReadyEvent;
 extern volatile LONG g_running;
+extern volatile LONG g_httpStartSucceeded;
 extern int g_pluginHandle;
 extern HMODULE g_hModule;
 extern volatile LONG g_mcpRunning;
@@ -161,6 +175,17 @@ void handle_http_client(SOCKET client);
 DWORD WINAPI http_client_thread(LPVOID param);
 bool bind_http_socket(SOCKET listenSocket, unsigned short* outPort);
 DWORD WINAPI http_thread(LPVOID param);
+bool prepare_http_clients();
+void interrupt_http_clients();
+bool http_clients_quiescent();
+bool wait_for_http_clients(DWORD timeoutMs);
+void cleanup_http_transport();
+bool initialize_http_listener_admission();
+bool reset_http_listener_for_start();
+bool seal_http_listener_for_cleanup();
+bool clear_http_listener_metadata_until(ULONGLONG deadline);
+bool release_http_listener_for_cleanup();
+bool release_http_listener_for_cleanup_until(ULONGLONG deadline);
 
 // ---------------------------------------------------------------------------
 // Broker management (src/transport/broker.cpp)
@@ -173,8 +198,24 @@ void load_broker_config();
 bool parse_http_url(const char* url, char* host, size_t hostSize, unsigned short* port, char* path, size_t pathSize);
 bool broker_request(const char* method, const char* pathSuffix, const char* body, char* response, size_t responseSize);
 bool broker_health_ok();
-bool start_broker_process();
+enum broker_start_result
+{
+    BROKER_START_OWNED_HEALTHY,
+    BROKER_START_PORT_IN_USE,
+    BROKER_START_IDENTITY_MISMATCH,
+    BROKER_START_FAILED,
+};
+broker_start_result ensure_owned_broker(bool interactiveConflict);
+void request_broker_action_stop();
+bool commit_broker_action_stop_until(ULONGLONG deadline);
+void commit_broker_action_stop();
+void reset_broker_action_stop();
+bool shutdown_owned_broker_until(ULONGLONG deadline);
+void force_shutdown_owned_broker_after_watchdog();
+bool release_owned_broker_job_for_cleanup();
+bool release_emergency_broker_for_cleanup();
 void notify_broker_down_once();
+void reset_broker_notifications();
 void register_or_unregister_session();
 DWORD WINAPI watchdog_thread(LPVOID param);
 
@@ -184,7 +225,7 @@ DWORD WINAPI watchdog_thread(LPVOID param);
 #define MENU_ENTRY_START_MCP 1
 #define MENU_ENTRY_STOP_MCP  2
 void start_mcp_server();
-void stop_mcp_server();
+bool stop_mcp_server(bool unregisterSession = true);
 
 // ---------------------------------------------------------------------------
 // Instance file management (src/transport/instance_file.cpp)

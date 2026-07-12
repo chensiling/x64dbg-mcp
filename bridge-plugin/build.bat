@@ -29,8 +29,20 @@ cl.exe /nologo /O2 /MD /LD /EHsc ^
     "%SCRIPT_DIR%src\plugin.cpp" ^
     "%SCRIPT_DIR%src\dispatch.cpp" ^
     "%SCRIPT_DIR%src\common\util.cpp" ^
+    "%SCRIPT_DIR%src\common\broker_action_gate.cpp" ^
+    "%SCRIPT_DIR%src\common\broker_action_transactions.cpp" ^
+    "%SCRIPT_DIR%src\common\deadline_cleanup.cpp" ^
+    "%SCRIPT_DIR%src\common\deferred_cleanup.cpp" ^
+    "%SCRIPT_DIR%src\common\emergency_handle.cpp" ^
+    "%SCRIPT_DIR%src\common\lifecycle_gate.cpp" ^
+    "%SCRIPT_DIR%src\common\listener_admission.cpp" ^
+    "%SCRIPT_DIR%src\common\module_lifetime.cpp" ^
+    "%SCRIPT_DIR%src\common\owned_handle.cpp" ^
+    "%SCRIPT_DIR%src\common\owned_listener.cpp" ^
     "%SCRIPT_DIR%src\transport\http_server.cpp" ^
     "%SCRIPT_DIR%src\transport\broker.cpp" ^
+    "%SCRIPT_DIR%src\transport\socket_owner.cpp" ^
+    "%SCRIPT_DIR%src\transport\owned_socket_io.cpp" ^
     "%SCRIPT_DIR%src\transport\instance_file.cpp" ^
     "%SCRIPT_DIR%src\commands\memory.cpp" ^
     "%SCRIPT_DIR%src\commands\registers.cpp" ^
@@ -47,6 +59,8 @@ cl.exe /nologo /O2 /MD /LD /EHsc ^
     "%PLUGINSDK%\jansson\jansson_x64.lib" ^
     Ws2_32.lib ^
     User32.lib ^
+    Bcrypt.lib ^
+    Iphlpapi.lib ^
     /link /NODEFAULTLIB:libcmt /IMPLIB:"%INTERMEDIATE_DIR%\%PLUGIN_NAME%.lib" /PDB:"%INTERMEDIATE_DIR%\%PLUGIN_NAME%.pdb"
 
 if %ERRORLEVEL% NEQ 0 (

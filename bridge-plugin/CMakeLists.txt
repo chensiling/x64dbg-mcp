@@ -13,8 +13,20 @@ add_library(mcp_bridge SHARED
     src/plugin.cpp
     src/dispatch.cpp
     src/common/util.cpp
+    src/common/broker_action_gate.cpp
+    src/common/broker_action_transactions.cpp
+    src/common/deadline_cleanup.cpp
+    src/common/deferred_cleanup.cpp
+    src/common/emergency_handle.cpp
+    src/common/lifecycle_gate.cpp
+    src/common/listener_admission.cpp
+    src/common/module_lifetime.cpp
+    src/common/owned_handle.cpp
+    src/common/owned_listener.cpp
     src/transport/http_server.cpp
     src/transport/broker.cpp
+    src/transport/socket_owner.cpp
+    src/transport/owned_socket_io.cpp
     src/transport/instance_file.cpp
     src/commands/memory.cpp
     src/commands/registers.cpp
@@ -70,6 +82,8 @@ target_link_libraries(mcp_bridge
     ${PLUGINSDK_DIR}/jansson/jansson_x64.lib
     Ws2_32.lib
     User32.lib
+    Bcrypt.lib
+    Iphlpapi.lib
 )
 
 add_custom_command(TARGET mcp_bridge POST_BUILD

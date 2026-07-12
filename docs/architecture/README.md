@@ -38,7 +38,12 @@ x64dbg debug engine
 - A tool result records debugger state before and after collection.
 - Read results are valid only for the recorded target generation.
 - Mutation tools validate, snapshot, mutate, read back, and report verification before success.
+- The C++ plugin exclusively owns a managed Python broker; menu stop retains it, while plugin/x64dbg teardown ends it.
+- A foreign listener on the configured broker port is an explicit conflict and is never reused, terminated, or bypassed with an automatic port change.
 - Multi-session selection and switching are outside the current remediation scope. Single-session target identity remains required.
+
+The complete ownership, port-conflict, and shutdown contract is defined in
+[Managed Broker Lifecycle](broker-lifecycle.md).
 
 ## Public Surface
 
