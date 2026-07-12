@@ -43,8 +43,20 @@ receiving owner protocol bytes.
 | Forced x64dbg termination | unavailable | Job Object termination | Broker exits and its port stops accepting connections within 1 second |
 
 The watchdog must be stopped and joined before broker shutdown so it cannot
-restart the child during unload. All plugin-owned HTTP worker activity must be
-bounded and quiescent before the DLL can unload.
+restart the child during unload. The stop transition and every irreversible
+watchdog process action share one linearization boundary: after stop commits,
+the watchdog cannot create, resume, terminate, or replace a broker process.
+
+Broker, Job, watchdog, and listening-port teardown remain bounded by the
+normal-exit deadline. An HTTP worker that has already entered an x64dbg SDK
+call cannot be terminated safely. The plugin therefore holds an explicit
+module reference and defers physical DLL unload until that call returns; it
+must never use `TerminateThread`. Deferred worker drain does not retain the
+Python broker, Job Object, listening socket, or configured broker port. A load
+attempt during drain fails explicitly without creating another lifecycle, and
+a later load succeeds after the final worker releases the module reference.
+x64dbg process termination is the final boundary for a debugger call that
+never returns.
 
 ## Start And Port Conflict Contract
 
@@ -90,6 +102,11 @@ the plugin terminates only that suspended child and fails closed. Closing the
 Job Object is the final normal-unload fallback and the operating-system
 forced-exit boundary.
 
+The three-second normal-exit limit applies to broker process and port release,
+not to unsafe cancellation of an in-flight debugger SDK call. Logical plugin
+teardown closes admission before broker shutdown; deferred physical DLL unload
+is observable as `cleanup in progress` and owns one cleanup coordinator only.
+
 ## Verification
 
 - Python tests cover identity output, authenticated and rejected shutdown, and
@@ -98,5 +115,9 @@ forced-exit boundary.
 - Live tests cover menu stop/restart PID reuse, normal and forced x64dbg exit,
   a non-HTTP listener, a fake health endpoint, another owned broker, a startup
   race, and an unresponsive owned broker.
+- Deferred-unload tests use the production lifecycle primitive and cover a
+  released slow worker plus a deliberately non-returning worker. Both must
+  release the broker, Job, and port on time; only the released worker permits
+  final DLL unload and a later fresh load.
 - Every foreign-listener test verifies that its PID remains alive and its
   bytes/state are unchanged.

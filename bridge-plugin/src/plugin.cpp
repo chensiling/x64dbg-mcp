@@ -51,80 +51,86 @@ static void close_global_handle(HANDLE* handle)
         CloseHandle(value);
 }
 
-static DWORD WINAPI cleanup_coordinator_thread(LPVOID param)
+struct plugin_cleanup_context
 {
-    HMODULE moduleReference = (HMODULE)param;
-    WaitForSingleObject(g_hCleanupRequestEvent, INFINITE);
-    bool handoffSignaled = false;
-    bool hardPhase = lifecycle_wait_operation_until(&g_lifecycleOperationActive, g_unloadDeadline);
-    if(!hardPhase)
-    {
-        SetEvent(g_hCleanupCompleteEvent);
-        handoffSignaled = true;
+    bool withinDeadline;
+};
+
+static void release_plugin_owned_resources(void* rawContext)
+{
+    plugin_cleanup_context* context = (plugin_cleanup_context*)rawContext;
+    context->withinDeadline = lifecycle_wait_operation_until(&g_lifecycleOperationActive, g_unloadDeadline);
+    if(!context->withinDeadline)
         lifecycle_wait_operation(&g_lifecycleOperationActive);
-    }
+
+    if(context->withinDeadline)
+        context->withinDeadline = commit_broker_action_stop_until(g_unloadDeadline);
+    if(!context->withinDeadline)
+        commit_broker_action_stop();
 
     HANDLE watchdog = g_hWatchdogThread;
     if(watchdog)
     {
-        if(hardPhase)
-            hardPhase = lifecycle_wait_handle_until(watchdog, g_unloadDeadline);
-        if(!hardPhase)
-        {
-            if(!handoffSignaled)
-            {
-                SetEvent(g_hCleanupCompleteEvent);
-                handoffSignaled = true;
-            }
+        if(context->withinDeadline)
+            context->withinDeadline = lifecycle_wait_handle_until(watchdog, g_unloadDeadline);
+        if(!context->withinDeadline)
             WaitForSingleObject(watchdog, INFINITE);
-        }
         close_global_handle(&g_hWatchdogThread);
     }
 
-    bool brokerStopped = hardPhase && shutdown_owned_broker_until(g_unloadDeadline);
+    bool brokerStopped = context->withinDeadline && shutdown_owned_broker_until(g_unloadDeadline);
     if(!brokerStopped)
     {
-        if(!handoffSignaled)
-        {
-            SetEvent(g_hCleanupCompleteEvent);
-            handoffSignaled = true;
-        }
+        context->withinDeadline = false;
         force_shutdown_owned_broker_after_watchdog();
     }
 
     HANDLE http = g_hHttpThread;
     if(http)
     {
-        if(!handoffSignaled && !lifecycle_wait_handle_until(http, g_unloadDeadline))
-        {
-            SetEvent(g_hCleanupCompleteEvent);
-            handoffSignaled = true;
+        if(context->withinDeadline)
+            context->withinDeadline = lifecycle_wait_handle_until(http, g_unloadDeadline);
+        if(!context->withinDeadline)
             WaitForSingleObject(http, INFINITE);
-        }
-        else if(handoffSignaled)
-        {
-            WaitForSingleObject(http, INFINITE);
-        }
         close_global_handle(&g_hHttpThread);
     }
-    if(!handoffSignaled)
-    {
-        SetEvent(g_hCleanupCompleteEvent);
-        handoffSignaled = true;
-    }
-    wait_for_http_clients(INFINITE);
-    cleanup_http_transport();
 
     InterlockedExchange(&g_sessionRegistered, 0);
     g_httpPort = 0;
     delete_instance_file();
-    WaitForSingleObject(g_hCleanupAcknowledgedEvent, INFINITE);
+    SetEvent(g_hCleanupCompleteEvent);
+}
 
+static void drain_plugin_workers(void* context)
+{
+    (void)context;
+    wait_for_http_clients(INFINITE);
+    cleanup_http_transport();
+}
+
+static void release_plugin_final_resources(void* context)
+{
+    (void)context;
+    WaitForSingleObject(g_hCleanupAcknowledgedEvent, INFINITE);
     close_global_handle(&g_hStopEvent);
     close_global_handle(&g_hHttpReadyEvent);
     close_global_handle(&g_hCleanupRequestEvent);
     close_global_handle(&g_hCleanupCompleteEvent);
     close_global_handle(&g_hCleanupAcknowledgedEvent);
+}
+
+static DWORD WINAPI cleanup_coordinator_thread(LPVOID param)
+{
+    HMODULE moduleReference = (HMODULE)param;
+    WaitForSingleObject(g_hCleanupRequestEvent, INFINITE);
+    plugin_cleanup_context context = {true};
+    deferred_cleanup_plan plan = {
+        &context,
+        release_plugin_owned_resources,
+        drain_plugin_workers,
+        release_plugin_final_resources,
+    };
+    deferred_cleanup_run(&plan);
     release_module_and_exit_thread(moduleReference, 0);
     return 0;
 }
@@ -157,22 +163,9 @@ static bool initialize_cleanup_coordinator()
         close_global_handle(&g_hCleanupAcknowledgedEvent);
         return false;
     }
-    HANDLE thread = CreateThread(NULL, 0, cleanup_coordinator_thread, moduleReference, CREATE_SUSPENDED, NULL);
+    HANDLE thread = CreateThread(NULL, 0, cleanup_coordinator_thread, moduleReference, 0, NULL);
     if(!thread)
     {
-        FreeLibrary(moduleReference);
-        close_global_handle(&g_hStopEvent);
-        close_global_handle(&g_hHttpReadyEvent);
-        close_global_handle(&g_hCleanupRequestEvent);
-        close_global_handle(&g_hCleanupCompleteEvent);
-        close_global_handle(&g_hCleanupAcknowledgedEvent);
-        return false;
-    }
-    if(ResumeThread(thread) == (DWORD)-1)
-    {
-        TerminateThread(thread, 1);
-        WaitForSingleObject(thread, 1000);
-        CloseHandle(thread);
         FreeLibrary(moduleReference);
         close_global_handle(&g_hStopEvent);
         close_global_handle(&g_hHttpReadyEvent);
@@ -201,21 +194,28 @@ static void start_mcp_server_locked()
         log_msg("[MCP Bridge] MCP server is already running");
         return;
     }
+
+    load_broker_config();
     if(g_hHttpThread || g_hWatchdogThread)
     {
         if(!stop_mcp_server_locked(false))
         {
-            log_msg("[MCP Bridge] MCP startup is waiting for the previous stopped bridge workers to drain");
+            log_msg("[MCP Bridge] MCP startup rejected: cleanup in progress; retry Start after the previous workers drain");
             return;
         }
     }
+    if(!http_clients_quiescent())
+    {
+        log_msg("[MCP Bridge] MCP startup rejected: cleanup in progress; retry Start after the previous workers drain");
+        return;
+    }
+    reset_broker_action_stop();
     if(InterlockedCompareExchange(&g_mcpRunning, 1, 0) != 0)
     {
         log_msg("[MCP Bridge] MCP server is already running");
         return;
     }
 
-    load_broker_config();
     reset_broker_notifications();
 
     if(!g_hStopEvent || !g_hHttpReadyEvent || !prepare_http_clients())
@@ -311,12 +311,14 @@ void start_mcp_server()
 
 static bool stop_mcp_server_locked(bool unregisterSession)
 {
+    ULONGLONG stopDeadline = GetTickCount64() + (unregisterSession ? 3000 : 1500);
+    request_broker_action_stop();
     bool wasRunning = InterlockedExchange(&g_mcpRunning, 0) != 0;
     bool hadThreads = g_hHttpThread != NULL || g_hWatchdogThread != NULL;
     if(!wasRunning && !hadThreads)
     {
         log_msg("[MCP Bridge] MCP server is not running");
-        return http_clients_quiescent();
+        return commit_broker_action_stop_until(stopDeadline) && http_clients_quiescent();
     }
 
     InterlockedExchange(&g_running, 0);
@@ -324,8 +326,12 @@ static bool stop_mcp_server_locked(bool unregisterSession)
         SetEvent(g_hStopEvent);
     interrupt_http_clients();
 
-    ULONGLONG stopDeadline = GetTickCount64() + (unregisterSession ? 3000 : 1500);
     bool quiescent = true;
+    if(!commit_broker_action_stop_until(stopDeadline))
+    {
+        log_msg("[MCP Bridge] Broker recovery action did not stop within the teardown deadline");
+        quiescent = false;
+    }
     bool watchdogStopped = true;
     if(g_hWatchdogThread)
     {
@@ -436,11 +442,14 @@ extern "C" __declspec(dllexport) bool plugstop()
     if(InterlockedCompareExchange(&g_pluginUnloading, 1, 0) != 0)
         return true;
     g_unloadDeadline = GetTickCount64() + 2750;
+    request_broker_action_stop();
     InterlockedExchange(&g_mcpRunning, 0);
     InterlockedExchange(&g_running, 0);
     if(g_hStopEvent)
         SetEvent(g_hStopEvent);
     interrupt_http_clients();
+
+    commit_broker_action_stop_until(g_unloadDeadline);
 
     SetEvent(g_hCleanupRequestEvent);
     WaitForSingleObject(g_hCleanupCompleteEvent, remaining_before(g_unloadDeadline));

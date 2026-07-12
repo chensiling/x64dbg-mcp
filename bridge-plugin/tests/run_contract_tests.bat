@@ -22,6 +22,7 @@ if errorlevel 1 exit /b %errorlevel%
 cl.exe /nologo /EHsc /O2 /utf-8 ^
     /I"%PLUGIN_DIR%\include" ^
     "%SCRIPT_DIR%lifecycle_timing.cpp" ^
+    "%PLUGIN_DIR%\src\common\broker_action_gate.cpp" ^
     "%PLUGIN_DIR%\src\common\lifecycle_gate.cpp" ^
     /Fe:"%OUT_DIR%\lifecycle_timing.exe"
 if errorlevel 1 exit /b %errorlevel%
@@ -31,11 +32,14 @@ if errorlevel 1 exit /b %errorlevel%
 cl.exe /nologo /EHsc /O2 /LD /utf-8 ^
     /I"%PLUGIN_DIR%\include" ^
     "%SCRIPT_DIR%deferred_unload_fixture.cpp" ^
+    "%PLUGIN_DIR%\src\common\deferred_cleanup.cpp" ^
     "%PLUGIN_DIR%\src\common\module_lifetime.cpp" ^
+    Ws2_32.lib ^
     /Fe:"%OUT_DIR%\deferred_unload_fixture.dll"
 if errorlevel 1 exit /b %errorlevel%
 cl.exe /nologo /EHsc /O2 /utf-8 ^
     "%SCRIPT_DIR%deferred_unload_host.cpp" ^
+    Ws2_32.lib ^
     /Fe:"%OUT_DIR%\deferred_unload_host.exe"
 if errorlevel 1 exit /b %errorlevel%
 "%OUT_DIR%\deferred_unload_host.exe" "%OUT_DIR%\deferred_unload_fixture.dll"

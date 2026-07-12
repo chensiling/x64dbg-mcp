@@ -58,6 +58,14 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         cls.socket_owner = (ROOT / "bridge-plugin/src/transport/socket_owner.cpp").read_text(encoding="utf-8")
         cls.plugin = (ROOT / "bridge-plugin/src/plugin.cpp").read_text(encoding="utf-8")
         cls.lifecycle = (ROOT / "bridge-plugin/src/common/lifecycle_gate.cpp").read_text(encoding="utf-8")
+        cls.action_gate = (ROOT / "bridge-plugin/src/common/broker_action_gate.cpp").read_text(encoding="utf-8")
+        cls.deferred = (ROOT / "bridge-plugin/src/common/deferred_cleanup.cpp").read_text(encoding="utf-8")
+        cls.fixture = (ROOT / "bridge-plugin/tests/deferred_unload_fixture.cpp").read_text(encoding="utf-8")
+        cls.all_native_sources = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in (ROOT / "bridge-plugin").rglob("*")
+            if path.suffix in {".cpp", ".h"}
+        )
 
     def test_connected_owner_gate_precedes_first_request_byte(self) -> None:
         request = _function_body(self.broker, "static bool broker_request_internal")
@@ -97,19 +105,33 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         self.assertLess(ensure.index("ensure_owned_broker_locked"), ensure.index("ReleaseSRWLockExclusive"))
 
         shutdown = _function_body(self.broker, "bool shutdown_owned_broker_until")
-        self.assertLess(shutdown.index("lifecycle_acquire_lock_until"), shutdown.index("shutdown_owned_broker_locked"))
-        self.assertLess(shutdown.index("shutdown_owned_broker_locked"), shutdown.index("ReleaseSRWLockExclusive"))
+        self.assertLess(shutdown.index("lifecycle_acquire_lock_until"), shutdown.index("broker_action_gate_run_cleanup"))
+        self.assertLess(shutdown.index("broker_action_gate_run_cleanup"), shutdown.index("ReleaseSRWLockExclusive"))
 
-    def test_launch_stop_gates_surround_create_assign_and_resume(self) -> None:
-        launch = _function_body(self.broker, "static broker_start_result launch_owned_broker_locked")
-        create = launch.index("CreateProcessA")
-        assign = launch.index("AssignProcessToJobObject")
-        resume = launch.index("ResumeThread")
+    def test_irreversible_actions_share_the_production_stop_gate(self) -> None:
+        transaction = _function_body(self.broker, "static bool launch_broker_action")
+        create = transaction.index("CreateProcessA")
+        assign = transaction.index("AssignProcessToJobObject")
+        resume = transaction.index("ResumeThread")
+        publish = transaction.index("g_hBrokerProcess = process.hProcess")
         self.assertLess(create, assign)
         self.assertLess(assign, resume)
-        self.assertIn("broker_stop_requested()", launch[:create])
-        self.assertIn("broker_stop_requested()", launch[create:assign])
-        self.assertIn("broker_stop_requested()", launch[assign:resume])
+        self.assertLess(resume, publish)
+        launch = _function_body(self.broker, "static broker_start_result launch_owned_broker_locked")
+        self.assertIn("broker_action_gate_run(&g_brokerActionGate, launch_broker_action", launch)
+
+        close_owned = _function_body(self.broker, "static bool close_owned_process(")
+        close_action = _function_body(self.broker, "static bool close_owned_process_action")
+        self.assertIn("broker_action_gate_run(&g_brokerActionGate, close_owned_process_action", close_owned)
+        for action in ("TerminateProcess", "CloseHandle(g_hBrokerProcess)", "g_hBrokerProcess = NULL"):
+            self.assertIn(action, close_action)
+
+        run = _function_body(self.action_gate, "bool broker_action_gate_run(")
+        stop = _function_body(self.action_gate, "bool broker_action_gate_commit_stop_until")
+        self.assertIn("AcquireSRWLockExclusive(&gate->lock)", run)
+        self.assertIn("stopRequested", run)
+        self.assertIn("acquire_until(&gate->lock", stop)
+        self.assertEqual(self.broker.count("TerminateProcess("), 5)
 
     def test_menu_operations_and_unload_cleanup_have_one_owner(self) -> None:
         start = _function_body(self.plugin, "void start_mcp_server()")
@@ -122,28 +144,51 @@ class BrokerCppSourceContractTests(unittest.TestCase):
         self.assertIn("SetEvent(g_hCleanupRequestEvent)", plugstop)
         self.assertNotIn("shutdown_owned_broker", plugstop)
         self.assertNotIn("CloseHandle(g_hWatchdogThread)", plugstop)
+        self.assertLess(plugstop.index("request_broker_action_stop"), plugstop.index("SetEvent(g_hCleanupRequestEvent)"))
 
         coordinator = _function_body(self.plugin, "static DWORD WINAPI cleanup_coordinator_thread")
-        operation_gate = coordinator.index("lifecycle_wait_operation_until")
-        watchdog_join = coordinator.index("lifecycle_wait_handle_until(watchdog")
-        broker_shutdown = coordinator.index("shutdown_owned_broker_until")
+        self.assertIn("deferred_cleanup_run(&plan)", coordinator)
+        owned_release = _function_body(self.plugin, "static void release_plugin_owned_resources")
+        operation_gate = owned_release.index("lifecycle_wait_operation_until")
+        watchdog_join = owned_release.index("lifecycle_wait_handle_until(watchdog")
+        broker_shutdown = owned_release.index("shutdown_owned_broker_until")
+        http_join = owned_release.index("lifecycle_wait_handle_until(http")
+        complete = owned_release.index("SetEvent(g_hCleanupCompleteEvent)")
         self.assertLess(operation_gate, watchdog_join)
         self.assertLess(watchdog_join, broker_shutdown)
-        self.assertIn("g_unloadDeadline", coordinator[operation_gate:broker_shutdown])
+        self.assertLess(broker_shutdown, http_join)
+        self.assertLess(http_join, complete)
+        self.assertIn("g_unloadDeadline", owned_release[operation_gate:broker_shutdown])
+
+        deferred = _function_body(self.deferred, "bool deferred_cleanup_run")
+        self.assertLess(deferred.index("releaseOwnedResources"), deferred.index("drainWorkers"))
+        self.assertLess(deferred.index("drainWorkers"), deferred.index("releaseFinalResources"))
+        self.assertIn("deferred_cleanup_run(&plan)", self.fixture)
+        self.assertNotIn("TerminateThread", self.all_native_sources)
 
     def test_runtime_conflict_clears_state_and_notifies_once(self) -> None:
         transition = _function_body(self.broker, "static void transition_runtime_broker_conflict")
-        for state in ("&g_mcpRunning", "&g_running", "&g_sessionRegistered", "&g_runtimeConflictLogged"):
+        for state in ("&g_mcpRunning", "&g_running", "&g_sessionRegistered", "&g_conflictLogged"):
             self.assertIn(state, transition)
         self.assertIn("if(firstNotification)", transition)
+        self.assertNotIn("g_runtimeConflictLogged", self.broker)
 
         state_change = _function_body(self.lifecycle, "bool lifecycle_transition_runtime_conflict")
         for state in ("mcpRunning", "bridgeRunning", "sessionRegistered"):
             self.assertIn(f"InterlockedExchange({state}, 0)", state_change)
         self.assertIn("InterlockedCompareExchange(notificationGate, 1, 0)", state_change)
 
+        start = _function_body(self.plugin, "static void start_mcp_server_locked")
+        stale_workers = start.index("if(g_hHttpThread || g_hWatchdogThread)")
+        self.assertLess(start.index("load_broker_config()"), stale_workers)
+        self.assertIn("cleanup in progress", start)
+        stale_cleanup = start[stale_workers : start.index("if(InterlockedCompareExchange(&g_mcpRunning, 1", stale_workers)]
+        self.assertEqual(stale_cleanup.count("stop_mcp_server_locked(false)"), 1)
+        self.assertLess(stale_cleanup.index("http_clients_quiescent()"), stale_cleanup.index("reset_broker_action_stop()"))
+        self.assertLess(stale_cleanup.index("stop_mcp_server_locked(false)"), stale_cleanup.index("reset_broker_action_stop()"))
+
         reset = _function_body(self.broker, "void reset_broker_notifications")
-        self.assertIn("InterlockedExchange(&g_runtimeConflictLogged, 0)", reset)
+        self.assertIn("InterlockedExchange(&g_conflictLogged, 0)", reset)
 
 
 if __name__ == "__main__":

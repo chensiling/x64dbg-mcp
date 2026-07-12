@@ -40,6 +40,10 @@ when the configured broker port is occupied.
 - Build the plugin from a VS2022 x64 environment and audit the assembled package.
 - Review startup failure paths to prove they never open or terminate a process
   discovered from a port/PID lookup.
+- Prove the stop transition and watchdog process actions are linearized, so no
+  create/resume/terminate/replace action starts after stop commits.
+- Prove deferred DLL unload uses the production lifecycle primitive, never
+  `TerminateThread`, and never delays broker/Job/port release.
 - Live-test menu stop/restart, normal exit, forced exit, port conflict, fake
   health, second owner, launch race, and graceful-shutdown timeout.
 - Require the conflict message to name both `config.json` and the Agent/Codex

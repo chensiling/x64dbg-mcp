@@ -27,6 +27,8 @@
 #include "lifecycle_gate.h"
 #include "module_lifetime.h"
 #include "owned_socket_io.h"
+#include "broker_action_gate.h"
+#include "deferred_cleanup.h"
 
 // ---------------------------------------------------------------------------
 // Global state
@@ -193,6 +195,10 @@ enum broker_start_result
     BROKER_START_FAILED,
 };
 broker_start_result ensure_owned_broker(bool interactiveConflict);
+void request_broker_action_stop();
+bool commit_broker_action_stop_until(ULONGLONG deadline);
+void commit_broker_action_stop();
+void reset_broker_action_stop();
 bool shutdown_owned_broker_until(ULONGLONG deadline);
 void force_shutdown_owned_broker_after_watchdog();
 void notify_broker_down_once();

@@ -29,6 +29,8 @@ cl.exe /nologo /O2 /MD /LD /EHsc ^
     "%SCRIPT_DIR%src\plugin.cpp" ^
     "%SCRIPT_DIR%src\dispatch.cpp" ^
     "%SCRIPT_DIR%src\common\util.cpp" ^
+    "%SCRIPT_DIR%src\common\broker_action_gate.cpp" ^
+    "%SCRIPT_DIR%src\common\deferred_cleanup.cpp" ^
     "%SCRIPT_DIR%src\common\lifecycle_gate.cpp" ^
     "%SCRIPT_DIR%src\common\module_lifetime.cpp" ^
     "%SCRIPT_DIR%src\transport\http_server.cpp" ^

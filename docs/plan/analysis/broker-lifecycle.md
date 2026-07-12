@@ -20,11 +20,14 @@ C++, consumed by Python, and required by both startup reuse and shutdown.
    owner identity, resumes it, and verifies the real authenticated endpoint.
 3. Menu stop joins watchdog/HTTP activity but retains the owned broker state.
 4. Menu restart proves the retained process and identity before reuse.
-5. `plugstop` joins plugin activity, requests authenticated Python shutdown,
-   waits, applies owned-handle fallback, and closes the Job Object.
+5. `plugstop` closes request admission, linearizes stop against watchdog
+   process actions, requests authenticated Python shutdown, applies the
+   owned-handle fallback, and closes the Job Object within one deadline.
 6. Process termination closes the last Job Object handle and ends the child
    even when `plugstop` cannot execute.
-7. The build copies the changed Python server and tests the package entry point,
+7. A cleanup coordinator retains the DLL only for an in-flight x64dbg SDK call;
+   physical unload is deferred without retaining the broker, Job, or port.
+8. The build copies the changed Python server and tests the package entry point,
    not a mock broker implementation.
 
 ## Delivery Order
