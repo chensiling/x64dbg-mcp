@@ -1,4 +1,4 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
 
 // ---------------------------------------------------------------------------
 // Modules and symbols
@@ -114,7 +114,7 @@ void handle_get_module_info(json_t* req, json_t* params, json_t** out_resp)
     json_object_set_new(data, "base", addr_json(base));
     json_object_set_new(data, "name", json_string(name));
     json_object_set_new(data, "path", json_string(path));
-    json_object_set_new(data, "size", addr_json(size));
+    json_object_set_new(data, "size", quantity_json(size));
     *out_resp = build_value_response(id, data);
 }
 
@@ -165,7 +165,10 @@ void handle_enum_imports(json_t* req, json_t* params, json_t** out_resp)
         json_t* s = json_object();
         json_object_set_new(s, "iat_rva", addr_json(list[i].iatRva));
         json_object_set_new(s, "iat_va", addr_json(list[i].iatVa));
-        json_object_set_new(s, "ordinal", addr_json(list[i].ordinal));
+        if(list[i].ordinal == (duint)-1)
+            json_object_set_new(s, "ordinal", json_null());
+        else
+            json_object_set_new(s, "ordinal", quantity_json(list[i].ordinal));
         json_object_set_new(s, "name", json_string(list[i].name));
         json_object_set_new(s, "undecorated_name", json_string(list[i].undecoratedName));
         json_array_append_new(imports, s);
@@ -174,7 +177,7 @@ void handle_enum_imports(json_t* req, json_t* params, json_t** out_resp)
     json_t* data = json_object();
     json_object_set_new(data, "module", json_string(modInfo.name));
     json_object_set_new(data, "module_base", addr_json(modInfo.base));
-    json_object_set_new(data, "count", json_integer(list.Count()));
+    json_object_set_new(data, "count", quantity_json((duint)list.Count()));
     json_object_set_new(data, "imports", imports);
     *out_resp = build_value_response(id, data);
 }
@@ -224,7 +227,7 @@ void handle_enum_exports(json_t* req, json_t* params, json_t** out_resp)
     for(int i = 0; i < list.Count(); i++)
     {
         json_t* s = json_object();
-        json_object_set_new(s, "ordinal", addr_json(list[i].ordinal));
+        json_object_set_new(s, "ordinal", quantity_json(list[i].ordinal));
         json_object_set_new(s, "rva", addr_json(list[i].rva));
         json_object_set_new(s, "va", addr_json(list[i].va));
         json_object_set_new(s, "forwarded", json_boolean(list[i].forwarded));
@@ -237,7 +240,7 @@ void handle_enum_exports(json_t* req, json_t* params, json_t** out_resp)
     json_t* data = json_object();
     json_object_set_new(data, "module", json_string(modInfo.name));
     json_object_set_new(data, "module_base", addr_json(modInfo.base));
-    json_object_set_new(data, "count", json_integer(list.Count()));
+    json_object_set_new(data, "count", quantity_json((duint)list.Count()));
     json_object_set_new(data, "exports", exports);
     *out_resp = build_value_response(id, data);
 }

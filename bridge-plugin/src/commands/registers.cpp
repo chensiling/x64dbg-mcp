@@ -1,4 +1,6 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
+#include <string.h>
+#include <cmath>
 
 // ---------------------------------------------------------------------------
 // Registers
@@ -28,6 +30,126 @@ static bool is_scalar_register_name(const char* name)
             return true;
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Register value resolution (deterministic derivations for LLM consumers)
+// ---------------------------------------------------------------------------
+
+// Translate MEMORY_BASIC_INFORMATION.Protect to an "rwx"-style triplet.
+static const char* protection_string(DWORD protect)
+{
+    switch(protect & 0xFF)
+    {
+    case PAGE_READONLY:
+        return "r--";
+    case PAGE_READWRITE:
+    case PAGE_WRITECOPY:
+        return "rw-";
+    case PAGE_EXECUTE:
+        return "--x";
+    case PAGE_EXECUTE_READ:
+        return "r-x";
+    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_WRITECOPY:
+        return "rwx";
+    default:
+        return "---";
+    }
+}
+
+// Classify a full-width register value. At most one page query per call;
+// fields that cannot be resolved are omitted rather than guessed.
+static json_t* resolve_register_value(duint value)
+{
+    json_t* resolved = json_object();
+    if(value == 0)
+    {
+        json_object_set_new(resolved, "kind", json_string("zero"));
+        return resolved;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi = {0};
+    HANDLE process = DbgGetProcessHandle();
+    SIZE_T queried = process ? VirtualQueryEx(process, (LPCVOID)value, &mbi, sizeof(mbi)) : 0;
+    if(!queried || mbi.State != MEM_COMMIT)
+    {
+        if(value < 0x10000)
+        {
+            json_object_set_new(resolved, "kind", json_string("small_int"));
+            json_object_set_new(resolved, "value", quantity_json(value));
+        }
+        else
+        {
+            json_object_set_new(resolved, "kind", json_string("unmapped"));
+        }
+        return resolved;
+    }
+
+    const char* protection = protection_string(mbi.Protect);
+    bool executable = strchr(protection, 'x') != NULL;
+    json_object_set_new(resolved, "kind", json_string(executable ? "code_pointer" : "data_pointer"));
+    json_object_set_new(resolved, "protection", json_string(protection));
+
+    const DBGFUNCTIONS* funcs = DbgFunctions();
+    char module[MAX_MODULE_SIZE] = {0};
+    if(funcs && funcs->ModNameFromAddr && funcs->ModNameFromAddr(value, module, true) && module[0])
+        json_object_set_new(resolved, "module", json_string(module));
+
+    char symbol[512] = {0};
+    json_t* details = describe_disasm_address(value, NULL, 0, symbol, sizeof(symbol));
+    if(details)
+        json_decref(details);
+    if(symbol[0])
+        json_object_set_new(resolved, "symbol", json_string(symbol));
+    return resolved;
+}
+
+// ---------------------------------------------------------------------------
+// xmm floating-point decoding helpers
+// ---------------------------------------------------------------------------
+
+// JSON has no NaN/Inf, so decoded floats are always emitted as strings.
+static void format_double_bits(ULONGLONG bits, char* out, size_t out_size)
+{
+    double d;
+    memcpy(&d, &bits, sizeof(d));
+    switch(std::fpclassify(d))
+    {
+    case FP_NAN:
+        snprintf(out, out_size, "NaN");
+        break;
+    case FP_INFINITE:
+        snprintf(out, out_size, std::signbit(d) ? "-Inf" : "+Inf");
+        break;
+    case FP_ZERO:
+        snprintf(out, out_size, std::signbit(d) ? "-0.0" : "0.0");
+        break;
+    default:
+        snprintf(out, out_size, "%.17g", d);
+        break;
+    }
+}
+
+static void format_float_bits(DWORD bits, char* out, size_t out_size)
+{
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    switch(std::fpclassify(f))
+    {
+    case FP_NAN:
+        snprintf(out, out_size, "NaN");
+        break;
+    case FP_INFINITE:
+        snprintf(out, out_size, std::signbit(f) ? "-Inf" : "+Inf");
+        break;
+    case FP_ZERO:
+        snprintf(out, out_size, std::signbit(f) ? "-0.0" : "0.0");
+        break;
+    default:
+        snprintf(out, out_size, "%.9g", f);
+        break;
+    }
 }
 
 void handle_get_registers(json_t* req, json_t* params, json_t** out_resp)
@@ -96,6 +218,31 @@ void handle_get_registers(json_t* req, json_t* params, json_t** out_resp)
     json_object_set_new(regs, "edi", addr_json(ctx->cdi));
     json_object_set_new(regs, "eip", addr_json(ctx->cip));
 #endif
+
+#ifdef _WIN64
+    // Deterministic per-register classification; keyed by register name so the
+    // flat "rax": "0x..." value fields above stay unchanged.
+    json_t* resolved = json_object();
+    json_object_set_new(resolved, "rax", resolve_register_value(ctx->cax));
+    json_object_set_new(resolved, "rbx", resolve_register_value(ctx->cbx));
+    json_object_set_new(resolved, "rcx", resolve_register_value(ctx->ccx));
+    json_object_set_new(resolved, "rdx", resolve_register_value(ctx->cdx));
+    json_object_set_new(resolved, "rsp", resolve_register_value(ctx->csp));
+    json_object_set_new(resolved, "rbp", resolve_register_value(ctx->cbp));
+    json_object_set_new(resolved, "rsi", resolve_register_value(ctx->csi));
+    json_object_set_new(resolved, "rdi", resolve_register_value(ctx->cdi));
+    json_object_set_new(resolved, "r8",  resolve_register_value(ctx->r8));
+    json_object_set_new(resolved, "r9",  resolve_register_value(ctx->r9));
+    json_object_set_new(resolved, "r10", resolve_register_value(ctx->r10));
+    json_object_set_new(resolved, "r11", resolve_register_value(ctx->r11));
+    json_object_set_new(resolved, "r12", resolve_register_value(ctx->r12));
+    json_object_set_new(resolved, "r13", resolve_register_value(ctx->r13));
+    json_object_set_new(resolved, "r14", resolve_register_value(ctx->r14));
+    json_object_set_new(resolved, "r15", resolve_register_value(ctx->r15));
+    json_object_set_new(resolved, "rip", resolve_register_value(ctx->cip));
+    json_object_set_new(regs, "resolved", resolved);
+#endif
+
     json_object_set_new(regs, "eflags", addr_json(ctx->eflags));
 
     json_t* segs = json_object();
@@ -120,6 +267,7 @@ void handle_get_registers(json_t* req, json_t* params, json_t** out_resp)
 
 #ifdef _WIN64
     json_t* xmm = json_object();
+    json_t* xmm_decode = json_object();
     for(int i = 0; i < 16; i++)
     {
         char name[8];
@@ -129,8 +277,20 @@ void handle_get_registers(json_t* req, json_t* params, json_t** out_resp)
             ctx->ZmmRegisters[i].Low.Low.High,
             ctx->ZmmRegisters[i].Low.Low.Low);
         json_object_set_new(xmm, name, json_string(buf));
+
+        ULONGLONG low_bits = ctx->ZmmRegisters[i].Low.Low.Low;
+        char double_buf[64];
+        char float_buf[64];
+        format_double_bits(low_bits, double_buf, sizeof(double_buf));
+        format_float_bits((DWORD)(low_bits & 0xFFFFFFFF), float_buf, sizeof(float_buf));
+        json_t* decoded = json_object();
+        json_object_set_new(decoded, "as_double", json_string(double_buf));
+        json_object_set_new(decoded, "as_float", json_string(float_buf));
+        json_object_set_new(xmm_decode, name, decoded);
     }
     json_object_set_new(regs, "xmm", xmm);
+    json_object_set_new(regs, "xmm_decode", xmm_decode);
+    // Known limitation: x87 80-bit ST0-ST7 values are not decoded.
 #endif
 
     unsigned long long efl = ctx->eflags;
@@ -144,6 +304,18 @@ void handle_get_registers(json_t* req, json_t* params, json_t** out_resp)
     json_object_set_new(flags, "if_", json_boolean((efl & 512) != 0));
     json_object_set_new(flags, "df", json_boolean((efl & 1024) != 0));
     json_object_set_new(flags, "of", json_boolean((efl & 2048) != 0));
+    // Uppercase aliases (CF=bit0, PF=bit2, AF=bit4, ZF=bit6, SF=bit7, TF=bit8,
+    // IF=bit9, DF=bit10, OF=bit11); the lowercase keys above are kept for
+    // backwards compatibility.
+    json_object_set_new(flags, "CF", json_boolean((efl & 1) != 0));
+    json_object_set_new(flags, "PF", json_boolean((efl & 4) != 0));
+    json_object_set_new(flags, "AF", json_boolean((efl & 16) != 0));
+    json_object_set_new(flags, "ZF", json_boolean((efl & 64) != 0));
+    json_object_set_new(flags, "SF", json_boolean((efl & 128) != 0));
+    json_object_set_new(flags, "TF", json_boolean((efl & 256) != 0));
+    json_object_set_new(flags, "IF", json_boolean((efl & 512) != 0));
+    json_object_set_new(flags, "DF", json_boolean((efl & 1024) != 0));
+    json_object_set_new(flags, "OF", json_boolean((efl & 2048) != 0));
     json_object_set_new(regs, "flags", flags);
 
     *out_resp = build_value_response(id, regs);

@@ -14,6 +14,7 @@ struct http_client_context
 };
 
 static SRWLOCK g_httpClientsLock = SRWLOCK_INIT;
+static SRWLOCK g_httpReapLock = SRWLOCK_INIT;
 static http_client_context* g_httpClients = NULL;
 static volatile LONG g_httpWsaActive = 0;
 static listener_admission g_httpAdmission = {SRWLOCK_INIT, {(PVOID)(UINT_PTR)INVALID_SOCKET}, 0, 0};
@@ -63,6 +64,7 @@ static bool reap_http_clients(bool waitForAll, DWORD timeoutMs)
     ULONGLONG deadline = waitIndefinitely ? 0 : GetTickCount64() + timeoutMs;
     for(;;)
     {
+        AcquireSRWLockExclusive(&g_httpReapLock);
         http_client_context* target = NULL;
         AcquireSRWLockShared(&g_httpClientsLock);
         for(http_client_context* current = g_httpClients; current; current = current->next)
@@ -79,9 +81,15 @@ static bool reap_http_clients(bool waitForAll, DWORD timeoutMs)
         ReleaseSRWLockShared(&g_httpClientsLock);
 
         if(empty)
+        {
+            ReleaseSRWLockExclusive(&g_httpReapLock);
             return true;
+        }
         if(!target)
+        {
+            ReleaseSRWLockExclusive(&g_httpReapLock);
             return false;
+        }
 
         DWORD wait = 0;
         if(waitForAll)
@@ -92,17 +100,24 @@ static bool reap_http_clients(bool waitForAll, DWORD timeoutMs)
             {
                 ULONGLONG now = GetTickCount64();
                 if(now >= deadline)
+                {
+                    ReleaseSRWLockExclusive(&g_httpReapLock);
                     return false;
+                }
                 wait = (DWORD)(deadline - now);
             }
         }
         if(WaitForSingleObject(target->thread, wait) != WAIT_OBJECT_0)
+        {
+            ReleaseSRWLockExclusive(&g_httpReapLock);
             return false;
+        }
         if(remove_http_client_context(target))
         {
             CloseHandle(target->thread);
             HeapFree(GetProcessHeap(), 0, target);
         }
+        ReleaseSRWLockExclusive(&g_httpReapLock);
     }
 }
 

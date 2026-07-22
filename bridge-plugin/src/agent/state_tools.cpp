@@ -272,7 +272,7 @@ json_t* agent_handle_state(json_t* arguments, json_t* effective)
         {
             json_t* frame = json_array_get(raw, i);
             json_t* item = json_object();
-            json_object_set_new(item, "index", json_integer((json_int_t)i));
+            json_object_set_new(item, "index", quantity_json((duint)i));
             json_object_set_new(item, "current", json_boolean(i == 0));
             json_object_set_new(item, "ret", copy_json(json_object_get(frame, "return_to")));
             json_t* details = json_object_get(frame, "to_details");

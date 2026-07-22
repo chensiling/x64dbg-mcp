@@ -206,7 +206,7 @@ json_t* agent_handle_module_summary(json_t* arguments, json_t* effective)
 
     unsigned long long baseValue = 0, sizeValue = 0;
     agent_address_to_uint64(moduleBase, &baseValue);
-    agent_address_to_uint64(moduleSize, &sizeValue);
+    agent_parse_quantity(json_object_get(module, "size"), 0, 0, ULLONG_MAX, &sizeValue);
     json_t* mapResult = invoke_bridge_command(CMD_GET_MEMORY_MAP);
     if(bridge_result_ok(mapResult))
     {

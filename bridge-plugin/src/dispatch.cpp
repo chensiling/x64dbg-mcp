@@ -1,4 +1,4 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
 
 // ---------------------------------------------------------------------------
 // Command dispatch
@@ -102,6 +102,7 @@ void process_request(json_t* req, char* out_buf, size_t out_buf_size)
             {
                 json_decref(resp);
                 resp = build_error_response_code(id, "RESPONSE_TOO_LARGE", "response exceeds bridge output buffer");
+                free(json_str);
                 json_str = json_dumps(resp, JSON_COMPACT);
                 if(json_str)
                 {

@@ -6,11 +6,16 @@
 #include <string>
 #include <vector>
 
-#define AGENT_SCAN_CHUNK (64 * 1024)
-#define AGENT_SCAN_BUDGET (4 * 1024 * 1024)
 #define AGENT_STRING_LOOKAHEAD (8 * 1024)
 #define AGENT_STRING_LOOKBEHIND 4
+// Keep one read (core + lookbehind + lookahead) within the bridge per-call
+// limit; read_memory rejects sizes above MAX_MEMORY_READ_SIZE.
+#define AGENT_SCAN_CHUNK (MAX_MEMORY_READ_SIZE - AGENT_STRING_LOOKAHEAD - AGENT_STRING_LOOKBEHIND)
+#define AGENT_SCAN_BUDGET (4 * 1024 * 1024)
 #define AGENT_SCAN_FAILURE_SAMPLES 32
+
+static_assert(AGENT_SCAN_CHUNK + AGENT_STRING_LOOKBEHIND + AGENT_STRING_LOOKAHEAD <= MAX_MEMORY_READ_SIZE,
+    "scan chunk plus string margins must fit the bridge read limit");
 
 struct scan_range
 {
@@ -239,8 +244,8 @@ static bool readable_ranges(std::vector<scan_range>* ranges, unsigned long long 
             continue;
         unsigned long long base = 0, size = 0;
         const char* baseText = json_string_value(json_object_get(page, "base"));
-        const char* sizeText = json_string_value(json_object_get(page, "size"));
-        if(!agent_address_to_uint64(baseText, &base) || !agent_address_to_uint64(sizeText, &size) || !size)
+        if(!agent_address_to_uint64(baseText, &base) ||
+            !agent_parse_quantity(json_object_get(page, "size"), 0, 1, ULLONG_MAX, &size))
             continue;
         unsigned long long end = size > ULLONG_MAX - base ? ULLONG_MAX : base + size;
         unsigned long long clippedBase = base > scopeBase ? base : scopeBase;
@@ -625,9 +630,9 @@ static bool resolve_string_scope(json_t* effective, unsigned long long* base, un
             return false;
         }
         const char* baseText = json_string_value(json_object_get(bridge_result_data(info), "base"));
-        const char* sizeText = json_string_value(json_object_get(bridge_result_data(info), "size"));
         const char* name = json_string_value(json_object_get(bridge_result_data(info), "name"));
-        bool ok = agent_address_to_uint64(baseText, base) && agent_address_to_uint64(sizeText, size) && *size > 0;
+        bool ok = agent_address_to_uint64(baseText, base) &&
+            agent_parse_quantity(json_object_get(bridge_result_data(info), "size"), 0, 1, ULLONG_MAX, size);
         if(name)
             *scopeName = name;
         json_decref(info);
@@ -839,8 +844,7 @@ json_t* agent_handle_strings(json_t* arguments, json_t* effective)
     char addressText[32] = {0};
     agent_format_address(scopeBase, addressText, sizeof(addressText));
     json_object_set_new(scope, "base", json_string(addressText));
-    agent_format_address(scopeSize, addressText, sizeof(addressText));
-    json_object_set_new(scope, "size", json_string(addressText));
+    json_object_set_new(scope, "size", quantity_json((duint)scopeSize));
     json_object_set_new(scope, "name", json_string(scopeName.c_str()));
     json_object_set_new(data, "scope", scope);
     json_object_set_new(data, "strings", strings);

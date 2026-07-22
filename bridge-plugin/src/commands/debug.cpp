@@ -1,4 +1,4 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
 
 // ---------------------------------------------------------------------------
 // Debug state helpers
@@ -236,6 +236,30 @@ const char* get_debug_state_string()
     return DbgIsRunning() ? "running" : "paused";
 }
 
+// Polls the debug state until it matches expected or the timeout expires.
+// Always reports the last observed state, never a fabricated one.
+static void wait_for_debug_state(const char* expected, char* out, size_t outSize, bool* reached)
+{
+    *reached = false;
+    const int pollMs = 50;
+    const int maxWaitMs = 2000;
+    int waited = 0;
+    for(;;)
+    {
+        const char* state = get_debug_state_string();
+        snprintf(out, outSize, "%s", state);
+        if(strcmp(state, expected) == 0)
+        {
+            *reached = true;
+            return;
+        }
+        if(waited >= maxWaitMs)
+            return;
+        Sleep(pollMs);
+        waited += pollMs;
+    }
+}
+
 static json_t* decimal_json(unsigned long long value)
 {
     char text[32] = {0};
@@ -430,10 +454,14 @@ void handle_run(json_t* req, json_t* params, json_t** out_resp)
         *out_resp = build_error_response_code(id, "COMMAND_FAILED", "Run command failed");
         return;
     }
+    char state[16] = {0};
+    bool stateReached = false;
+    wait_for_debug_state("running", state, sizeof(state), &stateReached);
     json_t* data = json_object();
     json_object_set_new(data, "ok", json_true());
     json_object_set_new(data, "requested", json_true());
-    json_object_set_new(data, "state", json_string(get_debug_state_string()));
+    json_object_set_new(data, "state", json_string(state));
+    json_object_set_new(data, "state_reached", json_boolean(stateReached));
     *out_resp = build_value_response(id, data);
 }
 
@@ -450,6 +478,7 @@ void handle_pause(json_t* req, json_t* params, json_t** out_resp)
         json_object_set_new(data, "ok", json_false());
         json_object_set_new(data, "requested", json_false());
         json_object_set_new(data, "state", json_string(before));
+        json_object_set_new(data, "state_reached", json_false());
         json_object_set_new(data, "error", json_string("Debugger is not active"));
         *out_resp = build_value_response(id, data);
         return;
@@ -460,17 +489,30 @@ void handle_pause(json_t* req, json_t* params, json_t** out_resp)
         json_object_set_new(data, "ok", json_true());
         json_object_set_new(data, "requested", json_false());
         json_object_set_new(data, "state", json_string(before));
+        json_object_set_new(data, "state_reached", json_true());
         *out_resp = build_value_response(id, data);
         return;
     }
 
     bool commandOk = DbgCmdExec("pause");
-    const char* after = get_debug_state_string();
-    json_object_set_new(data, "ok", json_boolean(commandOk));
-    json_object_set_new(data, "requested", json_boolean(commandOk));
-    json_object_set_new(data, "state", json_string(after));
-    if(!commandOk)
+    if(commandOk)
+    {
+        char state[16] = {0};
+        bool stateReached = false;
+        wait_for_debug_state("paused", state, sizeof(state), &stateReached);
+        json_object_set_new(data, "ok", json_true());
+        json_object_set_new(data, "requested", json_true());
+        json_object_set_new(data, "state", json_string(state));
+        json_object_set_new(data, "state_reached", json_boolean(stateReached));
+    }
+    else
+    {
+        json_object_set_new(data, "ok", json_false());
+        json_object_set_new(data, "requested", json_false());
+        json_object_set_new(data, "state", json_string(get_debug_state_string()));
+        json_object_set_new(data, "state_reached", json_false());
         json_object_set_new(data, "error", json_string("Pause command failed"));
+    }
     *out_resp = build_value_response(id, data);
 }
 
@@ -500,10 +542,14 @@ void handle_step_in(json_t* req, json_t* params, json_t** out_resp)
         *out_resp = build_error_response_code(id, "COMMAND_FAILED", "Step command failed");
         return;
     }
+    char state[16] = {0};
+    bool stateReached = false;
+    wait_for_debug_state("paused", state, sizeof(state), &stateReached);
     json_t* data = json_object();
     json_object_set_new(data, "ok", json_true());
     json_object_set_new(data, "requested", json_true());
-    json_object_set_new(data, "state", json_string(get_debug_state_string()));
+    json_object_set_new(data, "state", json_string(state));
+    json_object_set_new(data, "state_reached", json_boolean(stateReached));
     *out_resp = build_value_response(id, data);
 }
 
@@ -517,10 +563,14 @@ void handle_step_over(json_t* req, json_t* params, json_t** out_resp)
         *out_resp = build_error_response_code(id, "COMMAND_FAILED", "Step command failed");
         return;
     }
+    char state[16] = {0};
+    bool stateReached = false;
+    wait_for_debug_state("paused", state, sizeof(state), &stateReached);
     json_t* data = json_object();
     json_object_set_new(data, "ok", json_true());
     json_object_set_new(data, "requested", json_true());
-    json_object_set_new(data, "state", json_string(get_debug_state_string()));
+    json_object_set_new(data, "state", json_string(state));
+    json_object_set_new(data, "state_reached", json_boolean(stateReached));
     *out_resp = build_value_response(id, data);
 }
 
@@ -534,9 +584,13 @@ void handle_step_out(json_t* req, json_t* params, json_t** out_resp)
         *out_resp = build_error_response_code(id, "COMMAND_FAILED", "Step command failed");
         return;
     }
+    char state[16] = {0};
+    bool stateReached = false;
+    wait_for_debug_state("paused", state, sizeof(state), &stateReached);
     json_t* data = json_object();
     json_object_set_new(data, "ok", json_true());
     json_object_set_new(data, "requested", json_true());
-    json_object_set_new(data, "state", json_string(get_debug_state_string()));
+    json_object_set_new(data, "state", json_string(state));
+    json_object_set_new(data, "state_reached", json_boolean(stateReached));
     *out_resp = build_value_response(id, data);
 }

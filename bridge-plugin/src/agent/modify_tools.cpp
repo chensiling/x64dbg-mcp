@@ -1,6 +1,7 @@
 #include "bridge_plugin.h"
 
 #include <algorithm>
+#include <limits.h>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@ struct undo_entry
 static SRWLOCK g_undoLock = SRWLOCK_INIT;
 static std::vector<undo_entry> g_undoHistory;
 static unsigned long long g_undoSequence = 0;
+static const size_t MAX_UNDO_HISTORY = 256;
 
 static json_t* modify_copy(json_t* value)
 {
@@ -30,14 +32,6 @@ static json_t* address_params(const char* address)
     json_t* params = json_object();
     json_object_set_new(params, "addr", json_string(address));
     return params;
-}
-
-static json_t* invoke_address_command(const char* method, const char* address)
-{
-    json_t* params = address_params(address);
-    json_t* result = invoke_bridge_command(method, params);
-    json_decref(params);
-    return result;
 }
 
 static json_t* invoke_breakpoint_command(const char* method, const char* address, const char* type)
@@ -121,6 +115,8 @@ static bool push_undo(const char* address, const std::string& original, const st
     AcquireSRWLockExclusive(&g_undoLock);
     entry.sequence = ++g_undoSequence;
     g_undoHistory.push_back(entry);
+    while(g_undoHistory.size() > MAX_UNDO_HISTORY)
+        g_undoHistory.erase(g_undoHistory.begin());
     ReleaseSRWLockExclusive(&g_undoLock);
     return true;
 }
@@ -178,6 +174,60 @@ static json_t* rollback_memory(const char* address, const std::string& original)
     json_object_set_new(rollback, "matched", json_boolean(readOk && _stricmp(observed.c_str(), original.c_str()) == 0));
     json_decref(write);
     return rollback;
+}
+
+// Width in bits for scalar registers whose writes x64dbg truncates to the
+// register width; 0 means unknown here, callers fall back to exact compare.
+static int register_width_bits(const char* name)
+{
+    struct register_width
+    {
+        const char* name;
+        int bits;
+    };
+    static const register_width widths[] = {
+        {"rax", 64}, {"rbx", 64}, {"rcx", 64}, {"rdx", 64},
+        {"rsi", 64}, {"rdi", 64}, {"rbp", 64}, {"rsp", 64},
+        {"r8", 64}, {"r9", 64}, {"r10", 64}, {"r11", 64},
+        {"r12", 64}, {"r13", 64}, {"r14", 64}, {"r15", 64}, {"rip", 64},
+        {"eax", 32}, {"ebx", 32}, {"ecx", 32}, {"edx", 32},
+        {"esi", 32}, {"edi", 32}, {"ebp", 32}, {"esp", 32},
+        {"r8d", 32}, {"r9d", 32}, {"r10d", 32}, {"r11d", 32},
+        {"r12d", 32}, {"r13d", 32}, {"r14d", 32}, {"r15d", 32},
+        {"eip", 32}, {"eflags", 32}, {"rflags", 32}, {"mxcsr", 32},
+        {"ax", 16}, {"bx", 16}, {"cx", 16}, {"dx", 16},
+        {"si", 16}, {"di", 16}, {"bp", 16}, {"sp", 16},
+        {"r8w", 16}, {"r9w", 16}, {"r10w", 16}, {"r11w", 16},
+        {"r12w", 16}, {"r13w", 16}, {"r14w", 16}, {"r15w", 16},
+        {"cs", 16}, {"ss", 16}, {"ds", 16}, {"es", 16}, {"fs", 16}, {"gs", 16},
+        {"al", 8}, {"bl", 8}, {"cl", 8}, {"dl", 8},
+        {"sil", 8}, {"dil", 8}, {"bpl", 8}, {"spl", 8},
+        {"r8b", 8}, {"r9b", 8}, {"r10b", 8}, {"r11b", 8},
+        {"r12b", 8}, {"r13b", 8}, {"r14b", 8}, {"r15b", 8},
+        {"ah", 8}, {"bh", 8}, {"ch", 8}, {"dh", 8}
+    };
+    if(!name)
+        return 0;
+    for(size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++)
+    {
+        if(_stricmp(name, widths[i].name) == 0)
+            return widths[i].bits;
+    }
+    return 0;
+}
+
+static bool register_value_matches(const char* name, const std::string& requested, const std::string& observed)
+{
+    int bits = register_width_bits(name);
+    if(bits <= 0)
+        return _stricmp(observed.c_str(), requested.c_str()) == 0;
+    unsigned long long requestedNumber = 0;
+    unsigned long long observedNumber = 0;
+    if(!agent_address_to_uint64(requested.c_str(), &requestedNumber) ||
+        !agent_address_to_uint64(observed.c_str(), &observedNumber))
+        return false;
+    unsigned long long mask = bits >= 64 ? ~0ULL : ((1ULL << bits) - 1);
+    return observedNumber == (requestedNumber & mask);
 }
 
 static bool read_register(const char* name, std::string* value, json_t** outError)
@@ -245,7 +295,7 @@ json_t* agent_handle_set(json_t* arguments, json_t* effective)
     std::string observed;
     json_t* readbackError = NULL;
     bool readback = read_register(name, &observed, &readbackError);
-    bool matched = readback && _stricmp(observed.c_str(), requestedValue.c_str()) == 0;
+    bool matched = readback && register_value_matches(name, requestedValue, observed);
     json_t* beforeValue = json_string(before.c_str());
     json_t* requestedJson = json_string(requestedValue.c_str());
     json_t* observedValue = readback ? json_string(observed.c_str()) : json_null();
@@ -530,15 +580,16 @@ static json_t* breakpoint_view(json_t* item)
     const char* type = json_string_value(json_object_get(item, "type"));
     if(type && strcmp(type, "hardware") == 0)
     {
-        const char* typeEx = json_string_value(json_object_get(item, "type_ex"));
-        const char* hwSize = json_string_value(json_object_get(item, "hw_size"));
-        const char* hwTypeName = typeEx && _stricmp(typeEx, "0x0") == 0 ? "access" :
-            typeEx && _stricmp(typeEx, "0x1") == 0 ? "write" :
-            typeEx && _stricmp(typeEx, "0x2") == 0 ? "execute" : NULL;
-        const char* hwSizeName = hwSize && _stricmp(hwSize, "0x0") == 0 ? "byte" :
-            hwSize && _stricmp(hwSize, "0x1") == 0 ? "word" :
-            hwSize && _stricmp(hwSize, "0x2") == 0 ? "dword" :
-            hwSize && _stricmp(hwSize, "0x3") == 0 ? "qword" : NULL;
+        json_t* typeExValue = json_object_get(item, "type_ex");
+        json_t* hwSizeValue = json_object_get(item, "hw_size");
+        unsigned long long typeEx = 0;
+        unsigned long long hwSize = 0;
+        bool typeExOk = typeExValue && agent_parse_quantity(typeExValue, 0, 0, 2, &typeEx);
+        bool hwSizeOk = hwSizeValue && agent_parse_quantity(hwSizeValue, 0, 0, 3, &hwSize);
+        const char* hwTypeName = !typeExOk ? NULL :
+            typeEx == 0 ? "access" : typeEx == 1 ? "write" : "execute";
+        const char* hwSizeName = !hwSizeOk ? NULL :
+            hwSize == 0 ? "byte" : hwSize == 1 ? "word" : hwSize == 2 ? "dword" : "qword";
         json_object_set_new(view, "hw_type", hwTypeName ? json_string(hwTypeName) : json_null());
         json_object_set_new(view, "hw_size_name", hwSizeName ? json_string(hwSizeName) : json_null());
     }
@@ -673,8 +724,8 @@ static json_t* unsupported_restore_fields(json_t* snapshot)
             json_array_append_new(fields, json_string(textFields[i]));
     }
     unsigned long long hitCount = 0;
-    const char* hitCountText = json_string_value(json_object_get(snapshot, "hit_count"));
-    if(hitCountText && agent_address_to_uint64(hitCountText, &hitCount) && hitCount != 0)
+    json_t* hitCountValue = json_object_get(snapshot, "hit_count");
+    if(hitCountValue && agent_parse_quantity(hitCountValue, 0, 0, ULLONG_MAX, &hitCount) && hitCount != 0)
         json_array_append_new(fields, json_string("hit_count"));
     return fields;
 }

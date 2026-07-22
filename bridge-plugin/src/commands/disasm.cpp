@@ -1,4 +1,4 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
 
 // ---------------------------------------------------------------------------
 // Disassembly helpers
@@ -14,27 +14,6 @@ static const char* disasm_instruction_type_name(DISASM_INSTRTYPE type)
         return "stack";
     default:
         return "normal";
-    }
-}
-
-static const char* disasm_segment_name(SEGMENTREG segment)
-{
-    switch(segment)
-    {
-    case SEG_ES:
-        return "es";
-    case SEG_DS:
-        return "ds";
-    case SEG_FS:
-        return "fs";
-    case SEG_GS:
-        return "gs";
-    case SEG_SS:
-        return "ss";
-    case SEG_CS:
-        return "cs";
-    default:
-        return "default";
     }
 }
 
@@ -57,7 +36,7 @@ static json_t* build_memory_read_fact(duint address, size_t width)
 {
     json_t* read = json_object();
     json_object_set_new(read, "method", json_string("DbgMemRead"));
-    json_object_set_new(read, "width", addr_json(duint(width)));
+    json_object_set_new(read, "width", quantity_json(duint(width)));
 
     if(width == 0 || width > 64)
     {
@@ -95,7 +74,7 @@ static json_t* build_unavailable_memory_read(size_t width, const char* limitatio
 {
     json_t* read = json_object();
     json_object_set_new(read, "method", json_string("DbgMemRead"));
-    json_object_set_new(read, "width", addr_json(duint(width)));
+    json_object_set_new(read, "width", quantity_json(duint(width)));
     json_object_set_new(read, "available", json_false());
     json_object_set_new(read, "scalar_available", json_false());
     json_object_set_new(read, "limitation", json_string(limitation));
@@ -147,7 +126,7 @@ json_t* describe_disasm_address(duint addr, char* outDisplay, size_t displaySize
             json_object_set_new(details, "symbol_name", json_string(name));
             json_object_set_new(details, "symbol_addr", addr_json(sym.addr));
             json_object_set_new(details, "symbol_displacement", addr_json(displacement));
-            json_object_set_new(details, "symbol_ordinal", json_integer(sym.ordinal));
+            json_object_set_new(details, "symbol_ordinal", quantity_json(duint(sym.ordinal)));
             if(sym.decoratedSymbol && sym.decoratedSymbol[0])
                 json_object_set_new(details, "decorated", json_string(sym.decoratedSymbol));
             if(sym.undecoratedSymbol && sym.undecoratedSymbol[0])
@@ -196,6 +175,225 @@ json_t* describe_disasm_address(duint addr, char* outDisplay, size_t displaySize
         snprintf(outDisplay, displaySize, "%s", display);
 
     return details;
+}
+
+// ---------------------------------------------------------------------------
+// Structured operand facts
+// ---------------------------------------------------------------------------
+
+static void copy_register_name(instruction_token_span token, char* out, size_t outSize)
+{
+    token = instruction_trim_token(token);
+    if(token.length >= 3 && token.begin[0] == '{' && token.begin[token.length - 1] == '}')
+    {
+        token.begin++;
+        token.length -= 2;
+    }
+    copy_instruction_token(token, out, outSize);
+}
+
+static bool read_paused_register(const char* name, duint* outValue)
+{
+    if(!name || !name[0] || !outValue)
+        return false;
+    if(!DbgIsDebugging() || DbgIsRunning())
+        return false;
+    bool success = false;
+    duint value = DbgEval(name, &success);
+    if(!success)
+        return false;
+    *outValue = value;
+    return true;
+}
+
+// Computes base + index*scale + displacement. Register terms require a paused target;
+// rip-relative operands are already resolved to an absolute address by DbgDisasmFastAt.
+static bool resolve_memory_effective_address(const memory_operand_parts* parts, const BASIC_INSTRUCTION_INFO* basicinfo, duint* outAddress)
+{
+    if(!parts || !basicinfo || !outAddress || parts->segment_override)
+        return false;
+
+    if(parts->has_base && instruction_token_equals(parts->base_register, "rip"))
+    {
+        if((basicinfo->type & TYPE_MEMORY) == 0)
+            return false;
+        *outAddress = basicinfo->memory.value;
+        return true;
+    }
+
+    duint effective = 0;
+    if(parts->has_base)
+    {
+        char baseName[16] = {0};
+        copy_register_name(parts->base_register, baseName, sizeof(baseName));
+        duint baseValue = 0;
+        if(!read_paused_register(baseName, &baseValue))
+            return false;
+        effective = baseValue;
+    }
+    if(parts->has_index)
+    {
+        char indexName[16] = {0};
+        copy_register_name(parts->index_register, indexName, sizeof(indexName));
+        duint indexValue = 0;
+        if(!read_paused_register(indexName, &indexValue))
+            return false;
+        effective += indexValue * duint(parts->scale);
+    }
+    if((basicinfo->type & TYPE_MEMORY) != 0)
+        effective += basicinfo->memory.value;
+    *outAddress = effective;
+    return true;
+}
+
+struct operand_parse_result
+{
+    json_t* operands;
+    bool hasMemoryOperand;
+    bool memoryAddressKnown;
+    duint memoryAddress;
+};
+
+// Text parsing decides operand count, order and type; immediate/displacement/branch
+// values come from DbgDisasmFastAt. Any uncertainty yields a NULL operands array.
+static operand_parse_result build_instruction_operands(instruction_token_span mnemonic, const BASIC_INSTRUCTION_INFO* basicinfo, bool decoded, duint instructionAddress, duint instructionSize)
+{
+    operand_parse_result result = {};
+    if(!basicinfo || !decoded || !mnemonic.begin)
+        return result;
+
+    instruction_operand_list operandList = split_instruction_operands(mnemonic.begin + mnemonic.length);
+    if(operandList.overflow || operandList.malformed)
+        return result;
+
+    bool hasBranchTarget = (basicinfo->type & TYPE_ADDR) != 0;
+    bool ripRelative = false;
+    size_t immediateCount = 0;
+    size_t memoryCount = 0;
+    int kinds[6] = {0};
+    memory_operand_parts memoryParts = {};
+    bool parsed = true;
+    for(size_t i = 0; i < operandList.count && parsed; i++)
+    {
+        instruction_token_span token = instruction_trim_token(operandList.tokens[i]);
+        bool targetSlot = hasBranchTarget && i + 1 == operandList.count;
+        if(register_width_bits(token))
+            kinds[i] = instruction_operand_register;
+        else if(is_memory_token(token))
+        {
+            kinds[i] = instruction_operand_memory;
+            memoryCount++;
+            memory_operand_parts parsedMemory = parse_memory_operand(token);
+            if(!parsedMemory.valid)
+                parsed = false;
+            else
+                memoryParts = parsedMemory;
+        }
+        else if(is_immediate_token(token))
+        {
+            kinds[i] = instruction_operand_immediate;
+            immediateCount++;
+        }
+        else if(targetSlot)
+            kinds[i] = instruction_operand_immediate;   // symbolic branch target text
+        else
+            parsed = false;
+    }
+    if(immediateCount > 1 || memoryCount > 1)
+        parsed = false;   // DbgDisasmFastAt only reports the last immediate / memory operand
+    if(immediateCount == 1 && (basicinfo->type & (TYPE_VALUE | TYPE_ADDR)) == 0)
+        parsed = false;   // no authoritative immediate value available
+    if(memoryCount == 1)
+    {
+        ripRelative = memoryParts.has_base && instruction_token_equals(memoryParts.base_register, "rip");
+        if(ripRelative && (basicinfo->type & TYPE_MEMORY) == 0)
+            parsed = false;
+        if(memoryParts.has_displacement && (basicinfo->type & TYPE_MEMORY) == 0)
+            parsed = false;
+        if(!ripRelative && !memoryParts.has_displacement && (basicinfo->type & TYPE_MEMORY) != 0)
+            parsed = false;
+    }
+    if(!parsed)
+        return result;
+
+    json_t* operands = json_array();
+    json_t* memoryOperand = NULL;
+    for(size_t i = 0; i < operandList.count; i++)
+    {
+        instruction_token_span token = instruction_trim_token(operandList.tokens[i]);
+        bool targetSlot = hasBranchTarget && i + 1 == operandList.count;
+        json_t* operand = json_object();
+        if(kinds[i] == instruction_operand_register)
+        {
+            char name[16] = {0};
+            copy_register_name(token, name, sizeof(name));
+            json_object_set_new(operand, "type", json_string("register"));
+            json_object_set_new(operand, "name", json_string(name));
+            json_object_set_new(operand, "width_bits", quantity_json(duint(register_width_bits(token))));
+        }
+        else if(kinds[i] == instruction_operand_immediate)
+        {
+            json_object_set_new(operand, "type", json_string("immediate"));
+            json_object_set_new(operand, "value", addr_json(targetSlot ? basicinfo->addr : basicinfo->value.value));
+            if((basicinfo->type & TYPE_VALUE) != 0 && basicinfo->value.size > 0)
+                json_object_set_new(operand, "width_bits", quantity_json(duint(basicinfo->value.size) * 8));
+        }
+        else
+        {
+            char baseName[16] = {0};
+            char indexName[16] = {0};
+            if(memoryParts.has_base)
+                copy_register_name(memoryParts.base_register, baseName, sizeof(baseName));
+            if(memoryParts.has_index)
+                copy_register_name(memoryParts.index_register, indexName, sizeof(indexName));
+            json_object_set_new(operand, "type", json_string("memory"));
+            if(basicinfo->memory.size > 0)
+                json_object_set_new(operand, "width_bits", quantity_json(duint(basicinfo->memory.size) * 8));
+            json_object_set_new(operand, "base_register", baseName[0] ? json_string(baseName) : json_null());
+            json_object_set_new(operand, "index_register", indexName[0] ? json_string(indexName) : json_null());
+            json_object_set_new(operand, "scale", quantity_json(duint(memoryParts.scale)));
+            duint displacement = 0;
+            if((basicinfo->type & TYPE_MEMORY) != 0)
+            {
+                displacement = basicinfo->memory.value;
+                if(ripRelative)
+                    displacement -= instructionAddress + instructionSize;   // report the raw displacement
+            }
+            json_object_set_new(operand, "displacement", addr_json(displacement));
+            memoryOperand = operand;
+        }
+        if(targetSlot)
+        {
+            json_object_set_new(operand, "role", json_string("branch_target"));
+            json_t* targetDetails = describe_disasm_address(basicinfo->addr, NULL, 0, NULL, 0);
+            json_t* resolved = json_object();
+            json_t* module = json_object_get(targetDetails, "module");
+            json_t* symbol = json_object_get(targetDetails, "symbol");
+            if(module)
+                json_object_set_new(resolved, "module", json_incref(module));
+            if(symbol)
+                json_object_set_new(resolved, "symbol", json_incref(symbol));
+            if(json_object_size(resolved))
+                json_object_set_new(operand, "resolved", resolved);
+            else
+                json_decref(resolved);
+            json_decref(targetDetails);
+        }
+        json_array_append_new(operands, operand);
+    }
+    result.operands = operands;
+    if(memoryOperand)
+    {
+        result.hasMemoryOperand = true;
+        duint effective = 0;
+        if(resolve_memory_effective_address(&memoryParts, basicinfo, &effective))
+        {
+            result.memoryAddressKnown = true;
+            result.memoryAddress = effective;
+            json_object_set_new(memoryOperand, "effective_address", addr_json(effective));
+        }
+    }
+    return result;
 }
 
 void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
@@ -274,7 +472,7 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
         json_object_set_new(entry, "instruction_type", json_string(disasm_instruction_type_name(instr.type)));
         bool decoded = instructionSize > 0 && mnemonic[0] && strcmp(mnemonic, "???") != 0;
         json_object_set_new(entry, "decoded", json_boolean(decoded));
-        json_object_set_new(entry, "size", addr_json(instructionSize > 0 ? duint(instructionSize) : 0));
+        json_object_set_new(entry, "size", quantity_json(instructionSize > 0 ? duint(instructionSize) : 0));
         json_object_set_new(entry, "branch", json_boolean(basicinfo.branch));
         json_object_set_new(entry, "call", json_boolean(basicinfo.call));
         json_object_set_new(entry, "branch_kind", json_string(basicinfo.call ? "call" : basicinfo.branch ? "branch" : "none"));
@@ -286,58 +484,32 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
             json_object_set_new(entry, "branch_dest", addr_json(basicinfo.addr));
         }
 
-        json_t* operands = json_array();
-        bool hasMemoryOperand = false;
-        duint memoryEffectiveAddress = 0;
-        json_t* primaryMemoryRead = NULL;
-        for(int operandIndex = 0; operandIndex < instr.argcount && operandIndex < 3; operandIndex++)
-        {
-            const DISASM_ARG* argument = &instr.arg[operandIndex];
-            bool isMemory = argument->type == arg_memory;
-            json_t* operand = json_object();
-            json_object_set_new(operand, "index", json_integer(operandIndex));
-            json_object_set_new(operand, "type", json_string(isMemory ? "memory" : "normal"));
-            json_object_set_new(operand, "text", json_string(argument->mnemonic));
-            json_object_set_new(operand, "segment", json_string(disasm_segment_name(argument->segment)));
-            json_object_set_new(operand, "constant", addr_json(argument->constant));
-            if(isMemory)
-            {
-                json_object_set_new(operand, "effective_address", addr_json(argument->value));
-                size_t memoryWidth = select_memory_read_width(
-                    true, !hasMemoryOperand, size_t(basicinfo.memory.size));
-                json_t* memoryRead = build_memory_read_fact(argument->value, memoryWidth);
-                json_object_set_new(operand, "read", memoryRead);
-                if(!hasMemoryOperand)
-                {
-                    hasMemoryOperand = true;
-                    memoryEffectiveAddress = argument->value;
-                    primaryMemoryRead = memoryRead;
-                }
-            }
-            else
-                json_object_set_new(operand, "value", addr_json(argument->value));
-            json_array_append_new(operands, operand);
-        }
-        json_object_set_new(entry, "operands", operands);
+        operand_parse_result operandFacts = build_instruction_operands(
+            instructionParts.mnemonic, &basicinfo, decoded, cur,
+            duint(instructionSize > 0 ? instructionSize : 0));
+        json_object_set_new(entry, "operands_parsed", json_boolean(operandFacts.operands != NULL));
+        if(operandFacts.operands)
+            json_object_set_new(entry, "operands", operandFacts.operands);
 
         if((basicinfo.type & TYPE_VALUE) != 0)
         {
             json_t* immediate = json_object();
             json_object_set_new(immediate, "value", addr_json(basicinfo.value.value));
-            json_object_set_new(immediate, "size", addr_json(duint(basicinfo.value.size)));
+            json_object_set_new(immediate, "size", quantity_json(duint(basicinfo.value.size)));
             json_object_set_new(entry, "immediate", immediate);
         }
-        if((basicinfo.type & TYPE_MEMORY) != 0 || hasMemoryOperand)
+        if((basicinfo.type & TYPE_MEMORY) != 0 || operandFacts.hasMemoryOperand)
         {
             json_t* memory = json_object();
             json_object_set_new(memory, "expression", json_string(basicinfo.memory.mnemonic));
             json_object_set_new(memory, "displacement_or_address", addr_json(basicinfo.memory.value));
-            json_object_set_new(memory, "size", addr_json(duint(basicinfo.memory.size)));
+            json_object_set_new(memory, "size", quantity_json(duint(basicinfo.memory.size)));
             json_object_set_new(memory, "has_displacement_metadata", json_boolean((basicinfo.type & TYPE_MEMORY) != 0));
-            if(hasMemoryOperand)
+            if(operandFacts.memoryAddressKnown)
             {
-                json_object_set_new(memory, "effective_address", addr_json(memoryEffectiveAddress));
-                json_object_set(memory, "read", primaryMemoryRead);
+                json_object_set_new(memory, "effective_address", addr_json(operandFacts.memoryAddress));
+                size_t memoryWidth = select_memory_read_width(true, true, size_t(basicinfo.memory.size));
+                json_object_set_new(memory, "read", build_memory_read_fact(operandFacts.memoryAddress, memoryWidth));
             }
             else
                 json_object_set_new(memory, "read", build_unavailable_memory_read(
@@ -390,7 +562,7 @@ void handle_disassemble(json_t* req, json_t* params, json_t** out_resp)
 
     json_t* data = json_object();
     json_object_set_new(data, "address", addr_json(addr));
-    json_object_set_new(data, "count", addr_json(count));
+    json_object_set_new(data, "count", quantity_json(count));
     if(text)
     {
         json_object_set_new(data, "text", json_string(text));
@@ -453,8 +625,8 @@ void handle_assemble(json_t* req, json_t* params, json_t** out_resp)
     json_object_set_new(data, "instruction", json_string(instruction));
     json_object_set_new(data, "ok", json_true());
     json_object_set_new(data, "write", json_boolean(shouldWrite));
-    json_object_set_new(data, "written", addr_json(shouldWrite ? (duint)assembledSize : 0));
-    json_object_set_new(data, "size", addr_json((duint)assembledSize));
+    json_object_set_new(data, "written", quantity_json(shouldWrite ? (duint)assembledSize : 0));
+    json_object_set_new(data, "size", quantity_json((duint)assembledSize));
     char hex[65] = {0};
     hex_encode(bytes, (size_t)assembledSize, hex);
     json_object_set_new(data, "bytes", json_string(hex));

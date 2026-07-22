@@ -36,9 +36,9 @@ json_t* build_instance_info_json()
     json_object_set_new(info, "version", json_string(MCP_SERVER_VERSION));
     json_object_set_new(info, "protocol_version", json_string(MCP_PROTOCOL_VERSION));
     json_object_set_new(info, "host", json_string(HTTP_HOST));
-    json_object_set_new(info, "port", json_integer(g_httpPort));
+    json_object_set_new(info, "port", quantity_json(g_httpPort));
     json_object_set_new(info, "url", json_string(url));
-    json_object_set_new(info, "pid", json_integer(GetCurrentProcessId()));
+    json_object_set_new(info, "pid", quantity_json(GetCurrentProcessId()));
     json_object_set_new(info, "state", json_string(get_debug_state_string()));
     json_object_set_new(info, "target_hint", json_string(targetHint));
     return info;
@@ -74,16 +74,35 @@ bool write_instance_file()
     if(!text)
         return false;
 
-    HANDLE file = CreateFileA(g_instanceFile, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    char tempFile[MAX_PATH] = {0};
+    snprintf(tempFile, sizeof(tempFile), "%s.tmp", g_instanceFile);
+    HANDLE file = CreateFileA(tempFile, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if(file == INVALID_HANDLE_VALUE)
     {
+        DWORD createError = GetLastError();
         free(text);
+        log_msg("[MCP Bridge] Failed to create instance temp file (error %lu)", createError);
         return false;
     }
 
+    DWORD length = (DWORD)strlen(text);
     DWORD written = 0;
-    BOOL ok = WriteFile(file, text, (DWORD)strlen(text), &written, NULL);
+    BOOL ok = WriteFile(file, text, length, &written, NULL);
+    DWORD writeError = GetLastError();
     CloseHandle(file);
     free(text);
-    return ok == TRUE;
+    if(ok != TRUE || written != length)
+    {
+        DeleteFileA(tempFile);
+        log_msg("[MCP Bridge] Failed to write instance temp file completely (error %lu)", writeError);
+        return false;
+    }
+    if(!MoveFileExA(tempFile, g_instanceFile, MOVEFILE_REPLACE_EXISTING))
+    {
+        DWORD moveError = GetLastError();
+        DeleteFileA(tempFile);
+        log_msg("[MCP Bridge] Failed to publish instance file (error %lu)", moveError);
+        return false;
+    }
+    return true;
 }

@@ -3,6 +3,8 @@
 #include <ctype.h>
 #include <limits.h>
 
+#define AGENT_XREF_ENRICH_LIMIT 50
+
 static json_t* examine_copy(json_t* value)
 {
     return value ? json_deep_copy(value) : json_null();
@@ -45,7 +47,7 @@ static json_t* page_for_address(const char* addr)
         {
             unsigned long long base = 0, size = 0;
             if(agent_address_to_uint64(json_string_value(json_object_get(page, "base")), &base) &&
-                agent_address_to_uint64(json_string_value(json_object_get(page, "size")), &size) &&
+                agent_parse_quantity(json_object_get(page, "size"), 0, 0, ULLONG_MAX, &size) &&
                 address >= base && address - base < size)
             {
                 found = examine_copy(page);
@@ -65,6 +67,34 @@ static bool page_executable(json_t* page)
         return false;
     protect &= 0xFF;
     return protect == 0x10 || protect == 0x20 || protect == 0x40 || protect == 0x80;
+}
+
+static bool page_rwx_non_image(json_t* page)
+{
+    unsigned long long protect = 0, type = 0;
+    if(!agent_address_to_uint64(json_string_value(json_object_get(page, "protect")), &protect) ||
+        !agent_address_to_uint64(json_string_value(json_object_get(page, "type")), &type))
+        return false;
+    unsigned long long low = protect & 0xFF;
+    return (low == 0x40 || low == 0x80) && type != 0x1000000;
+}
+
+static void add_boolean_signal(json_t* result, const char* name)
+{
+    json_t* signals = json_is_object(result) ? json_object_get(result, "signals") : NULL;
+    if(!json_is_array(signals))
+        return;
+    json_t* signal = json_object();
+    json_object_set_new(signal, name, json_true());
+    json_array_append_new(signals, signal);
+}
+
+static void add_limitation_note(json_t* result, const char* note)
+{
+    json_t* limitations = json_is_object(result) ? json_object_get(result, "limitations") : NULL;
+    json_t* warnings = json_is_object(limitations) ? json_object_get(limitations, "warnings") : NULL;
+    if(json_is_array(warnings))
+        json_array_append_new(warnings, json_string(note ? note : ""));
 }
 
 static bool decode_hex(const char* text, unsigned char* output, size_t capacity, size_t* outCount)
@@ -177,6 +207,8 @@ json_t* agent_handle_examine(json_t* arguments, json_t* effective)
 
     json_t* page = page_for_address(addr);
     json_object_set_new(data, "page", page ? examine_copy(page) : json_null());
+    if(page && page_rwx_non_image(page))
+        add_boolean_signal(result, "rwx_page");
     if(page && page_executable(page))
     {
         json_t* params = json_object();
@@ -288,11 +320,15 @@ json_t* agent_handle_stack(json_t* arguments, json_t* effective)
         json_t* rawFrame = json_array_get(raw, i);
         json_t* details = json_object_get(rawFrame, "to_details");
         json_t* frame = json_object();
-        json_object_set_new(frame, "index", json_integer((json_int_t)i));
+        json_object_set_new(frame, "index", quantity_json((duint)i));
         json_object_set_new(frame, "current", json_boolean(i == 0));
         json_object_set_new(frame, "address", examine_copy(json_object_get(rawFrame, "return_to")));
         json_object_set_new(frame, "symbol", examine_copy(json_is_object(details) ? json_object_get(details, "display") : NULL));
-        json_object_set_new(frame, "module", examine_copy(json_is_object(details) ? json_object_get(details, "module") : NULL));
+        const char* module = json_is_object(details) ?
+            json_string_value(json_object_get(details, "module")) : NULL;
+        json_object_set_new(frame, "module", module ? json_string(module) : json_null());
+        if(!module || !module[0])
+            json_object_set_new(frame, "outside_module", json_true());
         json_array_append_new(frames, frame);
     }
     json_t* data = json_object();
@@ -320,7 +356,15 @@ json_t* agent_handle_xrefs(json_t* arguments, json_t* effective)
     json_t* bridgeResult = invoke_address(CMD_GET_XREFS, addr);
     if(!bridge_result_ok(bridgeResult))
     {
-        json_t* error = agent_error_from_bridge(bridgeResult, "xrefs");
+        const char* code = json_string_value(json_object_get(bridge_result_error(bridgeResult), "code"));
+        json_t* error = NULL;
+        if(code && strcmp(code, "XREF_UNAVAILABLE") == 0)
+        {
+            error = agent_core_error("XREF_UNAVAILABLE",
+                "xref database is unavailable for this address; static analysis may not have completed yet");
+        }
+        else
+            error = agent_error_from_bridge(bridgeResult, "xrefs");
         json_decref(bridgeResult);
         return error;
     }
@@ -330,13 +374,15 @@ json_t* agent_handle_xrefs(json_t* arguments, json_t* effective)
         json_decref(bridgeResult);
         return agent_core_error("INVALID_RESPONSE", "get_xrefs omitted xrefs");
     }
+    size_t total = json_array_size(raw);
     json_t* enriched = json_array();
     size_t index = 0;
     json_t* xref = NULL;
     json_array_foreach(raw, index, xref)
     {
         json_t* item = examine_copy(xref);
-        const char* sourceAddr = json_string_value(json_object_get(xref, "addr"));
+        const char* sourceAddr = index < AGENT_XREF_ENRICH_LIMIT ?
+            json_string_value(json_object_get(xref, "addr")) : NULL;
         if(sourceAddr)
         {
             json_t* params = json_object();
@@ -358,13 +404,23 @@ json_t* agent_handle_xrefs(json_t* arguments, json_t* effective)
     json_object_set_new(data, "addr", json_string(addr));
     json_object_set_new(data, "xrefs", enriched);
     char countText[32] = {0};
-    snprintf(countText, sizeof(countText), "%llu", (unsigned long long)json_array_size(raw));
+    snprintf(countText, sizeof(countText), "%llu", (unsigned long long)total);
     json_object_set_new(data, "count", json_string(countText));
+    if(total > AGENT_XREF_ENRICH_LIMIT)
+    {
+        json_object_set_new(data, "truncated", json_boolean(true));
+        json_object_set_new(data, "total", quantity_json((duint)total));
+    }
     char summary[128] = {0};
     snprintf(summary, sizeof(summary), "%s recorded xref(s) to %s", countText, addr);
     json_t* result = agent_core_ok(summary, data);
-    if(json_array_size(raw) == 0)
-        agent_add_warning(result, "DbgXrefGet cannot verify that an empty result means no references", "get_xrefs:EMPTY_UNVERIFIED");
+    if(total == 0)
+    {
+        agent_add_warning(result, "an empty result may mean no references or that static analysis has not completed yet", "get_xrefs:EMPTY_UNVERIFIED");
+        add_boolean_signal(result, "no_xrefs");
+        add_limitation_note(result,
+            "xrefs only include direct references found by static analysis; indirect calls, callbacks, exports and dynamic resolution are not covered; if analysis has not completed, the result may be empty");
+    }
     json_decref(bridgeResult);
     return result;
 }
@@ -404,6 +460,8 @@ json_t* agent_handle_info(json_t* arguments, json_t* effective)
     }
     json_t* page = page_for_address(addr);
     json_object_set_new(data, "page", page ? page : json_null());
+    if(page && page_rwx_non_image(page))
+        add_boolean_signal(result, "rwx_page");
     if(json_is_true(json_object_get(effective, "include_xrefs")))
     {
         json_t* xrefs = invoke_address(CMD_GET_XREFS, addr);

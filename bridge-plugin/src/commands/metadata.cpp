@@ -1,4 +1,4 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
 
 // ---------------------------------------------------------------------------
 // Labels
@@ -110,7 +110,7 @@ void handle_enum_labels(json_t* req, json_t* params, json_t** out_resp)
     }
 
     json_t* data = json_object();
-    json_object_set_new(data, "count", json_integer(list.Count()));
+    json_object_set_new(data, "count", quantity_json((duint)list.Count()));
     json_object_set_new(data, "labels", labels);
     *out_resp = build_value_response(id, data);
 }
@@ -139,7 +139,7 @@ void handle_enum_comments(json_t* req, json_t* params, json_t** out_resp)
     }
 
     json_t* data = json_object();
-    json_object_set_new(data, "count", json_integer(list.Count()));
+    json_object_set_new(data, "count", quantity_json((duint)list.Count()));
     json_object_set_new(data, "comments", comments);
     *out_resp = build_value_response(id, data);
 }

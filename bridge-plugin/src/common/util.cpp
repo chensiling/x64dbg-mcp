@@ -1,5 +1,7 @@
 #include "bridge_plugin.h"
 
+#include <charconv>
+
 void hex_encode(const unsigned char* data, size_t len, char* out)
 {
     for(size_t i = 0; i < len; i++)
@@ -7,20 +9,34 @@ void hex_encode(const unsigned char* data, size_t len, char* out)
     out[len * 2] = '\0';
 }
 
+// Decodes hex text into bytes. Separators (space/tab/CR/LF) may appear
+// anywhere and are ignored, so "1 2" means the single byte 0x12. Stops at
+// the first invalid character; a trailing odd nibble is dropped.
 size_t hex_decode(const char* hex, unsigned char* out)
 {
     size_t len = 0;
+    int hi = -1;
     for(const char* p = hex; *p; p++)
     {
-        if(*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        char c = *p;
+        if(c == ' ' || c == '\t' || c == '\n' || c == '\r')
             continue;
-        unsigned int byte;
-        if(sscanf(p, "%2x", &byte) == 1)
+        int v = -1;
+        if(c >= '0' && c <= '9')
+            v = c - '0';
+        else if(c >= 'a' && c <= 'f')
+            v = c - 'a' + 10;
+        else if(c >= 'A' && c <= 'F')
+            v = c - 'A' + 10;
+        else
+            break;
+        if(hi < 0)
+            hi = v;
+        else
         {
-            out[len++] = (unsigned char)byte;
-            p++;
+            out[len++] = (unsigned char)((hi << 4) | v);
+            hi = -1;
         }
-        else break;
     }
     return len;
 }
@@ -83,9 +99,11 @@ bool get_int_param(json_t* params, const char* key, duint defaultVal, duint* out
         const char* text = json_string_value(val);
         if(!text || !text[0])
             return false;
-        char* end = NULL;
-        unsigned long long parsed = strtoull(text, &end, 0);
-        if(end == text || (end && *end != '\0'))
+        // Strict decimal only: rejects octal ("010"), signs and overflow.
+        unsigned long long parsed = 0;
+        const char* end = text + strlen(text);
+        std::from_chars_result result = std::from_chars(text, end, parsed, 10);
+        if(result.ec != std::errc() || result.ptr != end)
             return false;
         *out = (duint)parsed;
         return true;
@@ -100,20 +118,19 @@ json_t* addr_json(duint value)
     return json_string(buf);
 }
 
+// Quantities (sizes, counts, PIDs, counters) cross the JSON boundary as
+// decimal strings; addr_json is reserved for machine words (addresses,
+// register values, immediates, bit patterns).
+json_t* quantity_json(duint value)
+{
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)value);
+    return json_string(buf);
+}
+
 json_t* json_string_safe(const char* value)
 {
     return json_string(value ? value : "");
-}
-
-char* json_escape(const char* src)
-{
-    json_t* j = json_string(src);
-    const char* raw = json_string_value(j);
-    size_t len = strlen(raw);
-    char* escaped = (char*)BridgeAlloc(len + 1);
-    memcpy(escaped, raw, len + 1);
-    json_decref(j);
-    return escaped;
 }
 
 json_t* build_value_response(const char* id, json_t* data)

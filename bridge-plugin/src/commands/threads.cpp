@@ -1,4 +1,4 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
 
 // ---------------------------------------------------------------------------
 // Call stack
@@ -102,8 +102,8 @@ void handle_get_call_stack(json_t* req, json_t* params, json_t** out_resp)
     if(cs.entries) BridgeFree(cs.entries);
 
     json_t* data = json_object();
-    json_object_set_new(data, "total", json_integer(cs.total));
-    json_object_set_new(data, "stack_words", addr_json(stackWords));
+    json_object_set_new(data, "total", quantity_json((duint)cs.total));
+    json_object_set_new(data, "stack_words", quantity_json(stackWords));
     json_object_set_new(data, "callstack", frames);
     *out_resp = build_value_response(id, data);
 }
@@ -124,23 +124,23 @@ void handle_get_threads(json_t* req, json_t* params, json_t** out_resp)
     for(int i = 0; i < tl.count; i++)
     {
         json_t* t = json_object();
-        json_object_set_new(t, "number", addr_json(tl.list[i].BasicInfo.ThreadNumber));
-        json_object_set_new(t, "thread_id", addr_json(tl.list[i].BasicInfo.ThreadId));
+        json_object_set_new(t, "number", quantity_json(tl.list[i].BasicInfo.ThreadNumber));
+        json_object_set_new(t, "thread_id", quantity_json(tl.list[i].BasicInfo.ThreadId));
         json_object_set_new(t, "handle", addr_json((duint)tl.list[i].BasicInfo.Handle));
         json_object_set_new(t, "start_addr", addr_json(tl.list[i].BasicInfo.ThreadStartAddress));
         json_object_set_new(t, "local_base", addr_json(tl.list[i].BasicInfo.ThreadLocalBase));
         json_object_set_new(t, "name", json_string(tl.list[i].BasicInfo.threadName));
         json_object_set_new(t, "cip", addr_json(tl.list[i].ThreadCip));
-        json_object_set_new(t, "suspend_count", addr_json(tl.list[i].SuspendCount));
-        json_object_set_new(t, "priority", addr_json(tl.list[i].Priority));
-        json_object_set_new(t, "wait_reason", addr_json(tl.list[i].WaitReason));
+        json_object_set_new(t, "suspend_count", quantity_json(tl.list[i].SuspendCount));
+        json_object_set_new(t, "priority", quantity_json(tl.list[i].Priority));
+        json_object_set_new(t, "wait_reason", quantity_json(tl.list[i].WaitReason));
         json_array_append_new(threads, t);
     }
     if(tl.list) BridgeFree(tl.list);
 
     json_t* data = json_object();
     json_object_set_new(data, "threads", threads);
-    json_object_set_new(data, "current_thread", addr_json(tl.CurrentThread));
+    json_object_set_new(data, "current_thread", quantity_json((duint)tl.CurrentThread));
     *out_resp = build_value_response(id, data);
 }
 

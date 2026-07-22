@@ -1,6 +1,6 @@
 #include "bridge_plugin.h"
 
-#include <errno.h>
+#include <charconv>
 #include <limits.h>
 
 static SRWLOCK g_agentExecutionLock = SRWLOCK_INIT;
@@ -68,17 +68,10 @@ bool agent_parse_quantity(json_t* value, unsigned long long defaultValue,
         if(!digits[0])
             return false;
     }
-    for(const char* p = digits; *p; p++)
-    {
-        bool valid = base == 10 ? (*p >= '0' && *p <= '9') :
-            ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'));
-        if(!valid)
-            return false;
-    }
-    errno = 0;
-    char* end = NULL;
-    unsigned long long parsed = _strtoui64(text, &end, base);
-    if(errno == ERANGE || !end || *end || parsed < minimum || parsed > maximum)
+    unsigned long long parsed = 0;
+    const char* end = digits + strlen(digits);
+    std::from_chars_result result = std::from_chars(digits, end, parsed, base);
+    if(result.ec != std::errc() || result.ptr != end || parsed < minimum || parsed > maximum)
         return false;
     *out = parsed;
     return true;
@@ -243,13 +236,53 @@ json_t* agent_core_ok(const char* summary, json_t* data)
     return result;
 }
 
+struct error_suggestion_entry
+{
+    const char* code;
+    const char* suggestion;
+};
+
+static const error_suggestion_entry ERROR_SUGGESTIONS[] = {
+    { "INVALID_ADDRESS",     "address must be a 0x-prefixed hex string fitting the target pointer width" },
+    { "MISSING_PARAM",       "provide the required parameter as a string" },
+    { "INVALID_PARAM",       "check the named argument against the tool input schema; quantities must be decimal strings" },
+    { "INVALID_ACTION",      "use one of the supported actions: set, delete, toggle, list, condition, clear_all" },
+    { "RESOURCE_LIMIT",      "reduce the requested size or count" },
+    { "RESPONSE_TOO_LARGE",  "reduce the requested size or count" },
+    { "DEBUGGER_RUNNING",    "pause the target first" },
+    { "DEBUGGER_STOPPED",    "start debugging first" },
+    { "VERIFICATION_FAILED", "review the verification details, then retry the operation" },
+    { "CONTEXT_CHANGED",     "retry the request against the current target" },
+    { "UNKNOWN_TOOL",        "call tools/list to discover the available tools" },
+    { "INVALID_CURSOR",      "omit the cursor to restart the query from the beginning" },
+    { "NOTHING_TO_UNDO",     "no patch has been recorded to revert; apply a patch first" },
+    { "ASSEMBLE_FAILED",     "check the instruction syntax for the target architecture" },
+    { "ALREADY_EXISTS",      "delete the existing breakpoint or choose a different address" }
+};
+
+static const char* error_suggestion_for_code(const char* code)
+{
+    if(!code)
+        return NULL;
+    for(size_t i = 0; i < sizeof(ERROR_SUGGESTIONS) / sizeof(ERROR_SUGGESTIONS[0]); i++)
+    {
+        if(strcmp(code, ERROR_SUGGESTIONS[i].code) == 0)
+            return ERROR_SUGGESTIONS[i].suggestion;
+    }
+    return NULL;
+}
+
 json_t* agent_core_error(const char* code, const char* message, json_t* details)
 {
     json_t* result = make_core(false);
     json_object_set_new(result, "data", json_null());
     json_t* error = json_object();
-    json_object_set_new(error, "code", json_string(code ? code : "COMMAND_FAILED"));
+    const char* effectiveCode = code ? code : "COMMAND_FAILED";
+    json_object_set_new(error, "code", json_string(effectiveCode));
     json_object_set_new(error, "message", json_string(message ? message : "command failed"));
+    const char* suggestion = error_suggestion_for_code(effectiveCode);
+    if(suggestion)
+        json_object_set_new(error, "suggestion", json_string(suggestion));
     if(details)
         json_object_set_new(error, "details", details);
     json_object_set_new(result, "error", error);
@@ -932,6 +965,9 @@ static json_t* finalize_result(const char* name, json_t* requested, json_t* effe
         json_t* error = json_object();
         json_object_set_new(error, "code", json_string("CONTEXT_CHANGED"));
         json_object_set_new(error, "message", json_string("debug target changed while the tool was running; retry the request"));
+        const char* suggestion = error_suggestion_for_code("CONTEXT_CHANGED");
+        if(suggestion)
+            json_object_set_new(error, "suggestion", json_string(suggestion));
         json_object_set_new(core, "error", error);
     }
     return core;

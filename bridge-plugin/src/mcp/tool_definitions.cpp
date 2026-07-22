@@ -476,7 +476,7 @@ json_t* build_agent_output_schema()
 
     json_error_t error = {0};
     json_t* errorSchema = json_loads(
-        "{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"code\",\"message\"],\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"details\":{}}}]}",
+        "{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"code\",\"message\"],\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"suggestion\":{\"type\":\"string\"},\"details\":{}}}]}",
         JSON_REJECT_DUPLICATES, &error);
     json_object_set_new(properties, "error", errorSchema ? errorSchema : json_object());
 

@@ -1,4 +1,4 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
 
 const char* bp_type_to_string(BPXTYPE type)
 {
@@ -164,10 +164,10 @@ void handle_get_breakpoints(json_t* req, json_t* params, json_t** out_resp)
             json_object_set_new(bp, "singleshoot", json_boolean(bpMap.bp[i].singleshoot));
             json_object_set_new(bp, "name", json_string(bpMap.bp[i].name));
             json_object_set_new(bp, "module", json_string(bpMap.bp[i].mod));
-            json_object_set_new(bp, "slot", addr_json(bpMap.bp[i].slot));
-            json_object_set_new(bp, "type_ex", addr_json(bpMap.bp[i].typeEx));
-            json_object_set_new(bp, "hw_size", addr_json(bpMap.bp[i].hwSize));
-            json_object_set_new(bp, "hit_count", addr_json(bpMap.bp[i].hitCount));
+            json_object_set_new(bp, "slot", quantity_json((duint)bpMap.bp[i].slot));
+            json_object_set_new(bp, "type_ex", quantity_json((duint)bpMap.bp[i].typeEx));
+            json_object_set_new(bp, "hw_size", quantity_json((duint)bpMap.bp[i].hwSize));
+            json_object_set_new(bp, "hit_count", quantity_json((duint)bpMap.bp[i].hitCount));
             json_object_set_new(bp, "fast_resume", json_boolean(bpMap.bp[i].fastResume));
             json_object_set_new(bp, "silent", json_boolean(bpMap.bp[i].silent));
             json_object_set_new(bp, "break_condition", json_string(bpMap.bp[i].breakCondition));
@@ -202,11 +202,22 @@ void handle_set_breakpoint(json_t* req, json_t* params, json_t** out_resp)
     duint addr = 0;
     if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
-    const char* type_str = json_string_value(json_object_get(params, "type"));
-    if(!type_str) type_str = "normal";
+    BPXTYPE requestedType = bp_none;
+    char error[256] = {0};
+    if(!get_bp_type_param(params, &requestedType, error, sizeof(error)))
+    {
+        *out_resp = build_error_response_code(id, "INVALID_PARAM", error);
+        return;
+    }
+    if(requestedType != bp_none && requestedType != bp_normal &&
+        requestedType != bp_hardware && requestedType != bp_memory)
+    {
+        *out_resp = build_error_response_code(id, "UNSUPPORTED", "breakpoint type cannot be set by this bridge");
+        return;
+    }
 
     bool ok = false;
-    if(strcmp(type_str, "hardware") == 0)
+    if(requestedType == bp_hardware)
     {
         const char* hwType = json_string_value(json_object_get(params, "hw_type"));
         const char* hwSize = json_string_value(json_object_get(params, "hw_size"));
@@ -218,7 +229,7 @@ void handle_set_breakpoint(json_t* req, json_t* params, json_t** out_resp)
             (unsigned long long)addr, hwType, hwSize);
         ok = DbgCmdExecDirect(cmd);
     }
-    else if(strcmp(type_str, "memory") == 0)
+    else if(requestedType == bp_memory)
     {
         char cmd[512];
         snprintf(cmd, sizeof(cmd), "bpm %llX", (unsigned long long)addr);

@@ -1,4 +1,4 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
 
 void handle_get_symbols(json_t* req, json_t* params, json_t** out_resp)
 {
@@ -81,7 +81,7 @@ void handle_get_function_info(json_t* req, json_t* params, json_t** out_resp)
     {
         json_object_set_new(data, "start", addr_json(start));
         json_object_set_new(data, "end", addr_json(end));
-        json_object_set_new(data, "size", addr_json(end - start));
+        json_object_set_new(data, "size", quantity_json(end - start));
     }
     *out_resp = build_value_response(id, data);
 }
@@ -93,11 +93,19 @@ void handle_get_xrefs(json_t* req, json_t* params, json_t** out_resp)
     if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
 
+    // DbgXrefGet returns false when the refcount is 0, so the count is
+    // queried first: 0 is a valid empty result ("no recorded references"),
+    // and only a fetch failure after a positive count is a real error.
+    size_t count = DbgGetXrefCountAt(addr);
     XREF_INFO xrefInfo = {0};
-    bool ok = DbgXrefGet(addr, &xrefInfo);
+    if(count > 0 && !DbgXrefGet(addr, &xrefInfo))
+    {
+        *out_resp = build_error_response_code(id, "XREF_UNAVAILABLE", "xref fetch failed although references were recorded");
+        return;
+    }
 
     json_t* xrefs = json_array();
-    if(ok && xrefInfo.references)
+    if(xrefInfo.references)
     {
         for(duint i = 0; i < xrefInfo.refcount; i++)
         {
@@ -118,7 +126,7 @@ void handle_get_xrefs(json_t* req, json_t* params, json_t** out_resp)
 
     json_t* data = json_object();
     json_object_set_new(data, "addr", addr_json(addr));
-    json_object_set_new(data, "count", addr_json(xrefInfo.refcount));
+    json_object_set_new(data, "count", quantity_json((duint)count));
     json_object_set_new(data, "xrefs", xrefs);
     *out_resp = build_value_response(id, data);
 }

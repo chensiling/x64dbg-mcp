@@ -1,4 +1,4 @@
-﻿#include "bridge_plugin.h"
+#include "bridge_plugin.h"
 
 // ---------------------------------------------------------------------------
 // Memory read/write
@@ -30,13 +30,19 @@ void handle_read_memory(json_t* req, json_t* params, json_t** out_resp)
     }
 
     char* hex = (char*)BridgeAlloc(size * 2 + 1);
+    if(!hex)
+    {
+        BridgeFree(buf);
+        *out_resp = build_error_response_code(id, "READ_FAILED", "Failed to allocate hex buffer");
+        return;
+    }
     hex_encode(buf, size, hex);
     BridgeFree(buf);
 
     json_t* data = json_object();
     json_object_set_new(data, "data", json_string(hex));
     json_object_set_new(data, "addr", addr_json(addr));
-    json_object_set_new(data, "size", addr_json(size));
+    json_object_set_new(data, "size", quantity_json(size));
     *out_resp = build_value_response(id, data);
     BridgeFree(hex);
 }
@@ -85,7 +91,7 @@ void handle_write_memory(json_t* req, json_t* params, json_t** out_resp)
     }
 
     json_t* data = json_object();
-    json_object_set_new(data, "written", addr_json(decodedLen));
+    json_object_set_new(data, "written", quantity_json(decodedLen));
     *out_resp = build_value_response(id, data);
 }
 
@@ -110,7 +116,7 @@ void handle_get_memory_map(json_t* req, json_t* params, json_t** out_resp)
     {
         json_t* page = json_object();
         json_object_set_new(page, "base", addr_json((duint)mm.page[i].mbi.BaseAddress));
-        json_object_set_new(page, "size", addr_json((duint)mm.page[i].mbi.RegionSize));
+        json_object_set_new(page, "size", quantity_json((duint)mm.page[i].mbi.RegionSize));
         json_object_set_new(page, "state", addr_json(mm.page[i].mbi.State));
         json_object_set_new(page, "protect", addr_json(mm.page[i].mbi.Protect));
         json_object_set_new(page, "type", addr_json(mm.page[i].mbi.Type));
