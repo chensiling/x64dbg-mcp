@@ -1,5 +1,27 @@
 #include "bridge_plugin.h"
 
+void get_target_hint(char* out, size_t outSize)
+{
+    if(!out || outSize == 0)
+        return;
+    out[0] = '\0';
+    if(!DbgIsDebugging())
+        return;
+
+    duint cip = DbgValFromString("cip");
+    char module[MAX_MODULE_SIZE] = {0};
+    char path[MAX_PATH] = {0};
+    if(DbgGetModuleAt(cip, module) && module[0])
+        snprintf(out, outSize, "%s", module);
+
+    const DBGFUNCTIONS* functions = DbgFunctions();
+    if(functions && functions->ModPathFromAddr &&
+        functions->ModPathFromAddr(cip, path, MAX_PATH) && path[0])
+    {
+        snprintf(out, outSize, "%s", path);
+    }
+}
+
 json_t* build_instance_info_json()
 {
     char url[128];
@@ -9,7 +31,10 @@ json_t* build_instance_info_json()
 
     json_t* info = json_object();
     json_object_set_new(info, "ok", json_true());
-    json_object_set_new(info, "transport", json_string("http"));
+    json_object_set_new(info, "transport", json_string("streamable-http"));
+    json_object_set_new(info, "server", json_string(MCP_SERVER_NAME));
+    json_object_set_new(info, "version", json_string(MCP_SERVER_VERSION));
+    json_object_set_new(info, "protocol_version", json_string(MCP_PROTOCOL_VERSION));
     json_object_set_new(info, "host", json_string(HTTP_HOST));
     json_object_set_new(info, "port", json_integer(g_httpPort));
     json_object_set_new(info, "url", json_string(url));

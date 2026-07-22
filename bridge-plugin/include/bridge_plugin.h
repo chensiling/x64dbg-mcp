@@ -23,25 +23,19 @@
 #include "instruction_facts.h"
 #include "context_guard.h"
 #include "memory_width.h"
-#include "socket_owner.h"
 #include "lifecycle_gate.h"
 #include "module_lifetime.h"
-#include "owned_socket_io.h"
-#include "broker_action_gate.h"
-#include "broker_action_transactions.h"
 #include "deadline_cleanup.h"
 #include "deferred_cleanup.h"
 #include "owned_listener.h"
-#include "owned_handle.h"
-#include "emergency_handle.h"
 #include "listener_admission.h"
+#include "native_mcp.h"
+#include "agent_tools.h"
 
 // ---------------------------------------------------------------------------
 // Global state
 // ---------------------------------------------------------------------------
 extern HANDLE g_hHttpThread;
-extern HANDLE g_hWatchdogThread;
-extern HANDLE g_hBrokerProcess;
 extern HANDLE g_hStopEvent;
 extern HANDLE g_hHttpReadyEvent;
 extern volatile LONG g_running;
@@ -51,20 +45,6 @@ extern HMODULE g_hModule;
 extern volatile LONG g_mcpRunning;
 extern unsigned short g_httpPort;
 extern char g_instanceFile[MAX_PATH];
-extern volatile LONG g_sessionRegistered;
-
-struct broker_config
-{
-    char brokerUrl[256];
-    char pythonPath[MAX_PATH];
-    char serverScript[MAX_PATH];
-    char webRoot[MAX_PATH];
-    DWORD watchdogIntervalMs;
-    int failuresBeforeNotify;
-    bool autoRestartBroker;
-};
-
-extern broker_config g_brokerConfig;
 
 // ---------------------------------------------------------------------------
 // Command handler type and dispatch
@@ -188,49 +168,18 @@ bool release_http_listener_for_cleanup();
 bool release_http_listener_for_cleanup_until(ULONGLONG deadline);
 
 // ---------------------------------------------------------------------------
-// Broker management (src/transport/broker.cpp)
-// ---------------------------------------------------------------------------
-void get_target_hint(char* out, size_t outSize);
-bool get_plugin_config_dir(char* out, size_t outSize);
-bool is_absolute_path(const char* path);
-void resolve_relative_path(const char* baseDir, char* path, size_t pathSize);
-void load_broker_config();
-bool parse_http_url(const char* url, char* host, size_t hostSize, unsigned short* port, char* path, size_t pathSize);
-bool broker_request(const char* method, const char* pathSuffix, const char* body, char* response, size_t responseSize);
-bool broker_health_ok();
-enum broker_start_result
-{
-    BROKER_START_OWNED_HEALTHY,
-    BROKER_START_PORT_IN_USE,
-    BROKER_START_IDENTITY_MISMATCH,
-    BROKER_START_FAILED,
-};
-broker_start_result ensure_owned_broker(bool interactiveConflict);
-void request_broker_action_stop();
-bool commit_broker_action_stop_until(ULONGLONG deadline);
-void commit_broker_action_stop();
-void reset_broker_action_stop();
-bool shutdown_owned_broker_until(ULONGLONG deadline);
-void force_shutdown_owned_broker_after_watchdog();
-bool release_owned_broker_job_for_cleanup();
-bool release_emergency_broker_for_cleanup();
-void notify_broker_down_once();
-void reset_broker_notifications();
-void register_or_unregister_session();
-DWORD WINAPI watchdog_thread(LPVOID param);
-
-// ---------------------------------------------------------------------------
 // MCP server lifecycle (src/plugin.cpp)
 // ---------------------------------------------------------------------------
 #define MENU_ENTRY_START_MCP 1
 #define MENU_ENTRY_STOP_MCP  2
 void start_mcp_server();
-bool stop_mcp_server(bool unregisterSession = true);
+bool stop_mcp_server(bool resetRuntime = true);
 
 // ---------------------------------------------------------------------------
 // Instance file management (src/transport/instance_file.cpp)
 // ---------------------------------------------------------------------------
 json_t* build_instance_info_json();
+void get_target_hint(char* out, size_t outSize);
 void delete_instance_file();
 bool write_instance_file();
 

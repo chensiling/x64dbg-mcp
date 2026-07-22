@@ -191,7 +191,9 @@ void handle_get_breakpoints(json_t* req, json_t* params, json_t** out_resp)
         BridgeFree(bpMap.bp);
     }
 
-    *out_resp = build_value_response(id, bps);
+    json_t* data = json_object();
+    json_object_set_new(data, "breakpoints", bps);
+    *out_resp = build_value_response(id, data);
 }
 
 void handle_set_breakpoint(json_t* req, json_t* params, json_t** out_resp)
@@ -247,8 +249,34 @@ void handle_delete_breakpoint(json_t* req, json_t* params, json_t** out_resp)
     if(!require_addr_param(params, "addr", id, &addr, out_resp))
         return;
 
+    BPXTYPE requestedType = bp_none;
+    char error[256] = {0};
+    if(!get_bp_type_param(params, &requestedType, error, sizeof(error)))
+    {
+        *out_resp = build_error_response_code(id, "INVALID_PARAM", error);
+        return;
+    }
+    BP_REF ref = {0};
+    BPXTYPE actualType = bp_none;
+    if(!resolve_bp_ref(addr, requestedType, &ref, &actualType))
+    {
+        *out_resp = build_error_response_code(id, "NOT_FOUND", "breakpoint not found at address");
+        return;
+    }
+
+    const char* command = NULL;
+    switch(actualType)
+    {
+    case bp_normal: command = "bc"; break;
+    case bp_hardware: command = "bphwc"; break;
+    case bp_memory: command = "bpmc"; break;
+    default:
+        *out_resp = build_error_response_code(id, "UNSUPPORTED", "breakpoint type cannot be deleted by this bridge");
+        return;
+    }
+
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "bc %llX", (unsigned long long)addr);
+    snprintf(cmd, sizeof(cmd), "%s %llX", command, (unsigned long long)addr);
     bool ok = DbgCmdExecDirect(cmd);
     if(!ok)
     {
@@ -258,6 +286,7 @@ void handle_delete_breakpoint(json_t* req, json_t* params, json_t** out_resp)
 
     json_t* data = json_object();
     json_object_set_new(data, "ok", json_true());
+    json_object_set_new(data, "type", json_string(bp_type_to_string(actualType)));
     *out_resp = build_value_response(id, data);
 }
 
@@ -275,9 +304,17 @@ void handle_toggle_breakpoint(json_t* req, json_t* params, json_t** out_resp)
         return;
     }
 
+    BPXTYPE requestedType = bp_none;
+    char error[256] = {0};
+    if(!get_bp_type_param(params, &requestedType, error, sizeof(error)))
+    {
+        *out_resp = build_error_response_code(id, "INVALID_PARAM", error);
+        return;
+    }
+
     BP_REF ref = {0};
     BPXTYPE actualType = bp_none;
-    if(!resolve_bp_ref(addr, bp_none, &ref, &actualType))
+    if(!resolve_bp_ref(addr, requestedType, &ref, &actualType))
     {
         *out_resp = build_error_response_code(id, "NOT_FOUND", "breakpoint not found at address");
         return;

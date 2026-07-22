@@ -1,33 +1,69 @@
-cmake_minimum_required(VERSION 3.15)
-project(x64dbg_mcp_bridge LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.21)
 
-get_filename_component(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+project(x64dbg_mcp_bridge VERSION 1.0.0 LANGUAGES CXX)
+
+if(NOT WIN32)
+    message(FATAL_ERROR "mcp_bridge is a Windows-only x64dbg plugin")
+endif()
+
+if(NOT MSVC)
+    message(FATAL_ERROR "mcp_bridge must be built with the Visual Studio C++ toolchain")
+endif()
+
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "mcp_bridge must be configured for x64 (use -A x64)")
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(PLUGINSDK_DIR "${REPO_ROOT}/pluginsdk")
 set(DIST_DIR "${REPO_ROOT}/build")
-set(PACKAGE_DIR "${DIST_DIR}/x64dbg-mcp")
-set(MCP_SERVER_DIR "${REPO_ROOT}/mcp-server")
 set(INTERMEDIATE_DIR "${CMAKE_BINARY_DIR}/intermediate")
-file(GLOB AGENT_TOOL_FILES "${MCP_SERVER_DIR}/agent_tools/*.py")
 
-add_library(mcp_bridge SHARED
+set(X64DBG_LIBRARY "${PLUGINSDK_DIR}/x64dbg.lib")
+set(X64BRIDGE_LIBRARY "${PLUGINSDK_DIR}/x64bridge.lib")
+set(JANSSON_LIBRARY "${PLUGINSDK_DIR}/jansson/jansson_x64.lib")
+
+foreach(REQUIRED_FILE IN ITEMS
+    "${X64DBG_LIBRARY}"
+    "${X64BRIDGE_LIBRARY}"
+    "${JANSSON_LIBRARY}"
+)
+    if(NOT EXISTS "${REQUIRED_FILE}")
+        message(FATAL_ERROR "Required vendored SDK file is missing: ${REQUIRED_FILE}")
+    endif()
+endforeach()
+
+set(MCP_BRIDGE_SOURCES
     src/plugin.cpp
     src/dispatch.cpp
+
     src/common/util.cpp
-    src/common/broker_action_gate.cpp
-    src/common/broker_action_transactions.cpp
     src/common/deadline_cleanup.cpp
     src/common/deferred_cleanup.cpp
-    src/common/emergency_handle.cpp
     src/common/lifecycle_gate.cpp
     src/common/listener_admission.cpp
     src/common/module_lifetime.cpp
-    src/common/owned_handle.cpp
     src/common/owned_listener.cpp
+
     src/transport/http_server.cpp
-    src/transport/broker.cpp
-    src/transport/socket_owner.cpp
-    src/transport/owned_socket_io.cpp
     src/transport/instance_file.cpp
+
+    src/mcp/mcp_server.cpp
+    src/mcp/tool_definitions.cpp
+
+    src/agent/agent_runtime.cpp
+    src/agent/state_tools.cpp
+    src/agent/query_tools.cpp
+    src/agent/examine_tools.cpp
+    src/agent/movement_tools.cpp
+    src/agent/modify_tools.cpp
+    src/agent/analysis_tools.cpp
+    src/agent/discover_tools.cpp
+
     src/commands/memory.cpp
     src/commands/registers.cpp
     src/commands/debug.cpp
@@ -40,67 +76,77 @@ add_library(mcp_bridge SHARED
     src/commands/raw.cpp
 )
 
+function(configure_native_target TARGET_NAME)
+    target_include_directories(${TARGET_NAME} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${PLUGINSDK_DIR}"
+        "${PLUGINSDK_DIR}/jansson"
+        "${PLUGINSDK_DIR}/lz4"
+        "${PLUGINSDK_DIR}/XEDParse"
+    )
+    target_compile_definitions(${TARGET_NAME} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(${TARGET_NAME} PRIVATE /utf-8)
+    set_target_properties(${TARGET_NAME} PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+    )
+endfunction()
+
+function(set_runtime_output_directory TARGET_NAME OUTPUT_DIRECTORY)
+    set_target_properties(${TARGET_NAME} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${OUTPUT_DIRECTORY}"
+    )
+    foreach(CONFIG IN ITEMS Debug Release RelWithDebInfo MinSizeRel)
+        string(TOUPPER "${CONFIG}" CONFIG_UPPER)
+        set_target_properties(${TARGET_NAME} PROPERTIES
+            "RUNTIME_OUTPUT_DIRECTORY_${CONFIG_UPPER}" "${OUTPUT_DIRECTORY}"
+        )
+    endforeach()
+endfunction()
+
+add_library(mcp_bridge SHARED ${MCP_BRIDGE_SOURCES})
+source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${MCP_BRIDGE_SOURCES})
+configure_native_target(mcp_bridge)
+target_compile_definitions(mcp_bridge PRIVATE BUILD_BRIDGE)
+target_link_libraries(mcp_bridge PRIVATE
+    "${X64DBG_LIBRARY}"
+    "${X64BRIDGE_LIBRARY}"
+    "${JANSSON_LIBRARY}"
+    Ws2_32.lib
+    User32.lib
+)
+set_runtime_output_directory(mcp_bridge "${DIST_DIR}")
 set_target_properties(mcp_bridge PROPERTIES
+    PREFIX ""
     OUTPUT_NAME "mcp_bridge"
     SUFFIX ".dp64"
-    RUNTIME_OUTPUT_DIRECTORY "${DIST_DIR}"
-    LIBRARY_OUTPUT_DIRECTORY "${DIST_DIR}"
     ARCHIVE_OUTPUT_DIRECTORY "${INTERMEDIATE_DIR}"
     PDB_OUTPUT_DIRECTORY "${INTERMEDIATE_DIR}"
 )
-
-foreach(CONFIG DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+foreach(CONFIG IN ITEMS Debug Release RelWithDebInfo MinSizeRel)
     string(TOUPPER "${CONFIG}" CONFIG_UPPER)
     set_target_properties(mcp_bridge PROPERTIES
-        "RUNTIME_OUTPUT_DIRECTORY_${CONFIG_UPPER}" "${DIST_DIR}"
-        "LIBRARY_OUTPUT_DIRECTORY_${CONFIG_UPPER}" "${DIST_DIR}"
         "ARCHIVE_OUTPUT_DIRECTORY_${CONFIG_UPPER}" "${INTERMEDIATE_DIR}"
         "PDB_OUTPUT_DIRECTORY_${CONFIG_UPPER}" "${INTERMEDIATE_DIR}"
     )
 endforeach()
 
-target_include_directories(mcp_bridge PRIVATE
-    ${CMAKE_CURRENT_LIST_DIR}/include
-    ${PLUGINSDK_DIR}
-    ${PLUGINSDK_DIR}/jansson
-    ${PLUGINSDK_DIR}/lz4
-    ${PLUGINSDK_DIR}/XEDParse
-)
+option(MCP_BUILD_CONTRACT_TESTS "Build the native MCP protocol contract test" OFF)
 
-target_compile_definitions(mcp_bridge PRIVATE
-    BUILD_BRIDGE
-    _CRT_SECURE_NO_WARNINGS
-)
+if(MCP_BUILD_CONTRACT_TESTS)
+    enable_testing()
 
-if(MSVC)
-    target_compile_options(mcp_bridge PRIVATE /utf-8)
+    set(NATIVE_MCP_CONTRACT_SOURCES
+        tests/native_mcp_contract.cpp
+        src/mcp/mcp_server.cpp
+        src/mcp/tool_definitions.cpp
+        src/agent/agent_runtime.cpp
+    )
+
+    add_executable(native_mcp_contract ${NATIVE_MCP_CONTRACT_SOURCES})
+    source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${NATIVE_MCP_CONTRACT_SOURCES})
+    configure_native_target(native_mcp_contract)
+    target_link_libraries(native_mcp_contract PRIVATE "${JANSSON_LIBRARY}")
+    set_runtime_output_directory(native_mcp_contract "${DIST_DIR}/tests")
+
+    add_test(NAME native_mcp_contract COMMAND native_mcp_contract)
 endif()
-
-target_link_libraries(mcp_bridge
-    ${PLUGINSDK_DIR}/x64dbg.lib
-    ${PLUGINSDK_DIR}/x64bridge.lib
-    ${PLUGINSDK_DIR}/jansson/jansson_x64.lib
-    Ws2_32.lib
-    User32.lib
-    Bcrypt.lib
-    Iphlpapi.lib
-)
-
-add_custom_command(TARGET mcp_bridge POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E remove_directory "${PACKAGE_DIR}/__pycache__"
-    COMMAND ${CMAKE_COMMAND} -E remove_directory "${PACKAGE_DIR}/agent_tools"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${PACKAGE_DIR}/web"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${PACKAGE_DIR}/agent_tools"
-    COMMAND ${CMAKE_COMMAND} -E remove -f "${PACKAGE_DIR}/tool_registry.py"
-    COMMAND ${CMAKE_COMMAND} -E remove -f "${PACKAGE_DIR}/agent_tools.py"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/server.py" "${PACKAGE_DIR}/server.py"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/bridge_client.py" "${PACKAGE_DIR}/bridge_client.py"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/bridge_commands.py" "${PACKAGE_DIR}/bridge_commands.py"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${AGENT_TOOL_FILES} "${PACKAGE_DIR}/agent_tools"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/requirements.txt" "${PACKAGE_DIR}/requirements.txt"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/config.json" "${PACKAGE_DIR}/config.json"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MCP_SERVER_DIR}/web/health.html" "${PACKAGE_DIR}/web/health.html"
-    COMMAND ${CMAKE_COMMAND} -E remove_directory "${PACKAGE_DIR}/__pycache__"
-    COMMAND ${CMAKE_COMMAND} -E remove_directory "${PACKAGE_DIR}/agent_tools/__pycache__"
-    COMMENT "Assembling x64dbg-mcp package in ${PACKAGE_DIR}"
-)

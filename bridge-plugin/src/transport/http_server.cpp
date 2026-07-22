@@ -1,5 +1,7 @@
 #include "bridge_plugin.h"
 
+#include <limits.h>
+
 #define HTTP_CLIENT_IO_TIMEOUT_MS 1000
 #define HTTP_MAX_CLIENTS 64
 
@@ -218,38 +220,281 @@ void send_http_response(SOCKET client, int status, const char* reason, const cha
 {
     if(!body)
         body = "";
-    char header[512];
-    int bodyLen = (int)strlen(body);
+    char header[1024];
+    size_t bodyLen = strlen(body);
     int headerLen = snprintf(header, sizeof(header),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
-        "Content-Length: %d\r\n"
+        "Content-Length: %llu\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
         "Connection: close\r\n"
         "\r\n",
-        status, reason, contentType ? contentType : "application/json", bodyLen);
-    if(headerLen > 0)
+        status, reason, contentType ? contentType : "application/json", (unsigned long long)bodyLen);
+    if(headerLen > 0 && (size_t)headerLen < sizeof(header))
         send_all(client, header, headerLen);
     if(bodyLen > 0)
-        send_all(client, body, bodyLen);
+        send_all(client, body, (int)bodyLen);
+}
+
+static void send_http_response_ex(SOCKET client, int status, const char* reason,
+    const char* contentType, const char* body, size_t bodyLen, const char* origin,
+    const char* extraHeaders = NULL)
+{
+    char cors[512] = {0};
+    if(origin && origin[0])
+    {
+        snprintf(cors, sizeof(cors),
+            "Access-Control-Allow-Origin: %s\r\n"
+            "Access-Control-Expose-Headers: Mcp-Session-Id\r\n"
+            "Vary: Origin\r\n", origin);
+    }
+    char header[1536] = {0};
+    int headerLen = snprintf(header, sizeof(header),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %llu\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "%s%s"
+        "Connection: close\r\n"
+        "\r\n",
+        status, reason, contentType ? contentType : "application/json; charset=utf-8",
+        (unsigned long long)bodyLen, cors, extraHeaders ? extraHeaders : "");
+    if(headerLen <= 0 || (size_t)headerLen >= sizeof(header))
+        return;
+    if(!send_all(client, header, headerLen))
+        return;
+    if(body && bodyLen > 0)
+        send_all(client, body, (int)bodyLen);
+}
+
+static int get_http_header_value(const char* headers, const char* name, char* out, size_t outSize)
+{
+    if(out && outSize)
+        out[0] = '\0';
+    if(!headers || !name)
+        return 0;
+    const char* line = strstr(headers, "\r\n");
+    if(!line)
+        return 0;
+    line += 2;
+    size_t nameLength = strlen(name);
+    int matches = 0;
+    while(line[0] && !(line[0] == '\r' && line[1] == '\n'))
+    {
+        const char* lineEnd = strstr(line, "\r\n");
+        if(!lineEnd)
+            break;
+        const char* colon = (const char*)memchr(line, ':', (size_t)(lineEnd - line));
+        if(colon && (size_t)(colon - line) == nameLength && _strnicmp(line, name, nameLength) == 0)
+        {
+            matches++;
+            if(matches == 1 && out && outSize)
+            {
+                const char* value = colon + 1;
+                while(value < lineEnd && (*value == ' ' || *value == '\t'))
+                    value++;
+                const char* valueEnd = lineEnd;
+                while(valueEnd > value && (valueEnd[-1] == ' ' || valueEnd[-1] == '\t'))
+                    valueEnd--;
+                size_t length = (size_t)(valueEnd - value);
+                if(length >= outSize)
+                    length = outSize - 1;
+                memcpy(out, value, length);
+                out[length] = '\0';
+            }
+        }
+        line = lineEnd + 2;
+    }
+    return matches;
 }
 
 int get_http_content_length(const char* headers)
 {
-    const char* p = headers;
-    while(p && *p)
+    char value[64] = {0};
+    int matches = get_http_header_value(headers, "Content-Length", value, sizeof(value));
+    if(matches == 0)
+        return 0;
+    if(matches != 1 || !value[0])
+        return -1;
+    unsigned long long length = 0;
+    for(const char* current = value; *current; current++)
     {
-        const char* lineEnd = strstr(p, "\r\n");
-        size_t lineLen = lineEnd ? (size_t)(lineEnd - p) : strlen(p);
-        if(lineLen >= 15 && _strnicmp(p, "Content-Length:", 15) == 0)
-            return atoi(p + 15);
-        if(!lineEnd)
-            break;
-        p = lineEnd + 2;
+        if(*current < '0' || *current > '9')
+            return -1;
+        unsigned int digit = (unsigned int)(*current - '0');
+        if(length > ((unsigned long long)INT_MAX - digit) / 10)
+            return -1;
+        length = length * 10 + digit;
     }
-    return 0;
+    return (int)length;
 }
 
-void send_instance_info(SOCKET client)
+static bool loopback_origin_allowed(const char* origin)
+{
+    if(!origin || !origin[0])
+        return true;
+    const char* authority = NULL;
+    if(_strnicmp(origin, "http://", 7) == 0)
+        authority = origin + 7;
+    else if(_strnicmp(origin, "https://", 8) == 0)
+        authority = origin + 8;
+    else
+        return false;
+    if(!authority[0])
+        return false;
+
+    const char* port = NULL;
+    size_t hostLength = 0;
+    if(authority[0] == '[')
+    {
+        const char* closing = strchr(authority, ']');
+        if(!closing)
+            return false;
+        hostLength = (size_t)(closing - authority + 1);
+        if(closing[1] == ':')
+            port = closing + 2;
+        else if(closing[1] != '\0')
+            return false;
+    }
+    else
+    {
+        const char* colon = strchr(authority, ':');
+        if(colon)
+        {
+            hostLength = (size_t)(colon - authority);
+            port = colon + 1;
+        }
+        else
+            hostLength = strlen(authority);
+    }
+
+    bool loopback = (hostLength == 9 && _strnicmp(authority, "localhost", hostLength) == 0) ||
+        (hostLength == 9 && strncmp(authority, "127.0.0.1", hostLength) == 0) ||
+        (hostLength == 5 && _strnicmp(authority, "[::1]", hostLength) == 0);
+    if(!loopback)
+        return false;
+    if(!port)
+        return true;
+    if(!port[0])
+        return false;
+    unsigned long value = 0;
+    for(const char* current = port; *current; current++)
+    {
+        if(*current < '0' || *current > '9')
+            return false;
+        value = value * 10 + (unsigned long)(*current - '0');
+        if(value > 65535)
+            return false;
+    }
+    return value > 0;
+}
+
+static bool read_and_validate_origin(const char* headers, char* origin, size_t originSize)
+{
+    int matches = get_http_header_value(headers, "Origin", origin, originSize);
+    if(matches == 0)
+        return true;
+    if(matches != 1 || strlen(origin) >= originSize - 1)
+        return false;
+    return loopback_origin_allowed(origin);
+}
+
+static bool json_content_type(const char* headers)
+{
+    char contentType[128] = {0};
+    if(get_http_header_value(headers, "Content-Type", contentType, sizeof(contentType)) != 1)
+        return false;
+    static const char* expected = "application/json";
+    size_t expectedLength = strlen(expected);
+    return _strnicmp(contentType, expected, expectedLength) == 0 &&
+        (contentType[expectedLength] == '\0' || contentType[expectedLength] == ';' ||
+            contentType[expectedLength] == ' ' || contentType[expectedLength] == '\t');
+}
+
+static json_t* build_jsonrpc_http_error(json_t* request, int code, const char* message)
+{
+    json_t* response = json_object();
+    json_object_set_new(response, "jsonrpc", json_string("2.0"));
+    json_t* requestId = json_is_object(request) ? json_object_get(request, "id") : NULL;
+    if(json_is_string(requestId) || json_is_integer(requestId) || json_is_null(requestId))
+        json_object_set_new(response, "id", json_deep_copy(requestId));
+    else
+        json_object_set_new(response, "id", json_null());
+    json_t* error = json_object();
+    json_object_set_new(error, "code", json_integer(code));
+    json_object_set_new(error, "message", json_string(message));
+    json_object_set_new(response, "error", error);
+    return response;
+}
+
+static void send_json_value(SOCKET client, int status, const char* reason, json_t* value, const char* origin)
+{
+    char* body = value ? json_dumps(value, JSON_COMPACT | JSON_ENSURE_ASCII) : NULL;
+    if(!body)
+    {
+        static const char* fallback =
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"failed to serialize response\"}}";
+        send_http_response_ex(client, 500, "Internal Server Error", "application/json; charset=utf-8",
+            fallback, strlen(fallback), origin);
+        return;
+    }
+    size_t bodyLength = strlen(body);
+    send_http_response_ex(client, status, reason, "application/json; charset=utf-8", body, bodyLength, origin);
+    free(body);
+}
+
+static void handle_native_mcp_request(SOCKET client, const char* body, size_t bodyLength, const char* origin)
+{
+    if(!body || bodyLength == 0)
+    {
+        json_t* error = build_jsonrpc_http_error(NULL, -32700, "Parse error");
+        send_json_value(client, 400, "Bad Request", error, origin);
+        json_decref(error);
+        return;
+    }
+
+    json_error_t parseError = {0};
+    json_t* request = json_loadb(body, bodyLength, JSON_REJECT_DUPLICATES, &parseError);
+    if(!request)
+    {
+        json_t* error = build_jsonrpc_http_error(NULL, -32700, "Parse error");
+        send_json_value(client, 400, "Bad Request", error, origin);
+        json_decref(error);
+        return;
+    }
+
+    bool notification = false;
+    json_t* response = native_mcp_process_message(request, &notification);
+    if(!response)
+    {
+        send_http_response_ex(client, 202, "Accepted", "application/json; charset=utf-8", "", 0, origin);
+        json_decref(request);
+        return;
+    }
+
+    char* rendered = json_dumps(response, JSON_COMPACT | JSON_ENSURE_ASCII);
+    size_t renderedLength = rendered ? strlen(rendered) : 0;
+    if(!rendered || renderedLength > HTTP_MAX_RESPONSE_SIZE)
+    {
+        if(rendered)
+            free(rendered);
+        json_decref(response);
+        response = build_jsonrpc_http_error(request, -32603, "response exceeds native HTTP limit");
+        send_json_value(client, 500, "Internal Server Error", response, origin);
+    }
+    else
+    {
+        send_http_response_ex(client, 200, "OK", "application/json; charset=utf-8",
+            rendered, renderedLength, origin);
+        free(rendered);
+    }
+    json_decref(response);
+    json_decref(request);
+}
+
+static void send_instance_info_ex(SOCKET client, const char* origin)
 {
     listener_admission_run_metadata(&g_httpAdmission, write_http_instance_metadata, NULL);
     json_t* info = build_instance_info_json();
@@ -257,28 +502,32 @@ void send_instance_info(SOCKET client)
     json_decref(info);
     if(body)
     {
-        send_http_response(client, 200, "OK", "application/json", body);
+        send_http_response_ex(client, 200, "OK", "application/json; charset=utf-8",
+            body, strlen(body), origin);
         free(body);
     }
     else
     {
-        send_http_response(client, 500, "Internal Server Error", "application/json", "{\"error\":\"failed to build info\"}");
+        static const char* error = "{\"error\":\"failed to build info\"}";
+        send_http_response_ex(client, 500, "Internal Server Error", "application/json; charset=utf-8",
+            error, strlen(error), origin);
     }
+}
+
+void send_instance_info(SOCKET client)
+{
+    send_instance_info_ex(client, NULL);
 }
 
 void handle_http_client(SOCKET client)
 {
     char* buf = (char*)BridgeAlloc(HTTP_BUFFER_SIZE);
-    char* out_buf = (char*)BridgeAlloc(HTTP_BUFFER_SIZE);
-    if(!buf || !out_buf)
+    if(!buf)
     {
-        if(buf) BridgeFree(buf);
-        if(out_buf) BridgeFree(out_buf);
         send_http_response(client, 500, "Internal Server Error", "application/json", "{\"error\":\"allocation failed\"}");
         return;
     }
     buf[0] = '\0';
-    out_buf[0] = '\0';
 
     int total = 0;
     int headerLen = 0;
@@ -296,16 +545,44 @@ void handle_http_client(SOCKET client)
         {
             headerLen = (int)(headerEnd - buf) + 4;
             contentLength = get_http_content_length(buf);
-            if(contentLength < 0 || contentLength > HTTP_BUFFER_SIZE - headerLen - 1)
+            if(contentLength < 0)
+            {
+                send_http_response(client, 400, "Bad Request", "application/json", "{\"error\":\"invalid Content-Length\"}");
+                BridgeFree(buf);
+                return;
+            }
+            if(contentLength > HTTP_BUFFER_SIZE - headerLen - 1)
             {
                 send_http_response(client, 413, "Payload Too Large", "application/json", "{\"error\":\"request body too large\"}");
                 BridgeFree(buf);
-                BridgeFree(out_buf);
                 return;
             }
             if(contentLength == 0 || total >= headerLen + contentLength)
                 break;
         }
+    }
+
+    if(headerLen == 0 || total < headerLen + contentLength)
+    {
+        send_http_response(client, 400, "Bad Request", "application/json", "{\"error\":\"incomplete HTTP request\"}");
+        BridgeFree(buf);
+        return;
+    }
+
+    char transferEncoding[64] = {0};
+    if(get_http_header_value(buf, "Transfer-Encoding", transferEncoding, sizeof(transferEncoding)) != 0)
+    {
+        send_http_response(client, 400, "Bad Request", "application/json", "{\"error\":\"Transfer-Encoding is not supported\"}");
+        BridgeFree(buf);
+        return;
+    }
+
+    char origin[256] = {0};
+    if(!read_and_validate_origin(buf, origin, sizeof(origin)))
+    {
+        send_http_response(client, 403, "Forbidden", "application/json", "{\"error\":\"Origin must be loopback\"}");
+        BridgeFree(buf);
+        return;
     }
 
     char method[16] = {0};
@@ -314,45 +591,98 @@ void handle_http_client(SOCKET client)
     {
         send_http_response(client, 400, "Bad Request", "application/json", "{\"error\":\"bad request\"}");
         BridgeFree(buf);
-        BridgeFree(out_buf);
         return;
     }
+    char* query = strchr(path, '?');
+    if(query)
+        *query = '\0';
 
-    if(_stricmp(method, "GET") == 0 && (strcmp(path, "/health") == 0 || strcmp(path, "/info") == 0))
+    bool mcpPath = strcmp(path, "/") == 0 || strcmp(path, "/mcp") == 0;
+    bool rpcPath = strcmp(path, "/rpc") == 0;
+    bool infoPath = strcmp(path, "/health") == 0 || strcmp(path, "/info") == 0;
+    if(_stricmp(method, "OPTIONS") == 0 && (mcpPath || rpcPath || infoPath))
     {
-        send_instance_info(client);
+        static const char* preflightHeaders =
+            "Allow: POST, OPTIONS\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id\r\n"
+            "Access-Control-Max-Age: 600\r\n";
+        send_http_response_ex(client, 204, "No Content", "text/plain; charset=utf-8", "", 0,
+            origin[0] ? origin : NULL, preflightHeaders);
     }
-    else if(_stricmp(method, "POST") == 0 && strcmp(path, "/rpc") == 0)
+    else if(_stricmp(method, "GET") == 0 && infoPath)
     {
-        char* body = headerLen > 0 ? buf + headerLen : NULL;
-        if(!body || contentLength <= 0)
+        send_instance_info_ex(client, origin[0] ? origin : NULL);
+    }
+    else if(_stricmp(method, "POST") == 0 && mcpPath)
+    {
+        if(!json_content_type(buf))
         {
-            send_http_response(client, 400, "Bad Request", "application/json", "{\"error\":\"missing json body\"}");
+            static const char* error = "{\"error\":\"Content-Type must be application/json\"}";
+            send_http_response_ex(client, 415, "Unsupported Media Type", "application/json; charset=utf-8",
+                error, strlen(error), origin[0] ? origin : NULL);
         }
         else
         {
-            body[contentLength] = '\0';
-            json_error_t error;
-            json_t* req = json_loads(body, 0, &error);
+            const char* body = contentLength > 0 ? buf + headerLen : NULL;
+            handle_native_mcp_request(client, body, (size_t)contentLength, origin[0] ? origin : NULL);
+        }
+    }
+    else if(_stricmp(method, "POST") == 0 && rpcPath)
+    {
+        const char* body = contentLength > 0 ? buf + headerLen : NULL;
+        if(!body)
+        {
+            static const char* error = "{\"error\":\"missing json body\"}";
+            send_http_response_ex(client, 400, "Bad Request", "application/json; charset=utf-8",
+                error, strlen(error), origin[0] ? origin : NULL);
+        }
+        else
+        {
+            json_error_t error = {0};
+            json_t* req = json_loadb(body, (size_t)contentLength, JSON_REJECT_DUPLICATES, &error);
             if(req)
             {
-                process_request(req, out_buf, HTTP_BUFFER_SIZE);
+                char* outBuf = (char*)BridgeAlloc(HTTP_BUFFER_SIZE);
+                if(outBuf)
+                {
+                    outBuf[0] = '\0';
+                    process_request(req, outBuf, HTTP_BUFFER_SIZE);
+                    const char* response = outBuf[0] ? outBuf : "{}";
+                    send_http_response_ex(client, 200, "OK", "application/json; charset=utf-8",
+                        response, strlen(response), origin[0] ? origin : NULL);
+                    BridgeFree(outBuf);
+                }
+                else
+                {
+                    static const char* allocationError = "{\"error\":\"allocation failed\"}";
+                    send_http_response_ex(client, 500, "Internal Server Error", "application/json; charset=utf-8",
+                        allocationError, strlen(allocationError), origin[0] ? origin : NULL);
+                }
                 json_decref(req);
-                send_http_response(client, 200, "OK", "application/json", out_buf[0] ? out_buf : "{}");
             }
             else
             {
-                send_http_response(client, 400, "Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+                static const char* parseError = "{\"error\":\"invalid json\"}";
+                send_http_response_ex(client, 400, "Bad Request", "application/json; charset=utf-8",
+                    parseError, strlen(parseError), origin[0] ? origin : NULL);
             }
         }
     }
+    else if(_stricmp(method, "GET") == 0 && mcpPath)
+    {
+        static const char* error = "{\"error\":\"SSE streams are not available in stateless mode\"}";
+        send_http_response_ex(client, 405, "Method Not Allowed", "application/json; charset=utf-8",
+            error, strlen(error), origin[0] ? origin : NULL, "Allow: POST, OPTIONS\r\n");
+    }
     else
     {
-        send_http_response(client, 404, "Not Found", "application/json", "{\"error\":\"not found\"}");
+        static const char* error = "{\"error\":\"not found\"}";
+        send_http_response_ex(client, 404, "Not Found", "application/json; charset=utf-8",
+            error, strlen(error), origin[0] ? origin : NULL);
     }
 
     BridgeFree(buf);
-    BridgeFree(out_buf);
 }
 
 DWORD WINAPI http_client_thread(LPVOID param)

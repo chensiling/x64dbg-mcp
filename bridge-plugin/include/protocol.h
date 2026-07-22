@@ -4,9 +4,10 @@
 #include <stdint.h>
 
 #define HTTP_HOST "127.0.0.1"
-#define HTTP_PORT_START 21464
+#define HTTP_PORT_START 21463
 #define HTTP_PORT_END 21564
 #define HTTP_BUFFER_SIZE (256 * 1024)
+#define HTTP_MAX_RESPONSE_SIZE (4 * 1024 * 1024)
 #define HTTP_INSTANCE_ROOT "x64dbg-mcp"
 #define HTTP_INSTANCE_DIR "instances"
 #define MAX_COMMAND_SIZE (64 * 1024)
