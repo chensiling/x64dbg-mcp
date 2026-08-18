@@ -1,3 +1,5 @@
+
+
 # x64dbg MCP
 
 x64dbg MCP 是一个完全运行在 x64dbg 进程内的原生 C++ 插件：插件自身实现 MCP Streamable HTTP 服务器，对外提供 25 个意图级调试工具（内部由 38 个 primitive handler 支撑）。不依赖 Python、broker 或任何子进程——适用于禁止创建新进程、但允许工作线程的环境。
@@ -54,7 +56,7 @@ cmake --build build\native-cmake --config Release --target native_mcp_contract
 
 ## MCP 客户端配置
 
-传输类型选 **Streamable HTTP**（不是 stdio，也不是 SSE），URL 填 Log 中的实际地址并追加 `/mcp`（根路径 `/` 同样接受）：
+传输类型选 **Streamable HTTP**（不是 stdio，也不是 SSE），URL 填 Log 中的实际地址，可追加 `/mcp`（根路径 `/` 同样接受）：
 
 ```json
 {
